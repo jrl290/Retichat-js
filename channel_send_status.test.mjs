@@ -110,7 +110,7 @@ function client({ subscribe = async () => null, pair = {} } = {}) {
     const linksAsked = [];
     const self = {
         _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
-        _channelPublishes: publishes,
+        _channelPublishes: publishes, channelOnScreen: () => null,
         _rfedLinks: new Map([["link", a]]),
         _exchangeIsDown: () => false,
         _ensureChannelSubscribed: subscribe,

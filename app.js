@@ -2370,7 +2370,11 @@ const ChannelStore = {
         if (ch) { ch.stampCost = cost; this._save(); }
     },
 
-    /** Touch last activity time. */
+    /** The channel was active: a post was sent from it, or one came in while
+     *  it was open (one it loaded on opening included). lastActivity places
+     *  the channel in the chat list, so this moves it to the top; opening it,
+     *  or a post that comes in while it is not open, leaves it in its place
+     *  (James, 2026-11-03). Joining sets it too. */
     touch(channelName) {
         const ch = this._channels.get(channelName);
         if (ch) { ch.lastActivity = Date.now(); this._save(); }
@@ -8752,7 +8756,12 @@ const RnsClient = {
                     srcHash: srcHashHex, timestamp: postAt,
                 });
             }
-            ChannelStore.touch(ch.channelName);
+            // A post that came in while the channel was open, one it loaded on
+            // opening included, moves it to the top of the chat list; one that
+            // came in while it was not open leaves it in its place (James,
+            // 2026-11-03: "the Channel chat to be open and a message be sent or
+            // received").
+            if (this.channelOnScreen() === ch.channelName) ChannelStore.touch(ch.channelName);
 
             this._onMsg.forEach(fn => fn({kind: "channel-receive"}, ch.channelName));
             console.log(`[retichat] 📡 Channel message on #${ch.channelName}: "${content.slice(0,60)}" from ${srcHashHex.slice(0,12)}`);
@@ -10934,6 +10943,11 @@ const App = {
         // lastSeen, and until 2026-10-24 that put a "Tap to chat" row at the
         // top, dated now, each time the peer announced (James: "opening a
         // chat"). iOS and Android place an empty chat at the time it was made.
+        // A channel is placed by its lastActivity instead (ChannelStore.touch:
+        // a post sent from it, or one that came in while it was open; James,
+        // 2026-11-03), so opening it, or posts that come in while it is not
+        // open, leave it in its place. Its row still shows its latest post's
+        // time.
         const entries = [];
         for (const c of dms) {
             const lastTs = lastMessageTime(MsgStore.get(c.destHash), c.listedAt ?? c.addedAt ?? 0);
@@ -10948,9 +10962,9 @@ const App = {
         for (const ch of channels) {
             const lastTs = lastMessageTime(ChannelMsgStore.get(ch.channelName), ch.lastActivity);
             entries.push({ type: "channel", id: ch.channelName, name: "#" + ch.channelName,
-                lastTs, data: ch, preview: ChannelMsgStore.preview(ch.channelName) });
+                lastTs, orderTs: ch.lastActivity || lastTs, data: ch, preview: ChannelMsgStore.preview(ch.channelName) });
         }
-        entries.sort((a, b) => b.lastTs - a.lastTs);
+        entries.sort((a, b) => (b.orderTs ?? b.lastTs) - (a.orderTs ?? a.lastTs));
 
         // Apply search filter
         const filtered = this.state.searchQuery

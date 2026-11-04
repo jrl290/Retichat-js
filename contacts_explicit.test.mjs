@@ -161,7 +161,7 @@ function channelOf(p) {
         ownLxmfDestinationHash: p.own, sentTimeMs,
         ChannelSenderNamesStore: new ChannelSenderNames({ get: p.storage.sGet, set: p.storage.sSet }),
         ChannelPostNamesStore: new ChannelPostNames({ get: p.storage.sGet, set: p.storage.sSet }),
-    })({ _onMsg: [], _channelPublishes: new ChannelPublishes() });
+    })({ _onMsg: [], _channelPublishes: new ChannelPublishes(), channelOnScreen: () => null });
 }
 
 // An hour ago and on, a second a message: sent before anything the user

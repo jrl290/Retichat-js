@@ -849,7 +849,7 @@ function makeChannelReceiver(me, log = quiet) {
         ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs, OwnNames: { channel: null },
         ...stores,
     };
-    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [] };
+    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null };
     const handle = compile("_handleChannelPacket(packetData)", env)(self);
     return { handle, ContactStore, posts, ...stores };
 }

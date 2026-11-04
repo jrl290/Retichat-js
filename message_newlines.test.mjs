@@ -402,7 +402,7 @@ test("a channel post's line breaks are stored as they came and drawn line by lin
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelMsgStore: s.ChannelMsgStore, ownLxmfDestinationHash: () => hex(me), sentTimeMs,
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
-    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [] });
+    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null });
     assert.equal(handlePost(channelLxmPack(CHANNEL, carol, RX, DN.ABSENT).wire), true);
     assertKept(s, "ChannelMsgStore", CHANNEL, "a channel post");
 });

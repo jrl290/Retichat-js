@@ -202,7 +202,7 @@ function device(distro, { label = "device", ownName = null, resubscribed = true,
             clearTimer: (timer) => { timer.cleared = true; },
         }),
         _onMsg: [(m, peer) => ui.push({ kind: m?.kind ?? null, synced: m?.synced ?? null, peer })],
-        _channelPublishes: new ChannelPublishes(), _rfedSendChain: Promise.resolve(),
+        _channelPublishes: new ChannelPublishes(), _rfedSendChain: Promise.resolve(), channelOnScreen: () => null,
         _rfedRequest: async (aspects, path, payload) => {
             requests.push([path, MsgPack.unpack(payload)]);
             if (path === "/rfed/unsubscribe" && holdUnsubscribe) await new Promise((resolve) => held.push(resolve));

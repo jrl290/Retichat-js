@@ -151,7 +151,7 @@ test("a channel post pulled late is stored at the time its poster sent it", () =
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelMsgStore: p.ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs,
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
-    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [] });
+    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null });
     // channelLxmPack stamps a post with the clock: the poster's, two days ago.
     const realNow = Date.now;
     const postedAt = Math.round(twoDaysAgo() * 1000);
@@ -223,7 +223,9 @@ test("the chat list orders and dates a conversation by its latest message, so a 
         DistroManager: {}, RnsClient: { ownHash: "e".repeat(32) }, ownLxmfDestinationHash: () => "e".repeat(32),
         ContactStore: { chats: () => [{ destHash: A, lastSeen: 1 }, { destHash: B, lastSeen: 1 }], name: (x) => x.slice(0, 1) },
         GroupStore: { getAll: () => [{ groupId: G, groupName: "G", lastActivity: 1 }] },
-        ChannelStore: { getAll: () => [{ channelName: C, lastActivity: 1 }] },
+        // A channel is placed by when it was last active (channel_list_order.test.mjs):
+        // here its latest post came in while it was open.
+        ChannelStore: { getAll: () => [{ channelName: C, lastActivity: now - 1_200_000 }] },
         MsgStore: { get: (x) => records[x], preview: (x) => records[x].at(-1).content },
         GroupMsgStore: { get: (x) => records[x], preview: () => "" }, ChannelMsgStore: { get: (x) => records[x], preview: () => "" },
         systemMessageText: () => "", lastMessageTime,
