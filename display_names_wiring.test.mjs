@@ -36,8 +36,9 @@ import Link from "./lib/rns/link.js";
 import Packet from "./lib/rns/packet.js";
 import { GroupDeliveryEvidence } from "./lib/rns/group_fallback.js";
 import {
-    channelLxmPack, channelLxmUnpack, channelIdentity, channelDeliveryHash, channelComputeStamp,
+    channelLxmPack, channelLxmUnpack, channelIdentity, channelDeliveryHash,
 } from "./lib/rns/rfed_channel.js";
+import * as Rfed from "./lib/rfed.js";
 import * as DN from "./lib/display_name.js";
 import * as RF from "./lib/retichat_field.js";
 const { applyGroupFields } = RF;
@@ -925,32 +926,42 @@ test("§4.2 own posts carry the Channel Display Name by the channel rule, record
     const sent = [];
     const records = [];
     const env = {
-        IdMgr: { has: true, id: me }, DistroManager: { has: false }, Destination, Link, Buffer, MsgPack, console: quiet, channelLxmPack, channelComputeStamp,
+        IdMgr: { has: true, id: me }, DistroManager: { has: false }, Destination, Link, Buffer, MsgPack, Rfed, console: quiet, channelLxmPack,
         ChannelMsgStore: { add: (c, m) => { records.push(m); return { id: String(records.length), ...m }; }, updateStatus: () => ({}), held: () => null },
-        ChannelStore: { get: () => ({ channelName: CHANNEL, stampCost: null }), touch() {} },
+        ChannelStore: { get: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelPostNamesStore: posts, OwnNames: { channel: "Pseud", message: "Not this one" },
         rfedRequestTimeoutMs: () => 10_000, CHANNEL_PUBLISH_PATH,
+    };
+    const closed = [];
+    // rfed.link. RFed has the post once it answers the /channel/publish
+    // request (lib/channel_publish.js): `[channel, post, stamp | nil]`
+    // (RFed.md §4.2), the channel's wire form split after its 16 bytes.
+    const link = {
+        sendRequestPacked: (path, packed, { onDelivered }) => {
+            assert.equal(path, "/channel/publish");
+            const [channel, body, stamp] = Rfed.decode(packed);
+            assert.equal(stamp, null, "the node's announce asks no stamp here");
+            sent.push(Buffer.concat([channel, body]));
+            onDelivered?.();
+            return Buffer.alloc(16, sent.length);
+        },
+        responseFor: () => Promise.resolve([true]),
     };
     const self = {
         _onMsg: [], _rfedSendChain: Promise.resolve(), _chanSeenIds: new Set(), _pendingPacketHashes: new Map(),
         _channelPublishes: new ChannelPublishes(),
         _exchangeIsDown: () => false,
-        _ensureChannelSubscribed: async () => {}, _ensureChannelStreamConfigured: async () => {},
-        _rfedLinkAvailable: () => true,
-        // RFed has the post once it answers the /channel/publish request
-        // (lib/channel_publish.js).
-        _ensureRfedLink: async () => ({
-            sendRequestPacked: (path, packed, { onDelivered }) => {
-                assert.equal(path, "/channel/publish");
-                sent.push(Buffer.from(MsgPack.unpack(packed)));
-                onDelivered?.();
-                return Buffer.alloc(16, sent.length);
-            },
-            responseFor: () => Promise.resolve([true, null]),
-        }),
+        _ensureChannelSubscribed: async () => {},
+        // The node's announce asks no cost of a post, and no hello gave a VIP's own.
+        _rfedNode: { cost: null }, _rfedHello: null,
+        _rfedLinkFor: async (path) => { assert.equal(path, CHANNEL_PUBLISH_PATH); return link; },
+        _askRfedAnnounce: (why) => closed.push(`announce asked: ${why}`),
+        _closeRefusedRfedLink: (key, what) => closed.push(`${key} closed: ${what}`),
     };
     self._setChannelPostStatus = compile("_setChannelPostStatus(channelName, msgId, status)", env)(self);
     self.sendingIdentity = compile("sendingIdentity()", env)(self);
+    self._rfedPostCost = compile("_rfedPostCost()", env)(self);
+    self._rfedRefusalClosesLink = compile("_rfedRefusalClosesLink(read, what)", env)(self);
     const post = compile("async sendChannelMessage(channelName, content)", env)(self);
     const nameOf = (wire) => channelLxmUnpack(CHANNEL, wire).displayName;
     await post(CHANNEL, "first");
@@ -965,6 +976,7 @@ test("§4.2 own posts carry the Channel Display Name by the channel rule, record
     assert.equal(nameOf(sent[3]).state, "clear", "unset after a real name: clear once");
     await post(CHANNEL, "fifth");
     assert.equal(nameOf(sent[4]).state, "absent");
+    assert.deepEqual(closed, [], "each post accepted: nothing asked again, nothing closed");
 });
 
 test("§5.3 the open DM's header follows a name that arrives while it is open (audit L3)", () => {

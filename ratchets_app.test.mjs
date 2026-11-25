@@ -40,8 +40,8 @@ import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
 import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
 import Cryptography from "./lib/rns/cryptography.js";
 import * as DN from "./lib/display_name.js";
-import { syncClaimFor, buildSealedUpload } from "./lib/distro_sync.js";
-import { app, build, compile, constValue, fn, install, installPropagated, methodBody } from "./test_app_source.mjs";
+import * as Rfed from "./lib/rfed.js";
+import { app, build, compile, fn, install, installPropagated, methodBody } from "./test_app_source.mjs";
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const pub = (ratchet) => Identity.ratchetPublicBytes(ratchet);
@@ -260,8 +260,8 @@ test("_buildPropagationPacked encrypts a propagated message to the recipient's r
     Identity.ratchetStore = PeerRatchets;
     const sender = Identity.create(), peer = Identity.create();
     const peerDelivery = announcedPeer(peer);
-    const build = compile("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex, sealed = null, syncSig = null)", {
-        Identity, Buffer, MsgPack, Harness: { error() {} }, console: quiet, syncClaimFor, buildSealedUpload,
+    const build = compile("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex)", {
+        Identity, Buffer, MsgPack, console: quiet,
     })({ _computePropagationStamp: async () => Buffer.alloc(32, 0x5a) });
     const packed = lxm(sender, peerDelivery.hash, "propagated, to the ratchet");
     const upload = MsgPack.unpack(await build(packed, hex(peer.getPublicKey())));
@@ -305,23 +305,29 @@ test("_ingestPropagatedBlob decrypts a propagated message encrypted to this page
     assert.deepEqual(emitted, ["to my ratchet", "to my identity key"]);
 });
 
-test("the distro announce carries no ratchet: flag bit 0 unset, nothing between the random hash and the signature", async () => {
+test("the distro announce carries no ratchet: `/distro/announce [announce, false]`, nothing between the random hash and the signature", async () => {
     fresh();
     const distro = Identity.create();
     const distroHash = lxmfHash(distro);
     // even with a ratchet remembered for the distro's address and this page's own lxmf.delivery announcing one
     Identity.rememberRatchet(distroHash, pub(Identity.generateRatchet()));
     new LXMRouter(new Reticulum(), Identity.create(), { ratchets: Destination.memoryRatchetStore() }).announce();
-    const payloads = [];
-    const publish = compile("async _publishDistroAnnounce()", {
-        DistroManager: { has: true, identity: distro, hash: hex(distro.hash) },
-        Destination, Packet, MsgPack, Buffer, LXMF, OwnNames: { announce: null }, console: quiet,
-    })({ _rns: {}, _rfedRequest: async (aspects, path, payload) => { payloads.push(payload); return true; } });
-    assert.equal(await publish(), true);
-    const [value] = MsgPack.unpack(payloads[0]);
-    assert.equal(value[0], 0x00, "flag bit 0 = 0: no ratchet");
+    const asked = [];
+    const page = storage();
+    const self = {
+        _rns: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
+        _rfedAsk: async (path, packed) => { asked.push([path, Rfed.decode(packed)]); return { ok: true }; },
+    };
+    install(self, {
+        DistroManager: { has: true, identity: distro, hash: hex(distro.hash), lxmfDeliveryHash: hex(distroHash) },
+        Rfed, MsgPack, Buffer, LXMF, OwnNames: { announce: null }, sSet: page.sSet, Date, console: quiet,
+    }, ['async _publishDistroAnnounce(why = "")', "_distroAppData()"]);
+    assert.equal(await self._publishDistroAnnounce("a test"), true);
+    assert.equal(asked.length, 1);
+    const [path, [announceData, ratchet]] = asked[0];
+    assert.equal(path, "/distro/announce");
+    assert.equal(ratchet, false, "no ratchet: the node sends it on with the context flag unset (RFed.md §5.2)");
     const appData = MsgPack.pack([null, null, [LXMF.SF_RFED_DISTRO]]);
-    const announceData = Buffer.from(value).subarray(1);
     assert.equal(announceData.length, 64 + 10 + 10 + 64 + appData.length);
     const packet = new Packet();
     packet.packetType = Packet.ANNOUNCE;
@@ -339,7 +345,11 @@ test("app.js: the router gets OwnRatchets' store for this identity's lxmf.delive
     assert.doesNotMatch(app, /\.enableRatchets\(/, "only LXMRouter enables ratchets, on lxmf.delivery");
     assert.match(app, /\nIdentity\.ratchetStore = PeerRatchets;\n/);
     assert.match(methodBody("_ingestPropagatedBlob(lxmfData, label)"), /this\._lxmfRouter\.decryptPropagated\(lxmfData\.slice\(16\)\)/);
-    assert.match(methodBody("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex, sealed = null, syncSig = null)"), /peerIdentity\.encryptFor\(destHash, rest\)/);
+    assert.match(methodBody("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex)"), /peerIdentity\.encryptFor\(destHash, rest\)/);
+    // The distro's announce is made with no ratchet given, and handed in as one without.
+    const announce = methodBody('async _publishDistroAnnounce(why = "")');
+    assert.match(announce, /Rfed\.distroAnnounceData\(DistroManager\.identity, \{ appData \}\)/);
+    assert.match(announce, /Rfed\.distroAnnounce\(announce, false\)/);
 });
 
 test("a propagated message to an older ratchet is taken once the older ratchets were tried: _ingestPropagatedBlob gives a promise of it, /get purges it as read, and an rfed.link push is answered held only then", async (t) => {
@@ -371,13 +381,7 @@ test("a propagated message to an older ratchet is taken once the older ratchets 
             return [...node.keys()].map((k) => Buffer.from(k, "hex"));
         },
     }, { Link, Buffer, LXMessage, MsgPack, console: log });
-    const RFED_LINK_PUSH_HASHES = constValue("RFED_LINK_PUSH_HASHES", {
-        Cryptography, Buffer,
-        RFED_LINK_PUSH_DELIVERY: constValue("RFED_LINK_PUSH_DELIVERY"),
-        RFED_LINK_PUSH_LXMF: constValue("RFED_LINK_PUSH_LXMF"),
-        RFED_LINK_PUSH_NOTIFY: constValue("RFED_LINK_PUSH_NOTIFY"),
-    });
-    install(self, { RFED_LINK_PUSH_HASHES, DistroManager: { has: false }, Harness: { event() {} }, Buffer, console: log }, ["_onRfedLinkPush(link, requestId, pathHash, data)"]);
+    install(self, { Rfed, DistroManager: { has: false }, Harness: { event() {} }, Buffer, console: log }, ["_onRfedLinkPush(link, requestId, pathHash, data)"]);
 
     const taken = self._ingestPropagatedBlob(blob("ingested"), "test");
     assert.ok(taken instanceof Promise, "the older ratchets are tried later");
@@ -388,12 +392,14 @@ test("a propagated message to an older ratchet is taken once the older ratchets 
     assert.deepEqual(purged, [listed], "purged");
     assert.deepEqual(logs.filter((l) => l.includes("purged unread")), [], "as read, not unread");
 
+    // `/lxmf/delivery bin` on rfed.link (RFed.md §3.4): the path comes as its hash.
     const responses = [];
     const link = { sendResponse: (requestId, held) => responses.push([hex(requestId), held]) };
-    self._onRfedLinkPush(link, Buffer.from("01", "hex"), Buffer.from(RFED_LINK_PUSH_HASHES.lxmf, "hex"), blob("pushed"));
+    const lxmfDelivery = Cryptography.truncatedHash(Buffer.from("/lxmf/delivery", "utf8"));
+    self._onRfedLinkPush(link, Buffer.from("01", "hex"), lxmfDelivery, blob("pushed"));
     assert.deepEqual(responses, [], "not answered before the older ratchets were tried");
     await until(() => responses.length > 0);
-    assert.deepEqual(responses, [["01", true]], "held");
+    assert.deepEqual(responses, [["01", [true]]], "held: `[true]`, the node's proof of delivery");
 
     await until(() => emitted.length === 3);
     assert.deepEqual(emitted, ["ingested", "fetched", "pushed"]);
@@ -480,8 +486,8 @@ test("app.js over a lib older than ratchets (cached, or restored by a rollback):
 
     const peer = Identity.create();
     const OlderIdentity = { fromPublicKey: (key) => { const identity = Identity.fromPublicKey(key); return { encrypt: (data) => identity.encrypt(data) }; } };
-    const upload = compile("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex, sealed = null, syncSig = null)", {
-        Identity: OlderIdentity, Buffer, MsgPack, Harness: { error() {} }, console: quiet, syncClaimFor, buildSealedUpload,
+    const upload = compile("async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex)", {
+        Identity: OlderIdentity, Buffer, MsgPack, console: quiet,
     })({ _computePropagationStamp: async () => Buffer.alloc(32, 0x5a) });
     const toPeer = lxm(sender, lxmfHash(peer), "uploaded");
     const sent = Buffer.from(MsgPack.unpack(await upload(toPeer, hex(peer.getPublicKey())))[1][0]);

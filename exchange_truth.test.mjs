@@ -21,14 +21,17 @@
  * James, 2026-10-06 (DESIGN_PRINCIPLES §3, what a device owes its distro): an
  * upload for the distro that never left the device, because the exchange
  * could not carry its packet, is no failure and goes when the exchange is
- * back; one lost after it left still waits for the propagation link's next
- * coming-up. The last tests run that over the real PostInterface and the
- * real _followExchange (the staging case: a short drop, the propagation link
+ * back; one lost after it left still waits for the next coming-up of the
+ * link that carries it. Since RFed version 3 that is rfed.link, and the
+ * upload is Distro Sync, the request `/distro/sync` (RFed-spec-next RFed.md
+ * §5.5), proved by the node's `[true]`; until then it was the propagation
+ * link's LXMF upload. The last tests run that over the real PostInterface
+ * and the real _followExchange (the staging case: a short drop, rfed.link
  * still up). James, 2026-10-10 (DISTRO-SYNC-PROOF-DESIGN.md §5.3(a)): the
  * same holds for an upload that goes as a Resource, whose first
  * advertisement the exchange never sent; once that has left, the
- * Resource's own failure decides. Those run a real Resource over a real
- * propagation link (test_link_pair.mjs) whose packets the exchange carries.
+ * Resource's own failure decides. Those run a real request Resource over a
+ * real link (test_link_pair.mjs) whose packets the exchange carries.
  *
  * The real PostInterface runs against a scripted node (a fake fetch). The app
  * tests run the real shipped method bodies from app.js: the DM path over a
@@ -50,10 +53,11 @@ import PostInterface from "./lib/rns/interfaces/post_interface.js";
 import Cryptography from "./lib/rns/cryptography.js";
 import LXMF from "./lib/rns/lxmf/lxmf.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, syncProofKept } from "./lib/distro_outbox.js";
+import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import { linkPair } from "./test_link_pair.mjs";
 import { sealForSync } from "./lib/distro_sync.js";
+import * as Rfed from "./lib/rfed.js";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -962,24 +966,35 @@ test("the app follows the exchange: the dot on up and down, lost packets to the 
 // the device, and no coming-up followed, so it waited 35 s for an unrelated
 // link close. The web has the same chain: the exchange refuses a packet sent
 // while it is down, reports it lost, and the page treated it as a loss.
+// Since RFed version 3 what is owed goes as Distro Sync, `/distro/sync` on
+// rfed.link (RFed-spec-next RFed.md §5.5), proved by the node's `[true]`: the
+// same ruling holds for that request's packet, on the link that carries it
+// now, and a short drop leaves rfed.link up just as it left the propagation
+// link up.
 
 const DISTRO_METHODS = [
     "_followExchange(iface)", "_setStatus(s, type)", "_exchangeIsDown()", "_onPacketsLost({ packetHashes, reason, unsent = [] })",
-    "async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sealForDistroSync(packed, label)", "_distroSyncProofGoes(link)",
-    "_oweDistro(entry)", "async _sendDistroOutbox(link, trigger)",
+    "async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sealForDistroSync(packed, label)",
+    "_oweDistro(entry)", "_rfedCarrier()", "async _sendDistroOutbox(link, trigger)",
     "async _sendDistroNeverLeft(trigger)", "_distroAttemptOpen(entry, link)", "_unprovedSince(entry, comingUp)",
     "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)", "_dropMembershipOwedToOtherDistros()",
     "_distroOwedOutcome(entry, how, error, goesNow = false)", "_distroOwedNeverLeft(entry, error)",
-    "_uploadForDistro(link, propagationPacked, label)",
+    "async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
+    "_uploadForDistro(link, syncData, entry)", "_onDistroSyncRefused(entry, read)", "_rfedRefusalClosesLink(read, what)",
+    "_closeRefusedRfedLink(key, what)",
 ];
 
 const R = "0123456789abcdef0123456789abcdef";
 
 /**
  * The real distro-outbox path from app.js over the real PostInterface `iface`:
- * the propagation link is a stand-in whose packets go through
- * iface.sendData, so the exchange itself refuses, queues, carries or loses
- * them, and its events reach the page through the real _followExchange.
+ * rfed.link is a stand-in whose requests go through iface.sendData as one
+ * packet each, as Link sends a request that fits the MDU (keepWhenLost: the
+ * page decides a lost packet, and the request waits for the node's answer),
+ * so the exchange itself refuses, queues, carries or loses them, and its
+ * events reach the page through the real _followExchange. A request's id is
+ * its packet's truncated hash, as Link makes it. The node's answer is the
+ * test's (answer()).
  */
 function makeDistroClient(iface, { link: realLink = null } = {}) {
     const { sGet, sSet } = memoryStorage();
@@ -993,56 +1008,78 @@ function makeDistroClient(iface, { link: realLink = null } = {}) {
     };
     const quietLog = { log() {}, warn() {}, error() {} };
     const watches = [];     // the §1 watch's timers, which this test's clock never runs
-    const uploadOf = new Map();  // a packet's hash → the propagation upload it carries
+    const requestOf = new Map();  // a packet's hash → the request it carries: { path, data, answer, fail }
     let made = 0;
-    // `realLink`: this device's end of a real propagation link (resourceLink), whose uploads over the MDU go as real Resources.
+    // `realLink`: this device's end of a real link (resourceLink), whose requests over the MDU go as real request Resources.
     const link = realLink ?? {
         status: Link.ACTIVE,
-        newLinkPacket: (context, data) => {
+        sendRequestPacked(path, data, opts = {}) {
+            if (link.status === Link.CLOSED) throw new Error("the link is closed");
             const raw = rawPacket(0x30 + made++).raw;
-            uploadOf.set(Packet.fromBytes(raw).packetHash.toString("hex"), Buffer.from(data));
-            return { packetHash: Packet.fromBytes(raw).packetHash, pack: () => raw };
+            const packetHash = Packet.fromBytes(raw).packetHash;
+            const request = { path, data: Buffer.from(data), requestId: packetHash.subarray(0, 16) };
+            request.response = new Promise((resolve, reject) => { request.answer = resolve; request.fail = reject; });
+            request.response.catch(() => {});
+            requestOf.set(packetHash.toString("hex"), request);
+            iface.sendData(raw);
+            opts.onDelivered?.();
+            return request.requestId;
         },
-        _transmit: (raw) => { iface.sendData(raw); return raw; },
-        sendResource: async () => { throw new Error("no Resource in this test"); },
+        responseFor(requestId) {
+            const request = [...requestOf.values()].find((r) => r.requestId.equals(requestId));
+            return request ? request.response : Promise.reject(new Error("no request pending on this link"));
+        },
+        close() { link.status = Link.CLOSED; },
     };
     const env = {
-        Harness, console: quietLog, Buffer, Cryptography, LXMessage, LXMF, Packet: { NONE: 0x00 }, Link: { MDU: realLink ? Link.MDU : 100_000, ACTIVE: Link.ACTIVE },
+        Harness, console: quietLog, Buffer, Cryptography, Identity, LXMessage, LXMF, Rfed, Link: { MDU: Link.MDU, ACTIVE: Link.ACTIVE },
         DistroManager: { has: true, identity: distro, lxmfDeliveryHash: lxmfHash(distro), pubKey: distro.getPublicKey().toString("hex") },
         DistroOutboxStore: new DistroOutbox({ get: sGet, set: sSet }), sentCopyEntryId, channelSyncEntryId, ActiveTab: { held: true },
-        sealForSync, syncProofKept, Destination,
+        sealForSync, sGet, rfedRequestTimeoutMs: () => 30_000,
     };
     const self = {
-        ownHash: lxmfHash(me), _rns: { interfaces: [iface] }, _status: "connecting", _connType: "exchange", _onStatus: [],
+        ownHash: lxmfHash(me), _rns: { interfaces: [iface], transport: { requestPath() {} } }, _status: "connecting", _connType: "exchange", _onStatus: [],
+        _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 16, flexibility: 8, limit: null }, _rfedReopenArmed: new Set(),
         _pendingPacketHashes: new Map(), _distroOutboxInFlight: new Map(), _propComingUps: 0, _distroUnproved: new UnprovedUploads(),
         _distroUploads: new DistroUploads({
             log: quietLog,
             setTimer: (fn, ms) => { const timer = { fn, ms, cleared: false }; watches.push(timer); return timer; },
             clearTimer: (timer) => { timer.cleared = true; },
         }),
-        _propLink: link, _buildPropagationPacked: async (packed) => packed,
+        // rfed.link is up, its hello accepted.
+        _rfedLinks: new Map([["link", link]]),
+        // A stand-in stamp: distro_sync.test.mjs has the real one.
+        _computePropagationStamp: async () => Buffer.alloc(32, 0x5a),
+        _registerDistro: () => Promise.resolve(true),
         _onExchangeRegistered() {}, _onPageResume: (trigger) => resumes.push(trigger),
     };
     for (const signature of DISTRO_METHODS) self[methodName(signature)] = compile(signature, env)(self);
     return {
-        self, env, link, events, resumes, watches, uploadOf,
+        self, env, link, events, resumes, watches, requestOf,
         errors: () => events.filter((e) => e.kind === "error"),
         sentCopies: () => events.filter((e) => e.kind === "distro-sent-copy"),
         owed: () => env.DistroOutboxStore.list(),
-        /** What the exchange has carried to the node so far: every upload packet in a request, by hash. */
+        /** What the exchange has carried to the node so far: every Distro Sync packet in a request, by hash. */
         carried: (node) => node.requests.filter((r) => r.path === "/v1/interfaces/exchange")
             .flatMap((r) => (r.body.packets ?? []).map((b64) => Packet.fromBytes(Buffer.from(b64, "base64")).packetHash.toString("hex")))
-            .filter((hash) => uploadOf.has(hash)),
-        /** The node proves the upload whose packet has this hash (the proof handler's entry). */
-        prove: (hash) => {
-            const key = hash.slice(0, 32);
-            const pending = self._pendingPacketHashes.get(key);
-            if (!pending) return false;
-            self._pendingPacketHashes.delete(key);
-            pending.onProof?.(pending.messageId);
+            .filter((hash) => requestOf.has(hash)),
+        /** The node answers the request whose packet has this hash: `[true]` (unless given) is its proof. */
+        answer: (hash, value = [true]) => {
+            const request = requestOf.get(hash);
+            if (!request) return false;
+            request.answer(value);
             return true;
         },
+        /** A coming-up of rfed.link: the run after an accepted hello on a new link (_runAfterHello). */
+        comingUp: () => self._sendDistroOutbox(link, "hello"),
     };
+}
+
+/** A /distro/sync request's data, decoded, as the RFed node reads it (RFed.md §5.5): the mark, the message for the distro, the stamp. */
+function syncOf(marked) {
+    assert.ok(marked instanceof Uint8Array, "one bin");
+    const bytes = Buffer.from(marked);
+    return { mark: bytes.subarray(0, 16).toString("ascii"), sealed: bytes.subarray(16, -32) };
 }
 
 /** An interface the page follows from its first request (so its first "up" is initialization), registered and up, with the distro client over it. */
@@ -1074,15 +1111,15 @@ async function returnExchange(c, iface, node, clock, { check = false } = {}) {
     await eventually(() => c.self._status === "online", "online again on up");
 }
 
-test("the staging case: a short drop with the propagation link still up; the upload owed during it never left, is no failure, and goes when the exchange answers again, once", async (t) => {
+test("the staging case: a short drop with rfed.link still up; the Distro Sync owed during it never left, is no failure, and goes when the exchange answers again, once", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
     const { iface, c } = await upWithDistroClient(t, node, clock);
     await dropExchange(c, iface, node, clock);
-    assert.equal(c.link.status, Link.ACTIVE, "the propagation link never went STALE and never closed");
+    assert.equal(c.link.status, Link.ACTIVE, "rfed.link never went STALE and never closed");
 
-    // The user sends as the distro during the drop: the sent-copy is owed and attempted at once on the link that is up.
+    // The user sends as the distro during the drop: the sent-copy is owed and sent at once on the link that is up.
     await c.self._sendDistroSentCopy(R, "", "sent during the drop");
     await eventually(() => c.self._distroUnproved.neverLeftSize === 1, "the exchange said nothing of it was sent");
     const [entry] = c.owed();
@@ -1106,14 +1143,18 @@ test("the staging case: a short drop with the propagation link still up; the upl
     assert.deepEqual(c.resumes, ["exchange back"], "the return re-drives the persistent links as before");
     const carrying = await node.pending("exchange");
     const hashes = (request) => request.body.packets.map((b64) => Packet.fromBytes(Buffer.from(b64, "base64")).packetHash.toString("hex"));
-    assert.equal(carrying.body.packets.length, 1, "the owed upload left in this exchange");
+    assert.equal(carrying.body.packets.length, 1, "the owed Distro Sync left in this exchange");
     const [hash] = hashes(carrying);
-    assert.deepEqual(c.uploadOf.get(hash), Buffer.from(entry.packed, "base64"), "the LXMF message packed when the user acted, not a new one");
+    const request = c.requestOf.get(hash);
+    assert.equal(request.path, "/distro/sync");
+    const sync = syncOf(Rfed.decode(request.data));
+    assert.equal(sync.mark, "rfed.distro.sync");
+    assert.deepEqual(sync.sealed, Buffer.from(entry.sealed, "base64"), "the message sealed when the user acted, not a new one");
     carrying.respond(200, {});
     await eventually(() => c.self._distroUnproved.neverLeftSize === 0, "an upload of it has begun");
 
-    // Its proof makes it owed no more; the next return sends nothing.
-    assert.equal(c.prove(hash), true);
+    // The node's [true] makes it owed no more; the next return sends nothing.
+    assert.equal(c.answer(hash), true);
     await eventually(() => c.sentCopies().length === 1, "proved: said sent");
     assert.deepEqual(c.owed(), []);
     assert.deepEqual(c.errors(), []);
@@ -1127,8 +1168,8 @@ test("the staging case: a short drop with the propagation link still up; the upl
 test("the browser's \"online\" does not send it, and the exchange's answer to the check it makes does: the return is the interface's, never the window's", async (t) => {
     // PostInterface hooks the window's "online" to check(); the page's own
     // listener of it re-arms the links (_onPageResume) and, while the
-    // exchange is down, does nothing more. The upload goes when the exchange
-    // answers, not when the browser says it has a network.
+    // exchange is down, does nothing more. The Distro Sync goes when the
+    // exchange answers, not when the browser says it has a network.
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
@@ -1149,7 +1190,7 @@ test("the browser's \"online\" does not send it, and the exchange's answer to th
     carrying.respond(200, {});
 });
 
-test("an upload that left in a batch the exchange then failed is a loss: it does not go when the exchange answers again, and goes at the propagation link's next coming-up", async (t) => {
+test("a Distro Sync that left in a batch the exchange then failed is a loss: it does not go when the exchange answers again, and goes at rfed.link's next coming-up", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
@@ -1171,37 +1212,37 @@ test("an upload that left in a batch the exchange then failed is a loss: it does
     // The exchange answers again: nothing is retried on a failure.
     await returnExchange(c, iface, node, clock);
     await tick(); await tick();
-    assert.equal(node.requests.at(-1).body.packets.length, 0, "no upload went with the exchange's return");
+    assert.equal(node.requests.at(-1).body.packets.length, 0, "no Distro Sync went with the exchange's return");
     clock.fire(clock.armed());
     const next = await node.pending("exchange");
     assert.deepEqual(next.body.packets, [], "nor on the next poll: a failure waits for a coming-up");
     next.respond(200, {});
     await tick(); await tick();
-    assert.deepEqual(c.carried(node), [hash], "only the first upload ever left");
+    assert.deepEqual(c.carried(node), [hash], "only the first ever left");
     assert.equal(c.owed().length, 1, "still owed");
 
-    // The propagation link's next coming-up sends it.
-    await c.self._sendDistroOutbox(c.link, "established");
+    // rfed.link's next coming-up sends it.
+    await c.comingUp();
     const again = await node.pending("exchange");
     assert.equal(again.body.packets.length, 1, "the coming-up sent it");
     again.respond(200, {});
     const [, second] = c.carried(node);
-    assert.equal(c.prove(second), true);
+    assert.equal(c.answer(second), true);
     await eventually(() => c.sentCopies().length === 1, "proved");
     assert.deepEqual(c.owed(), []);
 });
 
-test("an upload queued behind a failed batch went into no request: it never left, and goes when the exchange answers again", async (t) => {
+test("a Distro Sync queued behind a failed batch went into no request: it never left, and goes when the exchange answers again", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
     const { iface, c } = await upWithDistroClient(t, node, clock);
-    // An exchange is in flight (the idle poll, carrying nothing) when the user acts: the upload is queued behind it.
+    // An exchange is in flight (the idle poll, carrying nothing) when the user acts: the request is queued behind it.
     clock.fire(clock.armed());
     const poll = await node.pending("exchange");
     assert.equal(poll.body.packets.length, 0);
     await c.self._sendDistroSentCopy(R, "", "queued behind a batch that failed");
-    await eventually(() => c.self._distroUploads._open.size === 1, "the upload was handed to the exchange");
+    await eventually(() => c.self._distroUploads._open.size === 1, "the request was handed to the exchange");
     poll.fail();
     await eventually(() => c.self._distroUnproved.neverLeftSize === 1, "the exchange said it went into no request");
     assert.deepEqual([c.carried(node), c.errors(), c.self._distroUnproved.size], [[], [], 0], "nothing sent, no failure, none recorded");
@@ -1210,6 +1251,27 @@ test("an upload queued behind a failed batch went into no request: it never left
     const carrying = await node.pending("exchange");
     assert.equal(carrying.body.packets.length, 1, "it goes at the return");
     carrying.respond(200, {});
+});
+
+test("a Distro Sync whose packet the node took after all is proved by its late [true]: owed no more, and nothing goes again", async (t) => {
+    // keepWhenLost: the request waits on after the exchange's loss report,
+    // and the node's answer, should it have taken the batch, is the truth.
+    quiet(t);
+    const clock = fakeTimers(t);
+    const node = fakeNode(t);
+    const { iface, c } = await upWithDistroClient(t, node, clock);
+    await c.self._sendDistroSentCopy(R, "", "taken in a batch that failed");
+    const carrying = await node.pending("exchange");
+    const [hash] = c.carried(node);
+    carrying.fail();
+    await eventually(() => c.errors().length === 1, "reported lost");
+    assert.equal(c.answer(hash), true, "the node had it after all");
+    await eventually(() => c.sentCopies().length === 1, "said sent on the late answer");
+    assert.deepEqual(c.owed(), [], "owed no more");
+    await returnExchange(c, iface, node, clock);
+    await c.comingUp();
+    await tick(); await tick();
+    assert.deepEqual(c.carried(node), [hash], "and it never goes again");
 });
 
 test("an upload for the distro is the only reader of `unsent`: a DM queued behind a failed batch fails at once, as ever (D3)", async (t) => {
@@ -1234,28 +1296,34 @@ test("an upload for the distro is the only reader of `unsent`: a DM queued behin
     assert.ok(c.events.some((e) => e.kind === "dm-lost" && e.detail.id === msg.id), "and the DM path treats it as lost, nothing sends it again");
 });
 
-// ── An upload owed to the distro that goes as a Resource (app.js) ──────────
+// ── A Distro Sync that goes as a request Resource (app.js) ─────────────────
 //
 // James, 2026-10-10 (DISTRO-SYNC-PROOF-DESIGN.md §5.3(a), under his ruling
-// of 2026-10-06): a Resource upload whose first advertisement no interface
-// could carry never left the device. It is no failure, the Resource is
-// cancelled on this device and the propagation link kept, and it goes at the
-// exchange's return like a packet that never left. Once its first
-// advertisement has left, the Resource's own retries and failure decide, as
-// before (ruling of 2026-10-04). Every sent copy over the link MDU is a
-// Resource today, and with the sync proof every upload for the distro is.
+// of 2026-10-06): an upload that goes as a Resource and whose first
+// advertisement no interface could carry never left the device. It is no
+// failure, the Resource is cancelled on this device and the link kept, and
+// it goes at the exchange's return like a packet that never left. Once its
+// first advertisement has left, the Resource's own retries and failure
+// decide, as before (ruling of 2026-10-04). Since RFed version 3 a Distro
+// Sync over the link MDU is a request Resource on rfed.link (RNS/Link.py
+// request()), and the node's [true] to it is its proof.
 
 /**
- * A real propagation link (test_link_pair.mjs): this device's end `a` sends
- * through the exchange `iface`, and the node's end `b` takes every Resource;
- * what `b` sends back reaches `a` directly, as the node's answers would.
+ * A real rfed.link (test_link_pair.mjs): this device's end `a` sends
+ * through the exchange `iface`, and the node's end `b` takes every request
+ * Resource; what `b` sends back reaches `a` directly, as the node's answers
+ * would. `b` answers each request `[true]` once it holds it, the node's
+ * proof of a Distro Sync, unless `answers` is false.
  */
-function resourceLink(iface) {
+function resourceLink(iface, { answers = true } = {}) {
     const { a, b } = linkPair();
     a.destination = { rns: { sendData: (raw) => iface.sendData(raw) } };
     b.setResourceStrategy(Link.ACCEPT_ALL);
     const received = [];
-    b.on("resource", ({ data }) => received.push(Buffer.from(data)));
+    b.on("request", ({ requestId, path, data }) => {
+        received.push({ path: Buffer.from(path), data: Buffer.from(data) });
+        if (answers) b.sendResponse(requestId, [true]);
+    });
     return { a, b, received };
 }
 
@@ -1285,8 +1353,11 @@ async function carryUntil(node, b, done, what, { deliver = true } = {}) {
 /** The hashes of the packets one exchange carries, by context. */
 const carriedContexts = (request) => (request.body.packets ?? []).map((b64) => Packet.fromBytes(Buffer.from(b64, "base64")).context);
 
-/** Over the link MDU, so the upload of its sent copy goes as a Resource. */
-const LONG = "a sent copy over the link MDU, so its upload is a Resource: ".padEnd(900, "x");
+/** Over the link MDU, so its Distro Sync goes as a request Resource. */
+const LONG = "a sent copy over the link MDU, so its Distro Sync is a request Resource: ".padEnd(900, "x");
+
+/** `/distro/sync` as the request's path hash. */
+const DISTRO_SYNC_PATH_HASH = Cryptography.truncatedHash(Buffer.from("/distro/sync", "utf8"));
 
 async function upWithResourceClient(t, node) {
     const iface = new PostInterface("Retichat Web", "https://node.example/reticulum", "ab".repeat(16));
@@ -1301,22 +1372,24 @@ async function upWithResourceClient(t, node) {
     return { iface, c, a, b, received };
 }
 
-test("the staging case for a Resource upload: its first advertisement never left in a short drop, so the upload never left: no failure, the Resource cancelled on this device and the link kept, and it goes when the exchange answers again, at once and once (James, 2026-10-10)", async (t) => {
+test("the staging case for a Distro Sync that goes as a request Resource: its first advertisement never left in a short drop, so it never left: no failure, the Resource cancelled on this device and rfed.link kept, and it goes when the exchange answers again, at once and once (James, 2026-10-10)", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
     const { iface, c, a, b, received } = await upWithResourceClient(t, node);
     await dropExchange(c, iface, node, clock);
 
-    // The user sends as the distro during the drop: its sent copy is over the MDU, so the upload is a Resource.
+    // The user sends as the distro during the drop: its sent copy is over the MDU, so the Distro Sync is a request Resource.
     await c.self._sendDistroSentCopy(R, "", LONG);
     const [entry] = c.owed();
-    assert.ok(Buffer.from(entry.packed, "base64").length > Link.MDU, "a Resource upload");
-    await eventually(() => c.self._distroUnproved.neverLeftSize === 1, "the exchange said its first advertisement went into no request");
+    assert.ok(Buffer.from(entry.sealed, "base64").length > Link.MDU, "a request Resource");
+    await eventually(() => a.outgoingResources.length === 1 || c.self._distroUnproved.neverLeftSize === 1, "its request Resource advertised into the down exchange");
+    await eventually(() => c.self._distroUnproved.neverLeftSize === 1,
+        "the exchange said its first advertisement went into no request, and the page took it as never left (a request Resource's first advertisement tracked for the loss report)");
     assert.equal(c.self._distroUnproved.neverLeft(entry), true, "decided never left");
     assert.deepEqual([c.self._distroUnproved.size, c.self._propComingUps], [0, 0], "no failure recorded, and no coming-up since");
     assert.deepEqual(c.errors(), [], "no failure: the Harness hears none");
-    assert.equal(a.status, Link.ACTIVE, "the propagation link is kept");
+    assert.equal(a.status, Link.ACTIVE, "rfed.link is kept");
     assert.deepEqual(a.outgoingResources, [], "the Resource was cancelled on this device");
     assert.equal(c.self._pendingPacketHashes.size, 0, "and its advertisement's entry went with it");
 
@@ -1327,21 +1400,22 @@ test("the staging case for a Resource upload: its first advertisement never left
     assert.equal(c.self._distroUploads._open.size, 0, "the upload is decided");
     assert.deepEqual(received, [], "nothing reached the node");
     assert.deepEqual(clock.timers.filter((x) => !x.cleared && !x.fired).map((x) => x.ms), [PostInterface.BACKOFF_FIRST_MS],
-        "the Resource's own timers went with it: only the exchange's backoff is armed");
+        "the request's and the Resource's own timers went with it: only the exchange's backoff is armed");
 
-    // The exchange answers again: that is the event. The upload goes in the next exchange, before any timer fires: no 35 s wait.
+    // The exchange answers again: that is the event. It goes in the next exchange, before any timer fires: no 35 s wait.
     await returnExchange(c, iface, node, clock);
     const fired = clock.timers.filter((x) => x.fired).length;
     const carrying = await node.pending("exchange");
-    assert.deepEqual(carriedContexts(carrying), [Packet.RESOURCE_ADV], "a new Resource's first advertisement left with the exchange's return");
+    assert.deepEqual(carriedContexts(carrying), [Packet.RESOURCE_ADV], "a new request Resource's first advertisement left with the exchange's return");
     assert.equal(c.self._distroUnproved.neverLeftSize, 0, "an upload of it has begun");
-    await carryUntil(node, b, () => received.length === 1 && c.sentCopies().length === 1, "the node took it, and it was proved");
+    await carryUntil(node, b, () => received.length === 1 && c.sentCopies().length === 1, "the node took it and answered [true]");
     assert.equal(clock.timers.filter((x) => x.fired).length, fired, "no timer was fired for it: the return sent it");
-    assert.deepEqual(received[0], Buffer.from(entry.packed, "base64"), "the LXMF message packed when the user acted, once");
+    assert.ok(received[0].path.equals(DISTRO_SYNC_PATH_HASH), "/distro/sync");
+    assert.deepEqual(syncOf(received[0].data).sealed, Buffer.from(entry.sealed, "base64"), "the message sealed when the user acted, once");
     assert.deepEqual([c.owed(), c.errors(), c.self._distroUnproved.size, c.self._distroUnproved.neverLeftSize], [[], [], 0, 0], "owed no more");
 });
 
-test("a Resource upload whose first advertisement left: a loss report for it decides nothing, and the Resource's own failure is a loss that waits for the propagation link's next coming-up, never the exchange's return (ruling of 2026-10-04)", async (t) => {
+test("a Distro Sync request Resource whose first advertisement left: a loss report for it decides nothing, and the Resource's own failure is a loss that waits for rfed.link's next coming-up, never the exchange's return (ruling of 2026-10-04)", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
@@ -1353,6 +1427,7 @@ test("a Resource upload whose first advertisement left: a loss report for it dec
     const carrying = await node.pending("exchange");
     assert.deepEqual(carriedContexts(carrying), [Packet.RESOURCE_ADV], "its first advertisement left");
     const [resource] = a.outgoingResources;
+    const tracked = c.self._pendingPacketHashes.size;
     carrying.fail();
     await eventually(() => iface.isDown && c.self._status === "offline", "down");
     await tick(); await tick();
@@ -1361,7 +1436,7 @@ test("a Resource upload whose first advertisement left: a loss report for it dec
         "no failure and no never-left: the loss report for an advertisement that left decides nothing");
     assert.equal(c.self._distroUploads._open.size, 1, "the upload is still open");
     assert.equal(resource.status, Resource.ADVERTISED, "the Resource goes on: its own retries decide");
-    assert.equal(c.self._pendingPacketHashes.size, 1, "its first advertisement is still tracked");
+    assert.equal(c.self._pendingPacketHashes.size, tracked, "the loss report took nothing away");
 
     // The exchange answers again: nothing goes for it (it did not never leave), and the Resource is untouched.
     await returnExchange(c, iface, node, clock, { check: true });
@@ -1378,10 +1453,10 @@ test("a Resource upload whose first advertisement left: a loss report for it dec
     }
     assert.equal(resource.status, Resource.FAILED, "the Resource failed by its own retries");
     await eventually(() => c.errors().length === 1, "decided lost");
-    assert.match(c.errors()[0].detail.message, /^its Resource failed \(no response to the resource advertisement\)$/, "a loss, and reported");
+    assert.match(c.errors()[0].detail.message, /^its request failed \(.*no response to the resource advertisement.*\)$/, "a loss, and reported");
     assert.deepEqual([c.self._distroUnproved.neverLeft(entry), c.self._distroUnproved.at(entry)], [false, 0],
         "a failure recorded at the coming-up it was decided at, not a never-left");
-    assert.equal(c.self._pendingPacketHashes.size, 0, "its advertisement's entry went with the Resource");
+    assert.equal(c.self._pendingPacketHashes.size, 0, "nothing of it is left for the loss report");
     assert.equal(a.status, Link.ACTIVE, "the link is kept");
 
     // The exchange's return sends nothing for a failure.
@@ -1391,9 +1466,9 @@ test("a Resource upload whose first advertisement left: a loss report for it dec
     assert.equal(a.outgoingResources.length, 0, "nothing went at the exchange's return");
     assert.deepEqual(received, []);
 
-    // The propagation link's next coming-up sends it, and the node takes it.
-    await c.self._sendDistroOutbox(a, "established");
-    await carryUntil(node, b, () => received.length === 1 && c.sentCopies().length === 1, "uploaded again at the coming-up, and proved");
-    assert.deepEqual(received[0], Buffer.from(entry.packed, "base64"));
+    // rfed.link's next coming-up sends it, and the node takes it and answers [true].
+    await c.comingUp();
+    await carryUntil(node, b, () => received.length === 1 && c.sentCopies().length === 1, "sent again at the coming-up, and proved");
+    assert.deepEqual(syncOf(received[0].data).sealed, Buffer.from(entry.sealed, "base64"));
     assert.deepEqual([c.owed(), c.self._distroUnproved.size], [[], 0], "owed no more");
 });

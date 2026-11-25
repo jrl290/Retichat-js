@@ -163,14 +163,19 @@ test("the channel sender sends nothing a link packet cannot carry, and mines no 
     // rfed.link (lib/channel_publish.js), which the link sizes as RNS/Link.py
     // request() does: one REQUEST packet up to the MDU, a request Resource
     // over it. Every size can be sent, so no stamp is mined for nothing, and
-    // no over-MTU frame can reach the exchange.
+    // no over-MTU frame can reach the exchange. In RFed version 3 the
+    // request's data is `[channel, post, stamp or nil]` (RFed.md §4.2,
+    // lib/rfed.js channelPublish).
     const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8");
     const at = appSource.indexOf("\n    async sendChannelMessage(channelName, content) {");
     assert.notEqual(at, -1);
     const send = appSource.slice(at, appSource.indexOf("\n    },\n", at));
-    assert.match(send, /link\.sendRequestPacked\(CHANNEL_PUBLISH_PATH, MsgPack\.pack\(finalPayload\)/,
-        "the post goes as the link's request, which the link sizes");
+    assert.match(send, /const publish = Rfed\.channelPublish\(channelBytes, postBytes, stamp\);/,
+        "the post goes as /channel/publish [channel, post, stamp or nil]");
+    assert.match(send, /link\.sendRequestPacked\(CHANNEL_PUBLISH_PATH, publish, \{/,
+        "as the link's request, which the link sizes");
     assert.doesNotMatch(send, /link\.send\(|sendResource\(/, "never a raw packet or a bare Resource the sender sizes itself");
+    assert.doesNotMatch(send, /Link\.MDU/, "nor sized against the MDU by the sender, before or after its stamp is mined");
     // Its signature holds a brace (options = {}), so it is cut by its neighbours.
     const from = linkSource.indexOf("\n    _sendRequestPayload(requestPayload, options = {}) {");
     assert.notEqual(from, -1, "Link._sendRequestPayload is missing");

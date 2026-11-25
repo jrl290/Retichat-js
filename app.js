@@ -36,8 +36,6 @@ import {
     channelIdentity,
     channelLxmPack,
     channelLxmUnpack,
-    channelComputeStamp,
-    rfedDeliveryDestHash,
 } from "./lib/rns/reticulum.js";
 import MsgPack from "./lib/rns/msgpack.js";
 import Cryptography from "./lib/rns/cryptography.js";
@@ -63,10 +61,11 @@ import { senderKeyEntry, statusChangeVerdict, packedMessage, packedHeld } from "
 import { AttachmentStore, attachmentKey, keysOf } from "./lib/attachment_store.js";
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
+import * as Rfed from "./lib/rfed.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId, syncProofKept } from "./lib/distro_outbox.js";
+import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
 import { groupSyncFields, groupSyncDisposition, inviteMembers } from "./lib/group_sync.js";
-import { sealForSync, syncClaimFor, buildSealedUpload } from "./lib/distro_sync.js";
+import { sealForSync } from "./lib/distro_sync.js";
 import { HeldGroupArrivals, FilteredInvites, DistroLeftGroups, KnownSiblings } from "./lib/group_distro.js";
 import { MAX_ATTACHMENTS, attachmentRefusal, estimatePackedSize, formatSize } from "./lib/attachment_limits.js";
 import { withoutLocation } from "./lib/photo_metadata.js";
@@ -95,7 +94,12 @@ const DEFAULT_CONFIG = {
 
     // RFed node identity hash. Used as the root for deriving propagation
     // and other capability destination hashes. Hidden default matches iOS.
-    rfedNodeHash: "7e5ff856dc2aa0fbc9fc8831b62d2834",
+    // A node of RFed version 3 (RFed-spec-next RFed.md §2, §11): this is
+    // the private test network's node, which stands in until the
+    // version-3 node beside today's on the NAS is deployed (the plan's
+    // answer 1). Before release it becomes that node's, as for the apps.
+    // Today's NAS node (7e5ff856...) is of version 2, and is not used.
+    rfedNodeHash: "555b67301ca172f552768afb8c854654",
 
     // Explicit LXMF propagation override. Empty = derive from RFed node hash.
     lxmfPropagationOverride: "",
@@ -175,60 +179,76 @@ const RESPONSE_MAX_GRACE_MS = 10_000;
 //
 // So nothing re-attempts on a schedule. A failed operation waits for evidence
 // that the service is back, exactly like the reference waits for a path.
-// ── rfed.link: one link for all of RFed ──────────────────────────────────
+// ── rfed.link: one link for all of RFed (RFed version 3) ─────────────────
 //
-// RFed-spec/Link.md. Every legacy destination is also reachable on the
-// single `rfed.link` destination, addressed by request path instead of by
-// destination hash: the aspect chain with `.` → `/`, plus the verb when the
-// chain does not already name it. Payloads and responses are byte-identical;
-// only the routing differs. This map is the client's copy of the node's
-// `link_session::paths` table — NEVER rename an entry in place, a path is
-// hashed into the wire request and a rename is a silent 404 against every
-// deployed node.
+// RFed-spec-next RFed.md, version 3, "the standard" (§ numbers are its):
+// everything this device asks of its node, and everything the node sends a
+// device that is connected, travels on one link to the node's `rfed.link`,
+// the node's one RFed address (§2, §3). The node's `rfed.link` announce
+// says its version and the cost of a post, `[name, cost, version, backup]`
+// (lib/rfed.js readNodeAnnounce); only a node that announces 3 is used
+// (§11.1), and a chosen node of an old version gives way to the default
+// (_rfedOldVersion, James 2026-11-24: "Use the default"). On each new link
+// the device identifies with Reticulum's identify and says `/hello
+// [active, since]`, and the link counts as up only once the node answers
+// `[true, ...]` (§3.1, _ensureRfedLink); a refused hello closes it. The
+// hello's answer lists what the node holds for the device, and what
+// follows it is _runAfterHello's: the differences, then the pulls, in
+// James's order (the Distro, LXMF, then the channels). Every request is a
+// path on that link (lib/rfed.js PATH) with one msgpack value, and every
+// answer `[true, ...]` or `[false, reason]` (§3.3), read by lib/rfed.js.
+// The node's two pushes come on the same link as requests,
+// `/channel/delivery [channel, post]` and `/lxmf/delivery bin`, and the
+// device's answer is the proof of delivery: `[true]`, `[false, "failed"]`
+// or `[false, "invalid"]` (§3.4, _onRfedLinkPush).
 //
-// Migration (Link.md "Migration"): a node that has announced `rfed.link` gets
-// every control-plane request on that one link; a node that has not gets the
-// legacy per-aspect links, unchanged. So this client works against both.
-const RFED_LINK_PATHS = {
-    "channel:/rfed/subscribe":                "/channel/subscribe",
-    "channel:/rfed/unsubscribe":              "/channel/unsubscribe",
-    "channel.pull:/rfed/pull":                "/channel/pull",
-    "channel.stream:/rfed/channel/stream/open": "/channel/stream/open",
-    "distro.register:/rfed/distro/register":  "/distro/register",
-    "distro.register:/rfed/distro/announce":  "/distro/announce",
-    "distro.register:/rfed/pull":             "/distro/pull",
-    "distro.unregister:/rfed/distro/unregister": "/distro/unregister",
-    "distro.list:/rfed/distro/list":          "/distro/list",
-};
-// Node → client paths, pushed as REQUESTS on the bound link. The client's
-// response is the node's delivery proof. Both delivery paths start with a
-// 16-byte hash meaning different things: the PATH is the discriminator.
-const RFED_LINK_PUSH_DELIVERY = "/delivery";
-const RFED_LINK_PUSH_LXMF = "/lxmf/delivery";
-const RFED_LINK_PUSH_NOTIFY = "/notify";
-// A REQUEST carries truncated_hash(path), not the path (RNS/Link.py request()).
-const RFED_LINK_PUSH_HASHES = {
-    delivery: Cryptography.truncatedHash(Buffer.from(RFED_LINK_PUSH_DELIVERY, "utf8")).toString("hex"),
-    lxmf:     Cryptography.truncatedHash(Buffer.from(RFED_LINK_PUSH_LXMF, "utf8")).toString("hex"),
-    notify:   Cryptography.truncatedHash(Buffer.from(RFED_LINK_PUSH_NOTIFY, "utf8")).toString("hex"),
-};
+// Today's protocol is gone from this client: the per-aspect destinations
+// (rfed.channel, rfed.channel.stream, rfed.channel.pull, rfed.distro.*,
+// rfed.node) and the map of their paths onto rfed.link, the device's
+// rfed.delivery inbox, the stream opens (/channel/stream/open,
+// /propagation/stream/open), /distro/list, the signed payloads
+// `[value, public key, signature]`, the pushes /delivery and /notify, the
+// bare true/false and byte-code answers, and the Distro Sync proof inside
+// an LXMF upload (Distro Sync goes by /distro/sync, §5.5).
+
+// How old the held link's last accepted hello may grow before the next
+// request on it goes after a new hello (§10: a hello renews everything the
+// device has at the node, and a device that holds one link for weeks says
+// hello on it again before 30 days are over; the phones say it again when
+// the last one is a day old, the plan's §10). No timer: the next request is
+// the event.
+const RFED_HELLO_RENEW_MS = 24 * 3600 * 1000;
+
+// A Distro's announce is handed in again at a hello a day or more after
+// this device last handed one in at that node (§5.2, the third rule).
+const RFED_DISTRO_ANNOUNCE_AGAIN_MS = 24 * 3600 * 1000;
+
+// At a hello, the pages of /channel/pull a channel the hello lists as
+// waiting is pulled for at most, page after page while the node says more,
+// as the phones pull (iOS RfedChannelClient.pushPullPages, Android
+// ACTIVE_EDGE_PULL_PAGES). What is left after them comes with the channel's
+// "Load earlier messages".
+const RFED_HELLO_PULL_PAGES = 8;
+
+// What the user is told when the node chosen in Settings announces an old
+// version and the default node is used instead (James, 2026-11-24: "Use
+// the default"; the apps' own words).
+const RFED_OLD_VERSION_NOTICE = "Your RFed node runs an older version, so Retichat now uses its default node";
 
 // The largest request rfed.link takes from the node: RNS
 // Destination.max_request_size, which this link checks against a request
 // Resource's advertised data size d (Link.maxRequestSize; RNS/Link.py:1036-1042).
-// A push is the only request the node sends here (Link.md "Path map — node →
-// client"), and the largest one a client must take is an /lxmf/delivery
-// carrying a message at LXMF's delivery limit. rfed pushes the propagation
-// form it stored (lxmf_propagation.rs dispatch_live_or_notify, distro.rs
-// fan-out: stamp already stripped by validate_pn_stamps), inside the request
-// Reticulum-rust builds (link.rs request(), as RNS/Link.py request()):
+// A push is the only request the node sends here (§3.3, node to device),
+// and the largest one a device must take is an /lxmf/delivery carrying a
+// message at LXMF's delivery limit, as a msgpack bin: the message as LXMF
+// stores it (dest(16) | the encrypted part, the stamp taken off), inside
+// the request Reticulum builds (RNS/Link.py request()):
 //
 //   packed LXMF at LXMF's delivery limit (LXMRouter.DELIVERY_LIMIT KB)   1,000,000 B
 //   propagation form: dest(16) | Identity.encrypt(packed[16:]), so        +     96 B
 //     ephemeral X25519 key 32 + Token IV 16 + HMAC 32
 //     + PKCS7 padding, at most 16
 //   request envelope: msgpack [f64 timestamp, bin path hash, bin data]   +     33 B
-//     (link_session.rs push_request encodes the payload as Binary):
 //     fixarray 1 + f64 (0xcb) 9 + bin8 header 2 + path hash 16
 //     + bin32 header 5
 //   ----------------------------------------------------------------------------
@@ -236,9 +256,9 @@ const RFED_LINK_PUSH_HASHES = {
 //
 // Anything larger is refused at its advertisement (RCL) before a part is
 // fetched, so a misbehaving node cannot make the tab hold a multi-MiB split
-// push. The node's request then fails and the blob goes to the pull path
-// (Link.md "The response is the delivery proof"), where it comes as a
-// response, which this limit does not bound.
+// push. The node's request then fails, which counts as not delivered
+// (§3.4), and the item waits in its queue for the device's next pull, where
+// it comes as a response, which this limit does not bound.
 const LXMF_PROPAGATION_FORM_OVERHEAD = 32 + 16 + 32 + 16;
 const RFED_PUSH_REQUEST_ENVELOPE = 1 + 9 + 2 + 16 + 5;
 const RFED_LINK_MAX_REQUEST_SIZE = LXMRouter.DELIVERY_LIMIT * 1000
@@ -251,14 +271,14 @@ const RFED_LINK_FAILED = "link_failed";
 
 // ── Persistent links: the app-links model (app-links/src/lib.rs 414-497) ────
 //
-// rfed.link (and the legacy rfed.channel.stream link) and the propagation
-// link are held open while something is bound to them, like
+// rfed.link and the propagation link are held open while something is
+// bound to them, like
 // AppLinks::open_persistent on iOS and Android. When one that had been
 // ESTABLISHED closes under us, it is re-opened once, straight away: a
 // one-shot "reopen armed" flag is consumed on the close
 // (handle_tracked_outbound_closed / consume_reconnect_arm) and armed again
-// by the next successful establishment and by explicit events — any rfed.*
-// announce, the page coming back online, becoming visible, or returning
+// by the next successful establishment and by explicit events — the node's
+// rfed.link announce, the page coming back online, becoming visible, or returning
 // from the back/forward cache (Android ON_RESUME, iOS scenePhase .active),
 // and the exchange coming back after it went down (PostInterface "up" after
 // "down": app-links interface_online, lib.rs:1040). Those events also
@@ -281,14 +301,12 @@ const RFED_LINK_FAILED = "link_failed";
 // Only a close we did not ask for re-opens: TIMEOUT (the keepalive watchdog,
 // or no answer at all) or DESTINATION_CLOSED (the node's LINKCLOSE). Every
 // close this client makes is INITIATOR_CLOSED — disconnect() when another
-// tab takes over, and the teardown after an identify refusal (0xF0/0xF1) —
-// and never re-opens: a taken-over tab would take rfed's one binding per
-// subscriber back from the active tab, and a refusal would become an
-// establish, refuse, close loop.
-//
-// rfed.channel.stream is persistent for completeness: no mapped path opens
-// it any more (RFED_LINK_PATHS sends every stream-open over rfed.link).
-const RFED_PERSISTENT_KEYS = ["link", "channel.stream"];
+// tab takes over, a hello the node did not accept (§3.1), and the teardown
+// after a request refused `no_identity` or `no_hello` — and never re-opens:
+// a taken-over tab would take the device's one link at the node back from
+// the active tab (a hello makes its link the device's link there, §3.2),
+// and a refusal would become an establish, refuse, close loop.
+const RFED_PERSISTENT_KEYS = ["link"];
 
 // How long a pending operation stays eligible for re-driving, mirroring
 // LXMRouter.PR_PATH_TIMEOUT, then it gives up rather than firing against a
@@ -1311,8 +1329,9 @@ function attachmentPreview(m) {
 //
 //  A distro blob reaches this device on more than one path, and nothing
 //  upstream guarantees it arrives once:
-//    * live fanout as a DATA packet on rfed.delivery,
-//    * the deferred-queue PULL we run on connect and after every register,
+//    * a /lxmf/delivery push on rfed.link (RFed.md §3.4),
+//    * the /distro/pull the run after a hello makes when its answer lists
+//      something waiting under the distro (RFed.md §3.2, §5.4),
 //    * a fresh fanout whenever an RFed node re-ingests the same blob from a
 //      federation peer (the blob store dedupes, the fanout does not).
 //  All of them carry the same LXMF message, so we key on the message itself —
@@ -2364,7 +2383,23 @@ const ChannelStore = {
         this._notify();
     },
 
-    /** Update stamp cost from server. */
+    /** Every channel is at `rfedNodeHash`, the node this device uses: the
+     *  web has one node, and a channel joined at another (one the user gave
+     *  up, or of an old version: RFed.md §11.1) moves to it, where the
+     *  node's hello subscribes it (iOS RfedChannelClient.moveChannels).
+     *  Returns how many moved. */
+    moveToNode(rfedNodeHash) {
+        let moved = 0;
+        for (const ch of this._channels.values()) {
+            if (ch.rfedNodeHash !== rfedNodeHash) { ch.rfedNodeHash = rfedNodeHash; moved++; }
+        }
+        if (moved) { this._save(); this._notify(); }
+        return moved;
+    },
+
+    /** Update stamp cost from server. Today's protocol's (a subscription's
+     *  answer carried it); RFed version 3 has a post's cost from the node's
+     *  announce (RnsClient._rfedPostCost), and nothing sets this any more. */
     setStampCost(channelName, cost) {
         const ch = this._channels.get(channelName);
         if (ch) { ch.stampCost = cost; this._save(); }
@@ -2489,11 +2524,35 @@ const RnsClient = {
     _propagationPathRequested: false,
     _propagationInitialized: false,
     // Persistent links (RFED_PERSISTENT_KEYS): the keys whose one-shot
-    // re-open is armed, and the count of rfed.link establishments. A channel
-    // is pulled once per rfed.link generation (_rfedPullState .gen), as
-    // Android's rfedLinkGeneration and iOS's ConversationView do.
+    // re-open is armed, and the count of rfed.link establishments (each
+    // pull records the generation it completed on, _rfedPullState .gen).
     _rfedReopenArmed: new Set(),
     _rfedLinkGeneration: 0,
+    // The node's rfed.link announce as this connection last heard it
+    // (lib/rfed.js readNodeAnnounce: { name, cost, version, backup }), and
+    // LXMF's terms at the node from its lxmf.propagation announce
+    // (readPropagationTerms: { cost, flexibility, limit }), which Distro
+    // Sync is stamped at (§5.5). Null until heard.
+    _rfedNode: null,
+    _rfedLxmfTerms: null,
+    // The last hello the node accepted on the link that is up: { link,
+    // answer (lib/rfed.js readHello), at }. Its VIP cost is a post's cost
+    // (§4.2), its age decides a renewal (RFED_HELLO_RENEW_MS).
+    _rfedHello: null,
+    // One run of what follows a hello at a time (_runAfterHello): the run
+    // under way, and the newest accepted hello waiting for it to end.
+    _rfedHelloRun: null,
+    _rfedHelloParked: null,
+    // A hello said again on the link that is up, while it is on its way
+    // (_rfedHelloAgain): { link, hello }.
+    _rfedHelloAgainInFlight: null,
+    // Why this device is telling its node to forget it (_forgetAtNode), or
+    // null: while it is, nothing follows a hello.
+    _rfedForgetting: null,
+    // The nodes found in this page to announce an old version (§11.1), and
+    // what the user is told about it (App._applyStatusDot shows it).
+    _rfedOldNodes: new Set(),
+    rfedNotice: null,
     _propReopenArmed: false,
     _distroPullInFlight: null,
     // Why each stopped connection (its Reticulum instance, `_rns`) was
@@ -2501,35 +2560,31 @@ const RnsClient = {
     // that it was cancelled by that, never that it failed (the truth rule).
     _stopReasons: new WeakMap(),
     _stopWhy: null,
-    // The distro (its hash) whose registration with RFed has been asked for
-    // and not yet answered yes in this connection. Every new rfed.link
-    // registers it again, once, until one does (_registerOwedDistro).
-    _distroRegistrationOwed: null,
     _pageHooks: null,
     _rfedOpenedChannelHashes: new Set(),
     // The name of the channel whose screen is open, or null: the UI's to
-    // say (App._wire sets it). A page event and a new rfed.link pull that
-    // channel alone, as the phones pull a channel only while its screen is
-    // open (_pullChannelOnScreen).
+    // say (App._wire sets it).
     channelOnScreen: () => null,
     // channelHash → { inFlight, morePending, gen }: gen is the rfed.link
     // generation of the last pull that completed.
     _rfedPullState: new Map(),
-    _rfedStampRefreshed: new Set(),
+    // channelHash → the /channel/subscribe of this connection for it, once
+    // asked, or one the last accepted hello listed as it is here (§3.2):
+    // what is subscribed is not asked again until the next hello says the
+    // node has lost it.
     _rfedSubscriptionPromises: new Map(),
     // channelHash → the /channel/unsubscribe of a channel being left, until
     // rfed answers it: a subscription to that channel waits for it, so a
     // join right after a leave (the user's, or a sibling's, §17.12) is never
     // overtaken by the leave it follows (DESIGN_PRINCIPLES §5).
     _rfedUnsubscribes: new Map(),
-    _rfedStreamPromises: new Map(),
     // This device's channel posts until rfed's answer to each publish, or
     // its echo of the post, decides it (lib/channel_publish.js).
     _channelPublishes: new ChannelPublishes(),
     _rfedSendChain: Promise.resolve(),
     // The uploads made for the distro (the §17.11 sent-copy, the §17.12
-    // membership message) until the propagation node proves each
-    // (lib/distro_upload.js, _uploadForDistro).
+    // membership message), each a /distro/sync on rfed.link, until the
+    // node's [true] proves it (lib/distro_upload.js, _uploadForDistro).
     _distroUploads: new DistroUploads(),
     // id → { link, packed, upload }: the entries owed to the distro
     // (DistroOutboxStore) whose upload is under way, from its build until
@@ -2544,10 +2599,12 @@ const RnsClient = {
     // decides, or a build for a link that is gone, which never leaves and
     // holds nothing back, so disconnect() need not clear it.
     _distroOutboxInFlight: new Map(),
-    // How many times the propagation link has come up in this page: each
-    // "established", and each "recovered" of the current link from STALE
-    // (James, 2026-10-03: both are the link coming up). Each one runs one
-    // flush of what the distro is owed, which takes the new value
+    // How many times the link that carries what the distro is owed has
+    // come up in this page: rfed.link since RFed version 3 (§5.5), each
+    // hello the node accepted on a new link, and each "recovered" of the
+    // current link from STALE (James, 2026-10-03, of the propagation link
+    // that carried it before: both are the link coming up). Each one runs
+    // one flush of what the distro is owed, which takes the new value
     // (_sendDistroOutbox).
     _propComingUps: 0,
     // The messages owed whose last upload (or its build) was decided not
@@ -2578,8 +2635,6 @@ const RnsClient = {
     _groupPathsRequested: new Set(),
     _groupFallbacks: new GroupFallbackRegistry(),
     _propLinkPromise: null,
-    _channelsInitialized: false,
-    _channelsResubscribed: false,
     _pendingTickets: new Map(),  // ticket → {contactHash, messageId}
     _pendingPacketHashes: new Map(),  // provedPacketHash (hex) → {contactHash, messageId, onProof?, dm?}
     _pendingTimeouts: new Map(),  // messageId → timeoutId
@@ -3529,6 +3584,17 @@ const RnsClient = {
         // not a chat contact.
         this._rns.registerAnnounceHandler("lxmf.propagation", (event) => {
             const hash = event.announce.destinationHash.toString("hex");
+            // The RFed node's own lxmf.propagation: LXMF's terms there, which
+            // Distro Sync is stamped at (RFed.md §5.5, §8), whatever node an
+            // override makes this device's propagation node.
+            if (this._cfg.rfedNodeHash && hash === Rfed.propagationAddress(this._cfg.rfedNodeHash)) {
+                const terms = Rfed.readPropagationTerms(event.announce.appData);
+                if (terms) {
+                    this._rfedLxmfTerms = terms;
+                    sSet("rfedLxmfTerms", { node: this._cfg.rfedNodeHash, ...terms });
+                    console.log(`[retichat] 📡 LXMF at the RFed node: cost ${terms.cost}, flexibility ${terms.flexibility}, so Distro Sync is stamped at ${Rfed.propagationAsks(terms)}`);
+                }
+            }
             if (hash === this._cfg.propagationNodeHash && event.announce.identity) {
                 const pk = event.announce.identity.getPublicKey()?.toString("hex") ?? "";
                 if (pk) {
@@ -3569,26 +3635,11 @@ const RnsClient = {
             this._markGroupPeerReady(hash);
         });
 
-        this._rns.registerAnnounceHandler("rfed.node", (event) => {
-            this._catchRfedNodeAnnounce(event);
+        // The node's one RFed address (RFed.md §2): its announce says the
+        // version and the cost of a post, and carries the node's key.
+        this._rns.registerAnnounceHandler("rfed.link", (event) => {
+            this._onRfedLinkAnnounce(event);
         });
-        // Announce handlers that mark an rfed.* service "ready" when its
-        // destination announces.  This MUST include distro.register (and the
-        // other distro aspects): _registerDistro() -> _rfedRequest() ->
-        // _ensureRfedLink(["distro","register"]) -> _waitForRfedService()
-        // blocks until _rfedServiceReady contains "distro.register".  Without
-        // the handler below, distro.register never became ready, so the
-        // register request was never sent — the distro device never reached
-        // the RFed.  (Bug found 2026-08-08: only channel* were subscribed.)
-        for (const aspects of [
-            ["link"],
-            ["channel"], ["channel", "stream"], ["channel", "pull"],
-            ["distro", "register"], ["distro", "unregister"], ["distro", "list"],
-        ]) {
-            this._rns.registerAnnounceHandler(`rfed.${aspects.join(".")}`, (event) => {
-                this._markRfedServiceReady(aspects, event);
-            });
-        }
 
         // Listen for RNS-level delivery proofs (packet.prove() responses)
         this._rns.on("proof", (event) => {
@@ -3661,12 +3712,12 @@ const RnsClient = {
      * The page is back (online, visible, or restored from the cache), or
      * the exchange is (_followExchange): arm every persistent link's
      * one-shot re-open, re-drive the ones that are down, and collect what
-     * the node deferred meanwhile on the ones that are up: the distro's,
-     * the propagation node's, and the channel on screen's (a channel opened
-     * earlier and left is pulled when it is opened again). A link that is
-     * coming up, or STALE and waiting on its keepalive watchdog, is left
-     * alone: its "established" pulls, and a second link would break rfed's
-     * one binding per subscriber. Only the tab holding the identity does
+     * the node holds meanwhile on the ones that are up: at the RFed node by
+     * a hello again, whose answer lists what waits (RFed.md §3.2), and at
+     * the propagation node by LXMF's /get. A link that is coming up, or
+     * STALE and waiting on its keepalive watchdog, is left alone: its own
+     * hello lists what waits, and a second link would take the device's one
+     * link at the node from it. Only the tab holding the identity does
      * anything.
      */
     _onPageResume(trigger) {
@@ -3686,13 +3737,14 @@ const RnsClient = {
             return;
         }
 
-        // rfed.link: pull the channel on screen and the distro (Android
-        // ON_RESUME, iOS scenePhase .active), or bring the link back, whose
-        // "established" does the same (_onRfedLinkEstablished).
+        // rfed.link: say the hello again on the link that is up, whose answer
+        // lists what waits at the node, which the run after it pulls (RFed.md
+        // §3.2; iOS RfedHello.collect says it again on a held link), or bring
+        // the link back, whose own hello does the same (_ensureRfedLink).
         const link = this._rfedLinks.get("link");
         if (link?.status === Link.ACTIVE) {
-            this._pullChannelOnScreen(trigger);
-            if (DistroManager.has) this._pullDistroMessages();
+            this._rfedHelloAgain(link, trigger).catch(e =>
+                console.warn(`[retichat] RFed hello again (${trigger}) failed: ${e.message}`));
         } else {
             this._redriveRfedLink("link", trigger);
         }
@@ -3740,50 +3792,16 @@ const RnsClient = {
             // [announce_name | nil, nil, []]: the Announce Display Name only
             // when the user has set one (DISPLAY_NAMES.md §2.2).
             this._lxmfRouter.announce();
-            // Re-announce rfed.delivery alongside lxmf.delivery so the RFed's
-            // path back to us stays fresh (the distro fanout + deferred flush
-            // depend on it).  See _initChannels().
-            if (this._rfedDeliveryDest) {
-                try { this._rfedDeliveryDest.announce(); } catch(_) {}
-            }
         } catch(e) { console.warn("[rns] announce error", e.message); }
     },
 
     /** Build the propagation_packed wire format matching iOS/Rust.
      *  lxmfPacked = dest_hash(16) | source_hash(16) | sig(64) | msgpack_payload
      *  Returns: msgpack([timestamp_f64, [[dest_hash | EC_encrypted(rest) | stamp(32)]]])
-     *
-     *  `sealed` is set for an upload owed to the distro that was sealed when
-     *  it was owed (_sealForDistroSync, RFed SPEC §17.13,
-     *  DISTRO-SYNC-PROOF-DESIGN.md §5.2): `lxmfPacked` encrypted to the
-     *  distro (`peerPublicKeyHex`) then, once. It is not encrypted again: the
-     *  stamp is mined over it and the upload built from it
-     *  (lib/distro_sync.js buildSealedUpload), so every upload of the message
-     *  carries the same bytes. With `syncSig`, which _uploadOwed passes only
-     *  where the proof may go (_distroSyncProofGoes), the distro sync proof
-     *  is the third element. A proof that is not this message's is never
-     *  sent: it is said as an error, recorded as a "distro-sync-proof"
-     *  Harness error, and the upload goes without it. A sealed upload whose
-     *  stamp cannot be computed is not built (it would be refused by the
-     *  node, which may still prove its transfer): the build fails, and the
-     *  message stays owed.
+     *  What is owed to the distro no longer goes this way: it goes by
+     *  /distro/sync on rfed.link (RFed.md §5.5, _buildDistroSync).
      */
-    async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex, sealed = null, syncSig = null) {
-        if (sealed) {
-            let claim = null;
-            if (syncSig) {
-                try {
-                    claim = syncClaimFor(sealed, Buffer.from(peerPublicKeyHex, "hex"), syncSig);
-                } catch (error) {
-                    console.error(`[distro] ✗ The distro sync proof kept with this upload is not its own (${error.message}): it goes without it, and RFed wakes the distro's devices for it as before (§17.13)`);
-                    Harness.error("distro-sync-proof", error);
-                }
-            }
-            const stamp = await this._computePropagationStamp(sealed);
-            if (!stamp) throw new Error("its propagation stamp could not be computed");
-            console.log(`[retichat] 🔨 Propagation stamp computed over the sealed message, appended 32B${claim ? ", with the distro sync proof" : ""}`);
-            return buildSealedUpload(sealed, stamp, claim);
-        }
+    async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex) {
         const destHash = lxmfPacked.slice(0, 16);
         const rest = lxmfPacked.slice(16);  // source_hash | sig | payload
         const peerIdentity = Identity.fromPublicKey(Buffer.from(peerPublicKeyHex, "hex"));
@@ -3863,25 +3881,36 @@ const RnsClient = {
         return ok(known.perTransferKb) && ok(known.perSyncKb) ? known : null;
     },
 
-    /** The stamp target for a propagated message: the node's announced
-     *  stamp cost (LXMF mines to the announced cost and the node accepts
-     *  cost - flexibility). Until 2026-09-22 this was a hard-coded 13 -
-     *  rfed's default cost 16 minus flexibility 3 - which only worked while
-     *  the node's policy matched that guess. */
+    /** The stamp target for a propagated message: the cost the node's
+     *  announce asks less the flexibility it gives, which LXMF at the node
+     *  takes (it accepts a stamp worth cost - flexibility). RFed-spec-next
+     *  RFed.md §8: "A device of this standard stamps at 8, the cost the
+     *  announce asks less its flexibility"; the phones stamp the same. Until
+     *  RFed version 3 this was the full announced cost, as stock LXMF mines,
+     *  and until 2026-09-22 a hard-coded 13 - rfed's default cost 16 minus
+     *  flexibility 3 - which only worked while the node's policy matched
+     *  that guess. A flexibility not known is none. */
     _propagationStampTarget() {
         const known = this._cfg.propagationStampCost ?? sGet("propagationStampCost");
         // Number(null) is 0, which would mean "no work" for an unknown node.
         if (known !== null && known !== undefined && known !== "") {
             const cost = Number(known);
-            if (Number.isInteger(cost) && cost >= 0) return cost;
+            if (Number.isInteger(cost) && cost >= 0) {
+                const given = this._cfg.propagationStampFlexibility ?? sGet("propagationStampFlexibility");
+                const flexibility = given === null || given === undefined || given === "" ? 0 : Number(given);
+                return Number.isInteger(flexibility) && flexibility >= 0 ? Math.max(0, cost - flexibility) : cost;
+            }
         }
         return 16; // rfed's default policy, until the node's announce says otherwise
     },
 
     /** Compute a 32-byte PoW stamp for propagation.
      *  Returns a Promise that resolves to a 32-byte Buffer or null on failure.
-     *  Target: the node's announced stamp cost (see _propagationStampTarget). */
-    async _computePropagationStamp(lxmfData) {
+     *  Target: the node's announced stamp cost (see _propagationStampTarget),
+     *  or `target` when one is given: a Distro Sync message is stamped at
+     *  the RFed node's LXMF cost less its flexibility (RFed.md §5.5,
+     *  _buildDistroSync). */
+    async _computePropagationStamp(lxmfData, target = null) {
         try {
             const { sha256 } = await import("@noble/hashes/sha256");
             const { hkdf } = await import("@noble/hashes/hkdf");
@@ -3917,7 +3946,7 @@ const RnsClient = {
 
             // Step 3: mine a 32-byte stamp where sha256(workblock || stamp)
             // has >= target leading zero bits (stamp_valid uses Identity.full_hash = single SHA256)
-            const TARGET_ZERO_BITS = this._propagationStampTarget();
+            const TARGET_ZERO_BITS = target ?? this._propagationStampTarget();
             if (TARGET_ZERO_BITS === 0) {
                 console.log(`[retichat] 🔨 Propagation node stamp cost is 0 — no work required`);
                 return Buffer.alloc(32);
@@ -3970,23 +3999,10 @@ const RnsClient = {
 
         // A STALE link is replaced here without being closed (its own
         // watchdog tears it down, and its "recovered" is ignored once it is
-        // not current, below). James, 2026-10-03 (DESIGN_PRINCIPLES §3, what
-        // a device owes its distro): a STALE link replaced by a new one
-        // decides nothing. An upload for the distro still waiting on it
-        // stays open, and the old link keeps its grace for a late proof: a
-        // proof over it settles the entry, with one upload, one stamp and
-        // one fan-out. While it is open, no flush uploads its entry on any
-        // link, the new one included (_distroAttemptOpen). If the old link's
-        // own "close" below (it fires for a superseded link too) then finds
-        // it not proved while a newer propagation link is up, that close is
-        // the event: the entry goes once on the newer link at once
-        // (_uploadOwed). The exchange's report that its packet was lost
-        // counts the same as that close (James, 2026-10-04). With no newer
-        // link up, it waits for the next coming-up. Retichat-js
-        // 3411e19 counted the replacement as the upload's failure and
-        // uploaded the entry on the new link at once; when the node proved
-        // the first upload over the old link after all, one C went twice,
-        // with two stamps and two fan-outs (review of a448e98, PROBE S1).
+        // not current, below). What a device owes its distro rode this link
+        // until RFed version 3, and James's rulings for a replaced STALE
+        // link (2026-10-03, 2026-10-04) now hold for rfed.link, which
+        // carries it as Distro Sync (RFed.md §5.5, _uploadOwed).
         const link = new Link();
         this._propLink = link;
         this._propLinkPromise = new Promise((resolve, reject) => {
@@ -4013,32 +4029,15 @@ const RnsClient = {
 
         // A STALE link that hears from the PN again is ACTIVE without being
         // re-established (Link.onPacket), so "established" above never fires
-        // for it. James ruled on 2026-10-03 that this recovery is the
-        // propagation link coming up as much as an establishment is
-        // (DESIGN_PRINCIPLES §3, what a device owes its distro): what is
-        // owed to the distro (a §17.11 sent-copy, a §17.12 membership
-        // message), made while it was STALE or not proved before, goes now,
-        // or it would wait for a teardown and re-establishment that may
-        // never come.
+        // for it. What is owed to the distro no longer rides this link: it
+        // goes by /distro/sync on rfed.link (RFed.md §5.5), whose coming-up
+        // sends it (_sendDistroOutbox).
         link.on("recovered", () => {
-            if (this._propLink !== link || link.status !== Link.ACTIVE) {
-                // Events are delivered a tick late: the link may have been
-                // replaced or closed since. What is owed stays owed for the
-                // next link's "established".
-                console.log("[retichat] 🔗 Propagation link recovered but no longer current — what the distro is owed waits for the next one");
-                return;
-            }
+            if (this._propLink !== link || link.status !== Link.ACTIVE) return;
             console.log("[retichat] 🔗 Propagation link recovered from STALE");
-            this._sendDistroOutbox(link, "recovered");
         });
 
         link.on("close", () => {
-            // No proof of an upload made on this link can come now: each one
-            // still open is decided lost, and what it carried stays owed
-            // (lib/distro_upload.js cut(); _uploadOwed). It goes once at once
-            // on a newer propagation link that is already up (this link was
-            // replaced while STALE), otherwise on the next coming-up.
-            this._distroUploads.cut("the propagation link closed before the propagation node proved it", link);
             if (this._propLink !== link) {
                 // A superseded link: a STALE one replaced by a new attempt
                 // (this function overwrites _propLink), or one disconnect()
@@ -4068,20 +4067,15 @@ const RnsClient = {
      *      request_messages_from_propagation_node: identify, then request);
      *      identify() puts it on the wire before it returns, and the /get
      *      below follows it on the same link;
-     *   2. the copies parked while there was no link (_flushPropagation),
-     *      and what is still owed to the distro (_sendDistroOutbox);
-     *   3. /get: fetch what the node stores for us;
-     *   4. once that has concluded, /distro/pull when this device holds a
-     *      distro.
+     *   2. the copies parked while there was no link (_flushPropagation);
+     *   3. /get: fetch what the node stores for us.
      * Until 2026-09-30 these ran on fixed 1 s, 5 s and 7 s timers ("to let
-     * the link settle").
+     * the link settle"). What the distro is owed, and its queue, are no
+     * longer this link's: they go on rfed.link, after the node's hello
+     * (RFed.md §5.4, §5.5; _runAfterHello).
      *
-     * It runs from the link's "established" listener and nothing else: step
-     * 2's flush counts a coming-up, and run at any other time it would send
-     * a failed upload again on its own failure (_sendDistroOutbox; DESIGN_
-     * PRINCIPLES §3, what a device owes its distro). Code that wants one of
-     * these steps calls that step. distro_sent_sync.test.mjs fails if
-     * anything else names this method.
+     * It runs from the link's "established" listener and nothing else.
+     * Code that wants one of these steps calls that step.
      */
     async _onPropagationLinkEstablished(link) {
         this._propReopenArmed = true;
@@ -4091,9 +4085,7 @@ const RnsClient = {
             console.warn(`[retichat] Propagation link identify failed: ${e.message}`);
         }
         this._flushPropagation();
-        this._sendDistroOutbox(link, "established");
         await this._fetchPropagatedMessages();
-        if (DistroManager.has) await this._pullDistroMessages();
     },
 
     /**
@@ -4419,10 +4411,9 @@ const RnsClient = {
 
     /**
      * A live push on rfed.link of a propagated message for this device's own
-     * lxmf.delivery. _bindRfedLinkForDistroPush binds the link with that
-     * hash (/propagation/stream/open), so rfed pushes this device's
-     * propagated messages there as they are stored, as well as the distro's
-     * fan-out (RFed-spec Link.md, path map: `/lxmf/delivery`). Taken exactly
+     * lxmf.delivery: the node pushes on the device's link what LXMF stores
+     * for its Device Address, as well as the distro's messages
+     * (`/lxmf/delivery`, RFed.md §3.4, §8). Taken exactly
      * as a /get result is (_ingestPropagatedBlob), keyed by its transient id
      * (the SHA-256 of these bytes, the id /get lists), so a message taken
      * live is never downloaded or stored again: the next /get purges it
@@ -4431,19 +4422,18 @@ const RnsClient = {
      * so each one (photos up to ~921 KB) crossed the relay twice: the
      * refused push, then the /get.
      *
-     * Returns the push's answer (Link.md "The response is the delivery
-     * proof"). True when this client holds the message: kept, or already
-     * taken (live or by a /get), or dropped by the privacy filter, which
-     * spends nothing past the decrypt. The filter's drop is answered true
-     * as the reference and the phones answer it: LXMF's lxmf_propagation
-     * returns True for a message lxmf_delivery then ignores and records it
-     * as delivered, so its next /get purges it, and Android's and iOS's
-     * stream link proves every push before the router sees it. Nobody but
-     * rfed hears this answer, and rfed only logs it (link_session.rs
-     * push_request): the sender is shown nothing either way. False when it
-     * could not be read at all: rfed logs the refusal, the message stays in
-     * its messagestore, and the next /get downloads it and purges it
-     * unread, as it does any unreadable message. A promise of the answer
+     * Returns whether this client keeps the message, which the push's
+     * answer says (RFed.md §3.4: `[true]` is the proof of delivery,
+     * `[false, "failed"]` not). True when this client holds the message:
+     * kept, or already taken (live or by a /get), or dropped by the privacy
+     * filter, which spends nothing past the decrypt. The filter's drop is
+     * answered true as the reference and the phones answer it: LXMF's
+     * lxmf_propagation returns True for a message lxmf_delivery then
+     * ignores and records it as delivered, so its next /get purges it. The
+     * sender is shown nothing either way. False when it could not be read
+     * at all: the message stays in LXMF's store at the node (§8), and the
+     * next /get downloads it and purges it unread, as it does any
+     * unreadable message. A promise of the answer
      * when the older ratchets had to be tried (_ingestPropagatedBlob).
      */
     _onPropagatedPush(lxmfData) {
@@ -4965,8 +4955,11 @@ const RnsClient = {
      */
     applyAnnounceName() {
         this._lxmfRouter?.setAnnounceName(OwnNames.announce);
-        if (DistroManager.has && this._initialized) {
-            this._publishDistroAnnounce().catch(error =>
+        // RFed.md §5.2: a new announce is handed in whenever what it says
+        // changes. With no link up, the next hello finds it changed
+        // (_distroAnnounceDue) and hands it in then.
+        if (DistroManager.has && this._initialized && this._rfedCarrier()) {
+            this._publishDistroAnnounce("its name changed").catch(error =>
                 console.warn("[distro] Re-publishing the distro announce with the new name failed:", error.message));
         }
     },
@@ -5207,14 +5200,13 @@ const RnsClient = {
      *   0xFB FIELD_CUSTOM_TYPE = "rfed.distro.sent"
      *   0xFC FIELD_CUSTOM_DATA = the recipient's address (32 lowercase hex)
      *   0xFD FIELD_CUSTOM_META = this device's own lxmf.delivery address.
-     * It goes PROPAGATED, like every distro-addressed message
-     * (ContactStore.propagationDelay): RFed intercepts it on lxmf.propagation
-     * and fans it out to every registered device of D, this one included —
-     * _handleDistroBlob drops that echo by 0xFD. No ticket, so no delivery
-     * notification comes back, and no bubble is created here. Mirrors the
-     * Android and iOS send paths.
+     * It goes as Distro Sync, `/distro/sync` on rfed.link (RFed.md §5.5):
+     * the node hands it to D's other devices and wakes none of them, and
+     * not back to this one (an echo all the same _handleDistroBlob drops by
+     * 0xFD). No ticket, so no delivery notification comes back, and no
+     * bubble is created here. Mirrors the Android and iOS send paths.
      *
-     * Packed once, here, and owed to the distro until the propagation node
+     * Packed once, here, and owed to the distro until the node's `[true]`
      * proves it (_oweDistro, lib/distro_outbox.js). Until 2026-10-03 it
      * waited in memory for the propagation link and was lost, without a
      * word, when the node's key was not known yet or the tab stopped or
@@ -5264,78 +5256,47 @@ const RnsClient = {
 
     /**
      * Seal `packed`, the message the user's action has just packed and
-     * signed as the distro D (_sendDistroSentCopy, _sendDistroChannelSync),
-     * for the distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md
-     * §5.1; lib/distro_sync.js): encrypted to D once and signed with D's key,
-     * here, while this device holds D's private key. Returns the entry's
-     * `sealed` and `syncSig` (base64), which _oweDistro stores in the same
-     * write that owes the message, before anything can yield and before any
-     * upload: every upload of it then carries the same sealed bytes and the
-     * same proof (_uploadOwed), even after this device gives D up. Both
-     * kinds carry it, the membership message C as well as the sent-copy
-     * (James, 2026-10-10, Q1). When the message cannot be sealed it says so,
-     * as an error and a "distro-sync-proof" Harness error (a staging stage
-     * counts them: a page that quietly stopped proving would wake every
-     * device of D again unseen), and returns nothing: the message is owed
-     * as before and built as before, without a proof, so RFed wakes D's
-     * devices for it as it does today. `label` is what the line calls it.
+     * signed as the distro D (_sendDistroSentCopy, _sendDistroChannelSync):
+     * encrypted to D once, here, so every Distro Sync of it carries the same
+     * bytes (RFed.md §5.5: the message as LXMF would upload it, _distroSealed),
+     * and the node knows a second send by its id. Returns the entry's
+     * `sealed` (base64), and `syncSig`, D's signature of today's Distro Sync
+     * proof (lib/distro_sync.js), which RFed version 3 does not read: kept
+     * in the entry until the stage that deletes today's protocol. When the
+     * message cannot be sealed it says so, as an error and a
+     * "distro-sync-proof" Harness error, and returns nothing: the message is
+     * owed all the same, and encrypted to D when it goes. `label` is what
+     * the line calls it.
      */
     _sealForDistroSync(packed, label) {
         try {
             const { sealed, sig } = sealForSync(DistroManager.identity, packed);
             return { sealed: sealed.toString("base64"), syncSig: sig.toString("base64") };
         } catch (error) {
-            console.error(`[distro] ✗ ${label} could not be sealed for the distro sync proof (${error.message}): it is owed without one, and RFed wakes the distro's devices for it as before (§17.13)`);
+            console.error(`[distro] ✗ ${label} could not be sealed for Distro Sync (${error.message}): it is owed all the same, and encrypted to the distro when it goes`);
             Harness.error("distro-sync-proof", error);
             return {};
         }
     },
 
     /**
-     * Whether the distro sync proof may go with an upload on the propagation
-     * link `link` (DISTRO-SYNC-PROOF-DESIGN.md §5.4, the client gate, which
-     * is mandatory): only when the propagation node is the configured RFed's
-     * own, Destination.hash(<RFed identity>, "lxmf", "propagation"), the hash
-     * connect() derives when no override is set, and `link` goes to that
-     * very node. Any override (lxmfPropagationOverride: a Python or
-     * LXMF-rust lxmd, another RFed, a hash typed in) gets LXMF's
-     * two-element upload, as every upload was before: LXMF ignores a
-     * Resource whose envelope is not exactly two elements (LXMRouter.py), so
-     * the message would be lost without a word. So does a link to another
-     * node, which a stored propagation key for an earlier RFed would make.
-     */
-    _distroSyncProofGoes(link) {
-        const cfg = this._cfg;
-        if (!cfg || cfg.lxmfPropagationOverride || !cfg.rfedNodeHash) return false;
-        const derived = Destination.hash({ hash: Buffer.from(cfg.rfedNodeHash, "hex") }, "lxmf", "propagation").toString("hex");
-        const node = link?.destination?.hash;
-        return cfg.propagationNodeHash === derived && !!node && Buffer.from(node).toString("hex") === derived;
-    },
-
-    /**
      * Owe the distro `entry` (lib/distro_outbox.js: a §17.11 sent-copy or a
      * §17.12 membership message, packed and signed by D). It is written to
-     * the outbox first, before anything can yield, then uploaded at once if
-     * the propagation link is up; otherwise it goes when the link next comes
-     * up (_sendDistroOutbox, from "established" and "recovered"). So a link
-     * that is not up yet, a propagation node whose key is not known yet, or
-     * a tab that stops or closes first no longer loses it. It stays owed
-     * until the propagation node proves it, and an upload of it that is not
-     * proved is followed by another when the link next comes up after that
-     * failure: the retry DESIGN_PRINCIPLES §3 allows for these two messages
-     * alone (James, 2026-10-03; RFed SPEC §17.12 "On the sending device"),
-     * on that event, never a timer, and never on the failure alone
-     * (_distroUnproved).
+     * the outbox first, before anything can yield, then sent at once as
+     * Distro Sync, `/distro/sync` on rfed.link (RFed.md §5.5), if that link
+     * is up with the node's hello accepted; otherwise it goes when the link
+     * next comes up (_sendDistroOutbox, after each hello on a new link, and
+     * on "recovered"). So a link that is not up yet, a node not heard yet,
+     * or a tab that stops or closes first does not lose it. It stays owed
+     * until the node's `[true]` proves it, and one that is not proved is
+     * sent again when the link next comes up after that failure: the retry
+     * DESIGN_PRINCIPLES §3 allows for these messages alone (James,
+     * 2026-10-03; the plan's §5: "proved by its [true]"), on that event,
+     * never a timer, and never on the failure alone (_distroUnproved).
      *
-     * The link is waited for, never started: when M's link comes up is
-     * decided by M's own propagation timer, not by its copy. The link's
-     * "established" handler runs _flushPropagation(), which uploads only
-     * copies _propagateMessage parked (waitFor "propagation") and never a
-     * record still "sending", so starting the link no longer re-propagates M
-     * inside its direct window — the double delivery this rule first guarded
-     * against. The link is kept up by its persistent re-open, the node's
-     * announces (_initPropagation) and page resumes, and by M's own
-     * propagation timer, so what is owed rides the next one.
+     * The link is waited for, never started here: rfed.link is held while a
+     * node is configured (_rfedPersistentBound), re-opened on its own
+     * events, and what is owed rides its next coming-up.
      *
      * It is the user's own action, and is called only with a message packed
      * in that action (_sendDistroSentCopy, _sendDistroChannelSync), never one
@@ -5356,37 +5317,40 @@ const RnsClient = {
         if (replaced && replaced.packed !== entry.packed) this._distroUnproved.forget(replaced);
         if (!DistroOutboxStore.put(entry)) {
             // Storage refused it (a full localStorage): this page holds it,
-            // and it goes when the propagation link is up while the page is
-            // open, but nothing keeps it past the page. An earlier action on
-            // the channel it replaced never goes (lib/distro_outbox.js put).
+            // and it goes when rfed.link is up while the page is open, but
+            // nothing keeps it past the page. An earlier action on the
+            // channel it replaced never goes (lib/distro_outbox.js put).
             // Said, never silent.
-            console.error(`[distro] ✗ ${entry.label} could not be kept in storage: this page holds it, and it goes when the propagation link is up while the page is open; a reload or a closed tab loses it`);
+            console.error(`[distro] ✗ ${entry.label} could not be kept in storage: this page holds it, and it goes when rfed.link is up while the page is open; a reload or a closed tab loses it`);
             Harness.error(entry.kind === "channel" ? "distro-channel-sync" : entry.kind === "group" ? "distro-group-sync" : "distro-sent-copy",
                 new Error(`${entry.label} could not be kept in storage`));
         }
-        const link = this._propLink;
-        if (link?.status === Link.ACTIVE) {
+        const link = this._rfedCarrier();
+        if (link) {
             this._uploadOwed(link, entry);
             return;
         }
-        console.log(`[distro] ${entry.label} is owed to the distro: it goes when the propagation link is up (§17.11, §17.12)`);
+        console.log(`[distro] ${entry.label} is owed to the distro: it goes as Distro Sync when rfed.link is up (RFed.md §5.5)`);
+    },
+
+    /** The rfed.link that carries what is owed to the distro (RFed.md
+     *  §5.5): the link that is up with the node's hello accepted, or null. */
+    _rfedCarrier() {
+        const link = this._rfedLinks.get("link");
+        return link?.status === Link.ACTIVE ? link : null;
     },
 
     /**
-     * The propagation link `link` has come up (`trigger`: "established", or
-     * "recovered" from STALE, James's two events of 2026-10-03): upload on
-     * it, oldest first, what is still owed to the distro
-     * (lib/distro_outbox.js). Each call is one coming-up, and counts it
-     * (_propComingUps): this flush's value is `comingUp`. So this is called
-     * when the link comes up and never otherwise: any other caller would let
-     * a failed upload go again on its own failure. Those two handlers are its
-     * only callers: "recovered" calls it, and "established" through
-     * _onPropagationLinkEstablished, which runs it every time and so is
-     * called from that listener alone. Only the Link fires those two events.
-     * distro_sent_sync.test.mjs fails if anything else in the page names
-     * either method, if either call leaves its listener, or if anything but
-     * the Link fires "established" or "recovered" (review of 9d45faa, RW2: an
-     * announce that re-ran the 'established' work passed every test).
+     * rfed.link `link` has come up (`trigger`: "hello", the node's hello
+     * accepted on a new link, run in its turn after it (_runAfterHello), or
+     * "recovered" from STALE, James's two events of 2026-10-03 for the link
+     * that carries what is owed): send on it, oldest first, as Distro Sync,
+     * what is still owed to the distro (lib/distro_outbox.js; RFed.md
+     * §5.5). Each call is one coming-up, and counts it (_propComingUps):
+     * this flush's value is `comingUp`. So this is called when the link
+     * comes up and never otherwise: any other caller would let a failed
+     * upload go again on its own failure. distro_sent_sync.test.mjs fails if
+     * anything else in the page names it.
      *
      * An entry is uploaded only when no attempt of it is open and its last
      * failure, if any, came before this coming-up:
@@ -5437,10 +5401,10 @@ const RnsClient = {
             this._dropMembershipOwedToOtherDistros();
             const owed = DistroOutboxStore.list();
             if (!owed.length) return;
-            console.log(`[distro] 📤 Propagation link ${trigger}: ${owed.length} upload(s) owed to the distro (§17.11, §17.12)`);
+            console.log(`[distro] 📤 rfed.link ${trigger}: ${owed.length} Distro Sync message(s) owed to the distro (RFed.md §5.5)`);
             for (const entry of owed) {
-                if (this._propLink !== link || link.status !== Link.ACTIVE) {
-                    console.log("[distro] ⏳ Propagation link gone mid-flush — what the distro is still owed waits for the next one");
+                if (this._rfedCarrier() !== link) {
+                    console.log("[distro] ⏳ rfed.link gone mid-flush — what the distro is still owed waits for the next one");
                     return;
                 }
                 // Read when the flush began, and every build before this one
@@ -5452,7 +5416,7 @@ const RnsClient = {
                 if (!this._stillOwed(entry)) continue;
                 if (this._distroAttemptOpen(entry, link)) continue;
                 if (this._unprovedSince(entry, comingUp)) {
-                    console.log(`[distro] ${entry.label} was not proved since this flush began: it waits for the propagation link's next coming-up (DESIGN_PRINCIPLES §3, the distro exception)`);
+                    console.log(`[distro] ${entry.label} was not proved since this flush began: it waits for rfed.link's next coming-up (DESIGN_PRINCIPLES §3, the distro exception)`);
                     continue;
                 }
                 await this._uploadOwed(link, entry, comingUp);
@@ -5464,23 +5428,23 @@ const RnsClient = {
 
     /**
      * The exchange is back (`trigger`: "exchange back", from _followExchange:
-     * its "up" after a "down", the web's interface up-edge): upload on the
-     * propagation link, if it is up, what is owed to the distro and never
-     * left the device, because the exchange could not carry its packet (it
-     * refused it while down, or it was still queued when an exchange failed:
+     * its "up" after a "down", the web's interface up-edge): send on
+     * rfed.link, if it is up, what is owed to the distro and never left the
+     * device, because the exchange could not carry its packet (it refused it
+     * while down, or it was still queued when an exchange failed:
      * _onPacketsLost, DistroUploads.neverLeft; _distroUnproved holds which
      * messages). Nothing was sent, so it was no failure and waits for no
-     * coming-up. A short outage leaves the propagation link up, so none would
-     * follow (James, 2026-10-06, DESIGN_PRINCIPLES §3, what a device owes its
+     * coming-up. A short outage leaves the link up, so none would follow
+     * (James, 2026-10-06, DESIGN_PRINCIPLES §3, what a device owes its
      * distro; on staging an Android phone's upload waited 35 s for an
      * unrelated close). It is an event like the others: no timer, and only
      * _followExchange calls it (distro_sent_sync.test.mjs pins that).
      *
      * It is not a coming-up and counts none (_propComingUps), so no failure
      * is released by it: it sends only what is recorded as never left, and a
-     * loss after the packet left still waits for the next coming-up. With the
-     * propagation link not up (down, STALE, or coming up) there is nothing to
-     * do: its coming-up sends these with everything else owed
+     * loss after the packet left still waits for the next coming-up. With
+     * rfed.link not up (down, STALE, or coming up) there is nothing to do:
+     * its coming-up sends these with everything else owed
      * (_sendDistroOutbox: a never-left message has no failure record). Each is
      * checked again when its turn comes, as a flush's are (a build yields): a
      * flush at a coming-up that began meanwhile may have uploaded it, or
@@ -5490,15 +5454,15 @@ const RnsClient = {
      * rejects.
      */
     async _sendDistroNeverLeft(trigger) {
-        const link = this._propLink;
-        if (!this._rns || !ActiveTab.held || link?.status !== Link.ACTIVE) return;
+        const link = this._rfedCarrier();
+        if (!this._rns || !ActiveTab.held || !link) return;
         try {
             const owed = DistroOutboxStore.list().filter((entry) => this._distroUnproved.neverLeft(entry));
             if (!owed.length) return;
             console.log(`[distro] 📤 The exchange is back (${trigger}): ${owed.length} upload(s) that never left the device go now (§17.11, §17.12)`);
             for (const entry of owed) {
-                if (this._propLink !== link || link.status !== Link.ACTIVE) {
-                    console.log("[distro] ⏳ Propagation link gone mid-flush — what never left the device waits for the next coming-up or the exchange's next return");
+                if (this._rfedCarrier() !== link) {
+                    console.log("[distro] ⏳ rfed.link gone mid-flush — what never left the device waits for the next coming-up or the exchange's next return");
                     return;
                 }
                 if (!this._distroUnproved.neverLeft(entry) || !this._stillOwed(entry) || this._distroAttemptOpen(entry, link)) continue;
@@ -5522,8 +5486,8 @@ const RnsClient = {
 
     /**
      * Whether the last upload of the owed message `entry` (its build
-     * included) was decided not proved at coming-up `comingUp` of the
-     * propagation link or later (_distroUnproved): a flush taken at
+     * included) was decided not proved at coming-up `comingUp` of rfed.link
+     * or later (_distroUnproved): a flush taken at
      * `comingUp` does not upload it, and the next coming-up does. Only that
      * message's own record is read, never that of another action under
      * the same id.
@@ -5533,25 +5497,28 @@ const RnsClient = {
     },
 
     /**
-     * Upload the owed `entry` on `link`: build its propagation upload (it is
-     * stamped for the node anew each time; the LXMF message inside is the
-     * one packed when the user acted, encrypted to the entry's distro once,
-     * when it was owed, or, for an entry owed before entries were sealed,
-     * anew each time) and hand it to _uploadForDistro. `comingUp` is the
+     * Send the owed `entry` on rfed.link `link` as Distro Sync: build its
+     * `/distro/sync` data (_buildDistroSync: stamped for the node anew each
+     * time; the LXMF message inside is the one packed when the user acted,
+     * encrypted to the entry's distro once, when it was owed, or, for an
+     * entry owed before entries were sealed, anew each time) and hand it to
+     * _uploadForDistro. `comingUp` is the
      * flush's coming-up when a flush uploads it (_sendDistroOutbox), null
      * for the user's own
      * action and for a replaced link's close. Resolves once it has left, or
      * could not leave; never rejects. Its proof makes it owed no more. If it
      * is not proved, or its build fails, that is recorded with the coming-up
-     * it was decided at (_distroUnproved), and it is uploaded again on the
-     * propagation link's next coming-up, never on the failure alone:
+     * it was decided at (_distroUnproved), and it is sent again on
+     * rfed.link's next coming-up, never on the failure alone:
      * DESIGN_PRINCIPLES §3's decided exception for what a device owes its
      * distro (James, 2026-10-03; RFed SPEC §17.12). One exception, also
-     * James's: an upload on a STALE link that a newer propagation link
-     * replaced, decided not proved by the old link's own close while the
-     * newer link is up, goes once on the newer link at once: that close is
-     * the event (James, 2026-10-03; the newer link's own coming-up passed
-     * while it was open). The exchange's report that its packet was lost
+     * James's: an upload on a STALE link that a newer link replaced,
+     * decided not proved by the old link's own close while the newer link
+     * is up, goes once on the newer link at once: that close is the event
+     * (James, 2026-10-03, of the propagation link that carried it then; the
+     * newer link's own coming-up passed while it was open). rfed.link is not
+     * replaced while it is open (_ensureRfedLink hands out its promise
+     * until its close), so that send has no case today. The exchange's report that its packet was lost
      * counts the same as that close (James, 2026-10-04). A Resource's own
      * failure is decided the same way as the code stands, and no ruling
      * names it yet (verifier of 2683ea4). A failure of that upload is like
@@ -5568,8 +5535,8 @@ const RnsClient = {
      * after a failure was made only on an event that let that failure go.
      * distro_sent_sync.test.mjs fails if anything
      * else names it or the upload it makes (_uploadForDistro), or reaches
-     * one of the four by a new path, up to where each begins: the
-     * propagation link's coming-up; the user's own send, join or leave, and
+     * one of the four by a new path, up to where each begins: rfed.link's
+     * coming-up; the user's own send, join or leave, and
      * a DM the user sent before the exchange first registered; the Link's
      * close and the exchange's loss report; and the exchange's own "up"
      * after a "down", the one place _sendDistroNeverLeft is called from
@@ -5632,24 +5599,7 @@ const RnsClient = {
         }
         let upload;
         try {
-            // Sealed when it was owed (_sealForDistroSync; RFed SPEC §17.13,
-            // DISTRO-SYNC-PROOF-DESIGN.md §5.2): every upload of it carries
-            // those bytes, never encrypted again, so the node holds a second
-            // upload under the same id and fans it out once. The distro sync
-            // proof goes with it only to the configured RFed's own
-            // propagation node (§5.4, _distroSyncProofGoes). A message owed
-            // before entries were sealed, or one that could not be, is built
-            // as before, with no proof. So is one whose stored pair is broken
-            // (lib/distro_outbox.js syncProofKept), which is said: the proof
-            // is lost, never the message.
-            const proof = syncProofKept(entry);
-            if (proof === "broken") {
-                console.error(`[distro] ✗ The distro sync proof kept with ${entry.label} is broken (half of it, not base64, or without the distro's key): it goes without it, built as before, and RFed wakes the distro's devices for it as before (§17.13)`);
-                Harness.error("distro-sync-proof", new Error(`the distro sync proof kept with ${entry.label} is broken`));
-            }
-            const sealed = proof === "whole" ? Buffer.from(entry.sealed, "base64") : null;
-            const syncSig = sealed && this._distroSyncProofGoes(link) ? Buffer.from(entry.syncSig, "base64") : null;
-            const propagationPacked = await this._buildPropagationPacked(Buffer.from(entry.packed, "base64"), distroKey, sealed, syncSig);
+            const syncData = await this._buildDistroSync(entry, distroKey);
             // Building it yields: a later action on the same channel may
             // have replaced it meanwhile, or another upload of it been
             // proved, or the distro changed. Then it is not sent: only the
@@ -5666,10 +5616,10 @@ const RnsClient = {
             // proved since that flush's coming-up: that waits for the next.
             if (comingUp !== null && this._unprovedSince(entry, comingUp)) {
                 landed();
-                console.log(`[distro] ${entry.label} was not proved since this flush began: built, not sent; it waits for the propagation link's next coming-up`);
+                console.log(`[distro] ${entry.label} was not proved since this flush began: built, not sent; it waits for rfed.link's next coming-up`);
                 return;
             }
-            upload = this._uploadForDistro(link, propagationPacked, entry.label);
+            upload = this._uploadForDistro(link, syncData, entry);
         } catch (error) {
             landed();
             unproved();
@@ -5683,7 +5633,7 @@ const RnsClient = {
             // DM's parked copy does (_propagateMessage), never onto a closed
             // link.
             landed();
-            console.log(`[distro] The propagation link went down while ${entry.label} was built: nothing left, and it goes when the link is next up`);
+            console.log(`[distro] rfed.link went down while ${entry.label} was built: nothing left, and it goes when the link is next up`);
             return;
         }
         // It left: until it is decided, no flush uploads this entry again,
@@ -5708,7 +5658,7 @@ const RnsClient = {
         let goesOn = null;
         const decided = () => {
             unproved();
-            const newer = this._propLink;
+            const newer = this._rfedCarrier();
             if (newer && upload.link !== newer) goesOn = newer;
         };
         upload.onLost = decided;
@@ -5727,7 +5677,7 @@ const RnsClient = {
                 this._distroOwedNeverLeft(entry, error);
                 return;
             }
-            if (goesOn && goesOn === this._propLink && goesOn.status === Link.ACTIVE
+            if (goesOn && goesOn === this._rfedCarrier()
                 && this._stillOwed(entry) && !this._distroAttemptOpen(entry, goesOn)) {
                 this._distroOwedOutcome(entry, upload.how, error, true);
                 this._uploadOwed(goesOn, entry);
@@ -5794,20 +5744,21 @@ const RnsClient = {
             const onTheWire = flight?.packed === entry.packed && !!flight.upload && !flight.upload.settled;
             console.warn(`[distro] ⚠️ ${entry.label} was owed to ${entry.distro.slice(0,8)}, a distro this device no longer holds — dropped: this device sends it no more`
                 + (onTheWire
-                    ? "; one upload of it has already left on the propagation link and cannot be taken back: if the propagation node proves it, the distro's devices get it (§17.12)"
+                    ? "; one Distro Sync of it has already left on rfed.link and cannot be taken back: if the node takes it, the distro's devices get it (§17.12)"
                     : " (§17.12)"));
         }
     },
 
     /**
-     * Say how the upload of the owed `entry` ended: proved (`error` null,
-     * sent as `how`, "packet" or "resource"), or not (`error`). The log
-     * says "propagated" only for a proof (CHECK_THESE_THINGS_FIRST §14), and
-     * the Harness hears each: "distro-channel-sync-sent" or
-     * "distro-sent-copy" for a proof, an error of the entry's kind for an
-     * upload lost or cut (the exchange lost its packet, its link closed, the
-     * connection stopped) while the entry is still owed. It then goes on the
-     * propagation link's next coming-up, or, with `goesNow`, at once on a
+     * Say how the Distro Sync of the owed `entry` ended: proved by the
+     * node's `[true]` (`error` null, sent as `how`, "packet" or "resource"),
+     * or not (`error`). The log says it went only for a proof
+     * (CHECK_THESE_THINGS_FIRST §14), and the Harness hears each:
+     * "distro-channel-sync-sent" or "distro-sent-copy" for a proof, an error
+     * of the entry's kind for one refused, lost or cut (the exchange lost
+     * its packet, its link closed, the connection stopped) while the entry
+     * is still owed. It then goes on rfed.link's next coming-up, or, with
+     * `goesNow`, at once on a
      * newer link that replaced the one it was on (_uploadOwed). One whose
      * entry is owed no more by then (another upload of it was proved, a
      * later action replaced it, or its membership message was dropped with
@@ -5822,21 +5773,21 @@ const RnsClient = {
             return;
         }
         if (error) {
-            console.warn(`[distro] ⚠️ ${entry.label} was not proved by the propagation node: ${error.message} — still owed: `
+            console.warn(`[distro] ⚠️ ${entry.label} was not proved by the RFed node: ${error.message} — still owed: `
                 + (goesNow
-                    ? "the propagation link it went on was replaced, and the newer one is up, so it goes once on that one now (DESIGN_PRINCIPLES §3, the distro exception)"
-                    : "it goes when the propagation link is next up (DESIGN_PRINCIPLES §3, the distro exception)"));
+                    ? "the rfed.link it went on was replaced, and the newer one is up, so it goes once on that one now (DESIGN_PRINCIPLES §3, the distro exception)"
+                    : "it goes when rfed.link is next up (DESIGN_PRINCIPLES §3, the distro exception)"));
             Harness.error(entry.kind === "channel" ? "distro-channel-sync" : entry.kind === "group" ? "distro-group-sync" : "distro-sent-copy", error);
             return;
         }
         if (entry.kind === "group") {
-            console.log(`[distro] 📤 The ${entry.op} sync of group ${entry.groupId.slice(0,8)} propagated to the distro as a ${how}: the propagation node proved it (§17.14)`);
+            console.log(`[distro] 📤 The ${entry.op} sync of group ${entry.groupId.slice(0,8)} went to the distro as Distro Sync (a ${how}): the RFed node's [true] proved it (§17.14)`);
             Harness.event("distro-group-sync-sent", { op: entry.op, group: entry.groupId.slice(0, 8), how });
         } else if (entry.kind === "channel") {
-            console.log(`[distro] 📤 The ${entry.op} of #${entry.name} (at ${entry.at}) propagated to the distro as a ${how}: the propagation node proved it (§17.12)`);
+            console.log(`[distro] 📤 The ${entry.op} of #${entry.name} (at ${entry.at}) went to the distro as Distro Sync (a ${how}): the RFed node's [true] proved it (§17.12)`);
             Harness.event("distro-channel-sync-sent", { op: entry.op, channel: entry.name, at: entry.at, how });
         } else {
-            console.log(`[distro] 📤 Sent-copy for ${entry.to.slice(0,8)} propagated to the distro as a ${how}: the propagation node proved it (§17.11)`);
+            console.log(`[distro] 📤 Sent-copy for ${entry.to.slice(0,8)} went to the distro as Distro Sync (a ${how}): the RFed node's [true] proved it (§17.11)`);
             Harness.event("distro-sent-copy", { to: entry.to.slice(0, 12), how });
         }
     },
@@ -5847,7 +5798,7 @@ const RnsClient = {
      * is no failure. The log says so, as a line and not a warning, and the
      * Harness hears no error: a staging stage counts those, and none is due.
      * The entry stays owed, and goes when the exchange is back
-     * (_sendDistroNeverLeft) or at the propagation link's next coming-up,
+     * (_sendDistroNeverLeft) or at rfed.link's next coming-up,
      * whichever is first (James, 2026-10-06, DESIGN_PRINCIPLES §3, what a
      * device owes its distro). One owed no more by now (proved by another
      * upload, replaced by a later action, or dropped with its distro) says
@@ -5858,27 +5809,86 @@ const RnsClient = {
             console.log(`[distro] ${entry.label} never left the device (${error.message}), and it is owed no more (proved by another upload, replaced by a later action, or dropped with its distro): nothing goes again`);
             return;
         }
-        console.log(`[distro] ⏳ ${entry.label} never left the device (${error.message}): nothing was sent, so it is no failure — it goes when the exchange is back, or when the propagation link next comes up, whichever is first (DESIGN_PRINCIPLES §3, the distro exception)`);
+        console.log(`[distro] ⏳ ${entry.label} never left the device (${error.message}): nothing was sent, so it is no failure — it goes when the exchange is back, or when rfed.link next comes up, whichever is first (DESIGN_PRINCIPLES §3, the distro exception)`);
     },
 
     /**
-     * Upload `propagationPacked`, a message owed to the distro
-     * (_uploadOwed), on the propagation link `link`, never started here.
-     * Returns null when `link` is no longer the propagation link or no
-     * longer up: nothing left. Otherwise the upload (lib/distro_upload.js,
-     * `how` "packet" or "resource"), whose `outcome` resolves once the
-     * propagation node has it, a packet when the node proves it and a
-     * Resource when it is proved, and rejects when it never will be: the
-     * exchange lost the packet (_onPacketsLost), the link closed or the
-     * connection stopped first (DistroUploads.cut), or the Resource failed.
-     * It also rejects, as no failure, when nothing of it left the device:
-     * the exchange put the packet, or a Resource's first advertisement,
-     * into no request (_onPacketsLost, DistroUploads.neverLeft).
-     * The packet's proof has a §1 watch (lib/distro_upload.js).
-     *
-     * Until 2026-10-03 (review of 69ff01e) the distro's uploads were handed
-     * to link.send and said "propagated" at once, with nothing watching for
-     * the proof (CHECK_THESE_THINGS_FIRST §14).
+     * The `/distro/sync` data of the owed `entry` (RFed.md §5.5): the mark,
+     * the message for the distro as LXMF would upload it (its sealed bytes,
+     * _distroSealed), and LXMF's propagation stamp over both, at what the
+     * RFed node's lxmf.propagation announce asks less its flexibility
+     * (lib/rfed.js distroSyncMessage, propagationAsks; the stamp is
+     * LXMF's, _computePropagationStamp). Rejects when LXMF's terms at the
+     * node are not heard yet (then the network is asked for that announce),
+     * or the stamp could not be made: the entry stays owed (_uploadOwed).
+     */
+    async _buildDistroSync(entry, distroKey) {
+        const stored = sGet("rfedLxmfTerms");
+        const terms = this._rfedLxmfTerms
+            ?? (stored?.node === this._cfg.rfedNodeHash && Number.isInteger(stored.cost) && Number.isInteger(stored.flexibility) ? stored : null);
+        if (!terms) {
+            this._askRfedPropagationAnnounce("Distro Sync");
+            throw new Error("LXMF's terms at the RFed node are not heard yet (its lxmf.propagation announce): the network is asked for it");
+        }
+        const sealed = this._distroSealed(entry, distroKey);
+        const cost = Rfed.propagationAsks(terms);
+        const data = await Rfed.distroSyncMessage(sealed, cost, (material, target) => this._computePropagationStamp(material, target));
+        console.log(`[retichat] 🔨 Distro Sync stamp at ${cost} made over the mark and the message (${data.length} B)`);
+        return data;
+    },
+
+    /**
+     * The message the owed `entry` carries for its distro, as LXMF would
+     * upload it: the distro's address, then the part encrypted to the
+     * distro. Sealed when it was owed (_sealForDistroSync), so every send of
+     * it carries the same bytes; an entry owed before entries were sealed,
+     * or one whose sealed bytes are broken (which is said), is encrypted to
+     * the distro's key `distroKey` now.
+     */
+    _distroSealed(entry, distroKey) {
+        if (typeof entry.sealed === "string" && entry.sealed !== "") {
+            const sealed = Buffer.from(entry.sealed, "base64");
+            if (sealed.length > 16 && sealed.toString("base64") === entry.sealed) return sealed;
+            console.error(`[distro] ✗ The sealed message kept with ${entry.label} is broken: it is encrypted to the distro again from the message`);
+            Harness.error("distro-sync-proof", new Error(`the sealed message kept with ${entry.label} is broken`));
+        }
+        const packed = Buffer.from(entry.packed, "base64");
+        const distro = Identity.fromPublicKey(Buffer.from(distroKey, "hex"));
+        return Buffer.concat([packed.subarray(0, 16), distro.encrypt(packed.subarray(16))]);
+    },
+
+    /** Ask the network for the RFed node's lxmf.propagation announce, whose
+     *  terms a Distro Sync stamp is made at (RFed.md §5.5): they are not
+     *  heard yet, or the node refused a stamp (`stamp_invalid`), whose cost
+     *  may have changed. */
+    _askRfedPropagationAnnounce(why) {
+        if (!this._rns || !this._cfg?.rfedNodeHash) return;
+        const hash = Rfed.propagationAddress(this._cfg.rfedNodeHash);
+        try {
+            this._rns.transport.requestPath(hash);
+            console.log(`[retichat] Path request sent for the RFed node's lxmf.propagation ${hash.slice(0,12)}... (${why})`);
+        } catch (e) {
+            console.warn(`[retichat] Path request for the RFed node's lxmf.propagation failed: ${e.message}`);
+        }
+    },
+
+    /**
+     * Send `syncData`, the Distro Sync message of the owed `entry`
+     * (_uploadOwed, _buildDistroSync), on rfed.link `link` as
+     * `/distro/sync` (RFed.md §5.5), never started here. Returns null when
+     * `link` is no longer the link that is up: nothing left. Otherwise the
+     * upload (lib/distro_upload.js, `how` "packet" when the request goes as
+     * one packet, "resource" when it goes as a request Resource), whose
+     * `outcome` resolves once the node answers `[true]`, its proof, and
+     * rejects when it never will: the node refused it (said with its
+     * reason, and acted on, _onDistroSyncRefused), the request failed by
+     * its own events, the exchange lost its packet (_onPacketsLost), or the
+     * link closed or the connection stopped first (DistroUploads.cut). It
+     * also rejects, as no failure, when nothing of it left the device: the
+     * exchange put its packet into no request (_onPacketsLost,
+     * DistroUploads.neverLeft). The answer has a §1 watch from the moment
+     * the node holds the request (lib/distro_upload.js left()), so a
+     * request Resource's transfer is never counted.
      *
      * Its one caller is _uploadOwed, which reads the failure record when a
      * coming-up asks it to: distro_sent_sync.test.mjs fails if anything
@@ -5886,68 +5896,107 @@ const RnsClient = {
      * uploading every owed entry on the window's "online", passed every
      * test).
      */
-    _uploadForDistro(link, propagationPacked, label) {
-        if (this._propLink !== link || link.status !== Link.ACTIVE) return null;
-        // Same size rule as every propagation upload (LXMF/LXMRouter.py):
-        // over the MDU it is a Resource, which is decided by its own proof
-        // (its progress has its own §1 watch, lib/rns/resource.js).
-        if (propagationPacked.length > Link.MDU) {
-            console.log(`[distro] 📤 ${label}: ${propagationPacked.length} B exceeds the MDU — sending as a resource`);
-            const upload = this._distroUploads.track(label, link, "resource");
-            // Never left, for a Resource (DISTRO-SYNC-PROOF-DESIGN.md §5.3(a);
-            // James, 2026-10-10, under his ruling of 2026-10-06): its first
-            // advertisement is tracked before it can go (DESIGN_PRINCIPLES
-            // §5), so the exchange's report that it went into no request
-            // reaches _onPacketsLost, which decides the upload never left and
-            // cancels the Resource. Once that advertisement has left, the
-            // Resource's own retries and failure decide, as before (ruling of
-            // 2026-10-04): a plain loss report for it decides nothing. The
-            // advertisement is never proved; were it, that would decide
-            // nothing either. Its entry goes when the Resource ends.
-            let advertKey = null;
-            let advert = null;
-            const ended = () => {
-                if (advert && this._pendingPacketHashes.get(advertKey) === advert) this._pendingPacketHashes.delete(advertKey);
-            };
-            link.sendResource(propagationPacked, {
+    _uploadForDistro(link, syncData, entry) {
+        if (this._rfedCarrier() !== link) return null;
+        const label = entry.label;
+        const data = Rfed.distroSync(syncData);
+        // One packet or a request Resource: the link decides, on the whole
+        // request (RNS/Link.py request()). A Resource is known to the
+        // exchange's loss report by its first advertisement (James,
+        // 2026-10-10, DISTRO-SYNC-PROOF-DESIGN.md §5.3(a)): one that never
+        // left is an upload that never left (_onPacketsLost).
+        const upload = this._distroUploads.track(label, link, "packet");
+        let advertKey = null;
+        let requestId;
+        try {
+            requestId = link.sendRequestPacked(Rfed.PATH.DISTRO_SYNC, data, {
+                timeoutMs: rfedRequestTimeoutMs(link),
+                // The node holds it: the packet went, or the request
+                // Resource was proved. The §1 clock starts.
+                onDelivered: () => this._distroUploads.left(upload),
+                // That clock is this request's §1 watch.
+                responseWatch: false,
+                // A lost packet decides the upload here (_onPacketsLost), and
+                // the request waits on for the node's answer, which is the
+                // truth should the node have taken the batch after all.
+                keepWhenLost: true,
                 onFirstAdvertisement: (packetHash, resource) => {
+                    upload.how = "resource";
                     advertKey = packetHash.slice(0, 16).toString("hex");
-                    advert = {
-                        contactHash: DistroManager.lxmfDeliveryHash,
+                    this._pendingPacketHashes.set(advertKey, {
+                        contactHash: entry.distro,
                         messageId: advertKey,
                         distroUpload: upload,
                         resourceAdvert: true,
                         resource,
                         onProof: () => {},
-                    };
-                    this._pendingPacketHashes.set(advertKey, advert);
+                    });
                 },
-            }).then(
-                () => { ended(); this._distroUploads.proved(upload); },
-                (error) => { ended(); this._distroUploads.lost(upload, `its Resource failed (${error?.message ?? error})`); });
+            });
+        } catch (error) {
+            this._distroUploads.lost(upload, `the request did not leave (${error.message})`);
             return upload;
         }
-        // A LINK-type DATA packet, through the link as every link send is.
-        const pkt = link.newLinkPacket(Packet.NONE, propagationPacked);
-        const raw = pkt.pack();
-        const upload = this._distroUploads.track(label, link, "packet");
-        // Tracked before the packet can go (DESIGN_PRINCIPLES §5: a proof
-        // never outruns its entry).
-        const proofKey = pkt.packetHash.slice(0, 16).toString("hex");
-        this._pendingPacketHashes.set(proofKey, {
-            contactHash: DistroManager.lxmfDeliveryHash,
-            messageId: proofKey,
-            distroUpload: upload,
-            onProof: () => this._distroUploads.proved(upload),
-        });
-        if (link._transmit(raw) === null) {
-            this._pendingPacketHashes.delete(proofKey);
-            this._distroUploads.lost(upload, "the propagation link closed before the upload");
-        } else {
-            this._distroUploads.left(upload);
-            console.log(`[distro] 📤 ${label}: uploaded as a packet; the propagation node's proof says it has it`);
+        // A request that fits one packet is that packet, and its id is the
+        // packet's hash: the exchange's report that it was lost, or never
+        // left, decides the upload (_onPacketsLost).
+        const how = upload.how;
+        const lostKey = how === "packet" ? requestId.toString("hex") : null;
+        if (lostKey) {
+            this._pendingPacketHashes.set(lostKey, {
+                contactHash: entry.distro,
+                messageId: lostKey,
+                distroUpload: upload,
+                onProof: () => {},
+            });
         }
+        const done = () => {
+            for (const key of [lostKey, advertKey]) {
+                if (key && this._pendingPacketHashes.get(key)?.distroUpload === upload) this._pendingPacketHashes.delete(key);
+            }
+        };
+        console.log(`[distro] 📤 ${label}: sent as Distro Sync (/distro/sync, ${data.length} B, as a ${how === "packet" ? "request packet" : "request Resource"}); the node's [true] proves it`);
+        link.responseFor(requestId).then((answer) => {
+            done();
+            const read = Rfed.readAccepted(answer);
+            if (read.ok) {
+                this._distroUploads.proved(upload);
+                return;
+            }
+            // Decided first: a refusal that closes the link would otherwise
+            // cut this upload as "closed before the node answered it".
+            this._distroUploads.lost(upload, `the node did not take it (${Rfed.describe(read)})`);
+            this._onDistroSyncRefused(entry, read);
+        }, (error) => {
+            done();
+            this._distroUploads.lost(upload, `its request failed (${error.message})`);
+        });
         return upload;
+    },
+
+    /**
+     * What a Distro Sync the node did not take (`read`, lib/rfed.js) asks
+     * of this device, besides waiting for rfed.link's next coming-up like
+     * any message not proved (RFed.md §5.5): `stamp_invalid`, the network
+     * is asked for the node's lxmf.propagation announce (LXMF's cost there
+     * may have changed); `not_registered` under the distro held here, the
+     * registration goes again (_registerDistro); `no_identity` or
+     * `no_hello`, the link is closed, so the next one identifies and says
+     * hello (_rfedRefusalClosesLink). Any other reason is said.
+     */
+    _onDistroSyncRefused(entry, read) {
+        if (Rfed.isRefused(read, Rfed.REASON.STAMP_INVALID)) {
+            this._askRfedPropagationAnnounce("Distro Sync refused stamp_invalid");
+        } else if (Rfed.isRefused(read, Rfed.REASON.NOT_REGISTERED)) {
+            if (DistroManager.has && DistroManager.lxmfDeliveryHash === entry.distro) {
+                console.warn(`[distro] The node does not hold this device's registration under the distro: registering again`);
+                this._registerDistro();
+            } else {
+                console.warn(`[distro] ${entry.label} is owed to ${entry.distro.slice(0,8)}, a distro this device is not registered under at the node (not_registered): it stays owed`);
+            }
+        } else {
+            this._rfedRefusalClosesLink(read, `Distro Sync of ${entry.label}`);
+        }
     },
 
     /**
@@ -5957,7 +6006,7 @@ const RnsClient = {
      * re-subscription or a stamp refresh). The action is recorded for rule 5
      * whether or not this device holds a distro, stamped after any record
      * it holds (ChannelMembership.stampLocal); with a distro it is owed to D
-     * as one membership message, kept until the propagation node proves it
+     * as one membership message, kept until the node's `[true]` proves it
      * (_oweDistro). The list here changed when the user acted, whatever
      * becomes of the message.
      */
@@ -5980,12 +6029,12 @@ const RnsClient = {
      * "rfed.distro.channel", 0xFC [op, name, at_ms] as a native array, 0xFD
      * this device's own lxmf.delivery address), with no 0xD1: a message to
      * one's own devices carries no name (DISPLAY_NAMES.md §4.1). Owed to the
-     * distro as the §17.11 sent-copy is (_oweDistro): PROPAGATED at once when
-     * the propagation link is up, otherwise when it next comes up, and kept
-     * until the propagation node proves it. It is owed under the channel's
-     * id, so it replaces a C for the same channel still owed: only the
-     * newest action goes. RFed fans it out to every device of D, this one
-     * included, and _handleDistroBlob drops that echo by 0xFD.
+     * distro as the §17.11 sent-copy is (_oweDistro): as Distro Sync at once
+     * when rfed.link is up, otherwise when it next comes up, and kept until
+     * the node's `[true]` proves it. It is owed under the channel's id, so it
+     * replaces a C for the same channel still owed: only the newest action
+     * goes. The node hands it to D's other devices (RFed.md §5.5), and
+     * _handleDistroBlob drops an echo of it by 0xFD.
      */
     _sendDistroChannelSync(op, ch, atMs) {
         const distroHash = DistroManager.lxmfDeliveryHash;
@@ -6407,9 +6456,9 @@ const RnsClient = {
      * is sent (nothing loops), and nothing asks the user anything: the
      * channel list simply changes.
      *   join of a channel not in the list: stored, then subscribed: at once
-     *     when this connection has already subscribed its stored channels
-     *     (_initChannels), else by that subscription when the RFed link is
-     *     ready (never by a retry, DESIGN_PRINCIPLES §3, §5). Not opened:
+     *     when rfed.link is up with the node's hello accepted, else by the
+     *     next hello's run, which finds it here and not at the node (RFed.md
+     *     §3.2; never by a retry, DESIGN_PRINCIPLES §3, §5). Not opened:
      *     its posts wait at RFed until the user opens it, as for any stored
      *     channel;
      *   leave of a channel in the list: _leaveChannelHere;
@@ -6427,9 +6476,13 @@ const RnsClient = {
             } else {
                 const ch = ChannelStore.join(name, this._cfg.rfedNodeHash);
                 applied = "joined";
-                if (this._channelsResubscribed) {
-                    this._ensureChannelSubscribed(ch).then(
-                        (stampCost) => ChannelStore.setStampCost(ch.channelName, stampCost),
+                // Subscribed now when the link is up with the node's hello
+                // accepted; otherwise the next hello's run finds it in the
+                // list and not at the node, and subscribes it (RFed.md §3.2).
+                // The run after a hello reckons its channels after the
+                // distro's queue, so one joined while it runs is taken too.
+                if (this._rfedCarrier()) {
+                    this._ensureChannelSubscribed(ch).catch(
                         (e) => console.warn(`[distro] ⚠️ Subscribing to #${name}, joined on another device, failed:`, e.message),
                     );
                 }
@@ -7943,23 +7996,19 @@ const RnsClient = {
             this._dispatchQueued();
         }
         if (!this._cfg.rfedNodeHash) return;
-        const rfedIdBytes = Buffer.from(this._cfg.rfedNodeHash, "hex");
-        const nodeHash = Destination.hash({hash: rfedIdBytes}, "rfed", "node").toString("hex");
-        this._rns.transport.requestPath(nodeHash);
-        console.log(`[retichat] Path request sent for rfed.node ${nodeHash.slice(0,12)}...`);
+        // The node's rfed.link announce brings its key, its version and the
+        // cost of a post; it is the event the link opens on
+        // (_onRfedLinkAnnounce). The Distro's registration is the hello's to
+        // decide (RFed.md §3.2, _runAfterHello), not a start's.
         this._requestRfedServicePaths();
-        // Register distro identity if we have one
-        if (DistroManager.has) {
-            RnsClient._registerDistro();
-        }
     },
 
     _requestRfedServicePaths() {
         if (this._rfedServicePathsRequested) return;
         if (!this._cfg.rfedNodeHash) return;
         this._rfedServicePathsRequested = true;
-        // Derive the service destination hashes from the configured IDENTITY
-        // HASH alone — do NOT gate this on rfedNodePubKey.
+        // Derive the node's addresses from the configured IDENTITY HASH
+        // alone — do NOT gate this on rfedNodePubKey.
         //
         // NEVER REMOVE. An RNS destination hash is
         // sha256(sha256("rfed.<aspect>")[:10] + identity_hash)[:16]; the public
@@ -7973,12 +8022,16 @@ const RnsClient = {
         // client, opened at 01:12:12, waited out the whole service refresh
         // interval (then 15 minutes; 6 hours since 2026-09-23) with every
         // distro call unusable.
-        for (const aspects of [["link"], ["channel"], ["channel", "stream"], ["channel", "pull"], ["distro", "register"]]) {
-            const rfedIdBytes = Buffer.from(this._cfg.rfedNodeHash, "hex");
-            const hash = Destination.hash({hash: rfedIdBytes}, "rfed", ...aspects).toString("hex");
-            this._rns.transport.requestPath(hash);
-            console.log(`[retichat] Path request sent for rfed.${aspects.join(".")} ${hash.slice(0,12)}...`);
-        }
+        //
+        // A node of RFed version 3 has one RFed address, rfed.link (RFed.md
+        // §2). Its lxmf.propagation is asked for too when an override makes
+        // another node this device's propagation node: LXMF's terms there
+        // are what a Distro Sync is stamped at (§5.5).
+        const link = Rfed.linkAddress(this._cfg.rfedNodeHash);
+        this._rns.transport.requestPath(link);
+        console.log(`[retichat] Path request sent for rfed.link ${link.slice(0,12)}...`);
+        const propagation = Rfed.propagationAddress(this._cfg.rfedNodeHash);
+        if (propagation !== this._cfg.propagationNodeHash) this._askRfedPropagationAnnounce("its terms for Distro Sync");
     },
 
     _requestPropagationPath() {
@@ -8011,30 +8064,91 @@ const RnsClient = {
         this._redrivePropagationLink("announce");
     },
 
+    /**
+     * The `rfed.link` announce of a node (RFed.md §2). Only the configured
+     * node's is read: its app_data says its version and the cost of a post
+     * (lib/rfed.js readNodeAnnounce). A node of version 3 is used: its key
+     * is taken, and the announce is the event its link opens on
+     * (_markRfedServiceReady). A node that announces another version is not
+     * used (§11.1, _rfedOldVersion), and nothing is sent to it; one whose
+     * announce cannot be read is not used either, and the log says so.
+     */
+    _onRfedLinkAnnounce(event) {
+        const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
+        if (!this._cfg.rfedNodeHash || identityHash !== this._cfg.rfedNodeHash) return;
+        const announce = Rfed.readNodeAnnounce(event.announce.appData);
+        if (!announce) {
+            console.warn(`[retichat] 📡 The RFed node ${identityHash.slice(0,8)} announced rfed.link with app_data that is not RFed's form: not used`);
+            return;
+        }
+        if (!Rfed.nodeUsable(announce)) {
+            this._rfedOldVersion(announce);
+            return;
+        }
+        const first = !this._rfedNode;
+        this._rfedNode = announce;
+        if (first) {
+            console.log(`[retichat] 📡 RFed node "${announce.name}" ${identityHash.slice(0,8)}: version ${announce.version}, a post's cost ${announce.cost ?? "none"}${announce.backup ? ", takes backups" : ""}`);
+        }
+        this._markRfedServiceReady(["link"], event);
+    },
+
+    /**
+     * The configured node announces an old version (RFed.md §11.1), which
+     * this client does not use: its link, if one is up, is closed, and
+     * nothing is sent to it. The node chosen in Settings gives way to the
+     * default node, the user is told (RFED_OLD_VERSION_NOTICE, shown under
+     * the status dot), and the connection starts again on the default
+     * (James, 2026-11-24: "Use the default"; iOS and Android RfedLink). The
+     * default node itself of an old version is said and not used. Once per
+     * node in this page.
+     */
+    _rfedOldVersion(announce) {
+        const node = this._cfg.rfedNodeHash;
+        if (this._rfedOldNodes.has(node)) return;
+        this._rfedOldNodes.add(node);
+        console.warn(`[retichat] 📡 The RFed node ${node.slice(0,8)} announces version ${announce.version}: an old-version node, not used (RFed.md §11.1)`);
+        const link = this._rfedLinks.get("link");
+        if (link) {
+            this._rfedReopenArmed.delete("link");
+            link.close();
+        }
+        if (node === DEFAULT_CONFIG.rfedNodeHash) {
+            console.error(`[retichat] 📡 The default RFed node ${node.slice(0,8)} is of an old version: no RFed node is used`);
+            return;
+        }
+        console.warn(`[retichat] 📡 The chosen RFed node ${node.slice(0,8)} is of an old version: the default node ${DEFAULT_CONFIG.rfedNodeHash.slice(0,8)} is used`);
+        sSet("rfedNodeHash", null);
+        sSet("rfedNodePubKey", null);
+        this._cfg.rfedNodeHash = DEFAULT_CONFIG.rfedNodeHash;
+        this._cfg.rfedNodePubKey = "";
+        this._tellUser(RFED_OLD_VERSION_NOTICE);
+        // After the announce's own task: this connection is stopped from
+        // outside the handler that heard it.
+        Promise.resolve()
+            .then(() => this.reconnect("reconnect() for the default RFed node (the chosen one is of an old version)"))
+            .catch(e => console.error(`[retichat] Reconnecting to the default RFed node failed: ${e.message}`));
+    },
+
+    /** Tell the user `notice` where the page shows the connection status
+     *  (App._applyStatusDot), until they dismiss it. */
+    _tellUser(notice) {
+        this.rfedNotice = notice;
+        this._onStatus.forEach(fn => fn(this._status));
+    },
+
     _markRfedServiceReady(aspects, event) {
         const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
         if (identityHash !== this._cfg.rfedNodeHash) return;
-        // Harvest the RFed public key from ANY rfed.* announce, not just
-        // rfed.node.
+        // Harvest the RFed public key from the announce.
         //
-        // NEVER REMOVE. Every rfed.* destination belongs to the SAME identity,
-        // so every one of these announces carries the key we need, and the
-        // identityHash check above has already proven it is the node we were
-        // configured to trust (the announce signature was verified by the RNS
-        // layer before we got here).
-        //
-        // Harvesting only from rfed.node made bootstrap depend on the rarest
-        // announce on the wire: RFed publishes rfed.node at
-        // `announce_interval_secs` (the live node is configured to 360
-        // MINUTES) while every service destination then refreshed every
-        // 15 min (every 6 h too since 2026-09-23, RFed-rust
-        // SERVICE_REFRESH_INTERVAL_SECS, so the startup path requests'
-        // answers are what bring the key in practice).
-        // A browser that started up therefore sat with no rfedNodePubKey and
-        // failed every distro/channel call with "RFed node identity is not
-        // known yet" for up to six hours. The startup path request for
-        // rfed.node cannot rescue it either — nothing in the mesh holds a path
-        // for a destination that has not announced, so nobody answers.
+        // NEVER REMOVE. The identityHash check above has already proven it is
+        // the node we were configured to trust (the announce signature was
+        // verified by the RNS layer before we got here). The key is learned
+        // from the node's announce or nowhere: a browser that started up with
+        // no rfedNodePubKey failed every RFed call with "RFed node identity
+        // is not known yet" until one came (the startup path request is what
+        // brings it in practice; the node announces every 6 hours).
         this._catchRfedNodeAnnounce(event);
         const key = aspects.join(".");
         // An explicit event for the persistent links: the next close of one
@@ -8045,14 +8159,15 @@ const RnsClient = {
         const waiters = this._rfedServiceWaiters.get(key) || [];
         this._rfedServiceWaiters.delete(key);
         waiters.forEach(waiter => waiter.resolve());
-        if (key === "channel") {
-            this._initChannels().catch(e => console.warn("[retichat] Channel init failed:", e.message));
-        }
         // This announce is our proof the service is reachable again — the
         // reference's "path is available" moment. Anything that failed on a
         // dead link gets one shot at running now. Nothing is scheduled: no
         // announce, no re-drive.
         this._rfedRunPending(key);
+        // The device's one link at its node (RFed.md §3): held while a node
+        // is configured, brought up on its announce if it is down. Its hello
+        // lists what waits for the device there.
+        if (key === "link") this._redriveRfedLink("link", "announce");
     },
 
     _waitForRfedService(aspects) {
@@ -8112,6 +8227,20 @@ const RnsClient = {
             .catch(e => console.warn(`[retichat] ${pending.label} failed again: ${e.message}`));
     },
 
+    /**
+     * The device's link to its node's `rfed.link` (RFed.md §3.1): on each
+     * new link, Reticulum's identify as this device, then `/hello [true,
+     * nil]`, and nothing else until it is answered. The link counts as up —
+     * in _rfedLinks, ESTABLISHED, its promise resolved — only once the node
+     * answers `[true, ...]`; so no request can go before the hello, by
+     * construction. A refused hello (`no_identity`, `is_distro`, `invalid`,
+     * ...), an answer of no form the standard gives, or none closes the
+     * link (ours, INITIATOR_CLOSED: it does not re-open) and rejects, saying
+     * why: that attempt has failed (§3.1 item 3). The accepted hello's
+     * answer goes to _onRfedLinkEstablished. The node's pushes come on the
+     * same link (_onRfedLinkPush). Only "link" is such a link now; `aspects`
+     * is kept for its callers.
+     */
     _ensureRfedLink(aspects) {
         const key = aspects.join(".");
         const active = this._rfedLinks.get(key);
@@ -8126,6 +8255,8 @@ const RnsClient = {
         const link = new Link();
         const startedAt = Date.now();
         let established = false;
+        // The node accepted this link's hello: the link is up for requests.
+        let ready = false;
         this._rfedLinkState.set(key, RFED_LINK_ESTABLISHING);
         const promise = new Promise((resolve, reject) => {
             link.on("established", () => {
@@ -8136,65 +8267,78 @@ const RnsClient = {
                 // reference, per hop); if that expires the link closes itself
                 // and the close handler below rejects. Closing a link that just
                 // came up only guarantees the next attempt starts from scratch.
-                console.log(`[retichat] RFed ${key} link active after ${Date.now() - startedAt}ms (rtt=${link.rtt}ms)`);
+                console.log(`[retichat] RFed ${key} link established after ${Date.now() - startedAt}ms (rtt=${link.rtt}ms): identify, then hello`);
                 link.identify(IdMgr.id);
-                this._rfedLinks.set(key, link);
-                this._rfedLinkState.set(key, RFED_LINK_ESTABLISHED);
-                console.log(`[retichat] RFed ${key} link active`);
-                resolve(link);
-                // Link.md "The client re-binds on every link": the bindings
-                // and the pulls, after identify (above) and in order.
-                if (RFED_PERSISTENT_KEYS.includes(key)) this._onRfedLinkEstablished(key, link);
-            });
-            link.on("packet", ({data}) => {
-                if (key === "channel.stream") this._handleChannelPacket(data);
-            });
-            // A channel message too large for one link packet arrives as a
-            // resource carrying the same payload.
-            link.setResourceStrategy(Link.ACCEPT_ALL);
-            link.on("resource", ({data}) => {
-                if (key === "channel.stream") this._handleChannelPacket(data);
-            });
-            if (key === "link") {
-                // The pushes this link takes are bounded before it exists: a
-                // request Resource over RFED_LINK_MAX_REQUEST_SIZE is refused
-                // at its advertisement (RNS Destination.max_request_size).
-                link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
-                // Node → client pushes arrive as REQUESTS on the bound link
-                // (Link.md "Path map — node → client"). Our response is the
-                // node's delivery proof: an unanswered push goes to the
-                // deferred queue and reaches us via /channel/pull — a change
-                // of tier, not a loss. So answer only what was actually
-                // handled. The path is the discriminator; both delivery
-                // payloads start with a 16-byte hash meaning different things.
-                link.on("request", ({requestId, path, data}) => {
-                    this._onRfedLinkPush(link, requestId, path, data);
+                // §3.1 item 4: Reticulum takes in the identify before the
+                // request sent behind it, so the hello finds the caller known.
+                this._sayHello(link).then((hello) => {
+                    if (link.status !== Link.ACTIVE) return;
+                    if (!hello.ok) {
+                        console.warn(`[retichat] RFed ${key} link: the hello was not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
+                        this._rfedReopenArmed.delete(key);
+                        link.close();
+                        return;
+                    }
+                    ready = true;
+                    this._rfedLinks.set(key, link);
+                    this._rfedLinkState.set(key, RFED_LINK_ESTABLISHED);
+                    console.log(`[retichat] RFed ${key} link active: hello accepted after ${Date.now() - startedAt}ms`);
+                    resolve(link);
+                    this._onRfedLinkEstablished(key, link, hello);
                 });
-            }
+            });
+            // A request Resource from the node (a push over the link MDU) is
+            // taken by the link; it is bounded before the link exists: one
+            // over RFED_LINK_MAX_REQUEST_SIZE is refused at its
+            // advertisement (RNS Destination.max_request_size).
+            link.setResourceStrategy(Link.ACCEPT_ALL);
+            link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
+            // The node's pushes arrive as REQUESTS on the device's link
+            // (§3.4): /channel/delivery and /lxmf/delivery. The answer is
+            // the node's proof of delivery, so it says what actually
+            // happened (_onRfedLinkPush).
+            link.on("request", ({requestId, path, data}) => {
+                this._onRfedLinkPush(link, requestId, path, data);
+            });
+            // A STALE link that hears from the node again is ACTIVE without
+            // being established again (Link.onPacket): the link that carries
+            // what the distro is owed has come up (James, 2026-10-03, of the
+            // propagation link that carried it before; _sendDistroOutbox).
+            link.on("recovered", () => {
+                if (this._rfedCarrier() !== link) return;
+                console.log(`[retichat] RFed ${key} link recovered from STALE`);
+                this._sendDistroOutbox(link, "recovered");
+            });
             link.on("close", () => {
                 // The janitor, mirroring LXMRouter.jobs(): a CLOSED link is
                 // cleared so the next attempt starts from scratch, and the
                 // outcome is recorded as a state rather than vanishing.
                 const current = this._rfedLinks.get(key) === link;
                 if (current) this._rfedLinks.delete(key);
+                if (this._rfedHello?.link === link) this._rfedHello = null;
+                // No answer to a Distro Sync sent on this link can come now:
+                // each one still open is decided lost, and what it carried
+                // stays owed (lib/distro_upload.js cut(); _uploadOwed). It
+                // goes once at once on a newer link that is already up,
+                // otherwise on the next coming-up.
+                this._distroUploads.cut("rfed.link closed before the node answered it", link);
                 // Only this link's own attempt: a late close of a link
                 // disconnect() dropped (one still establishing is not closed
                 // by it, and fails on its own timeout) must not touch the
                 // newer attempt: forgetting it lets the next re-drive start a
-                // second link beside it, and its state and bindings are not
-                // this link's. disconnect() cleared all three itself.
+                // second link beside it, and its state is not this link's.
+                // disconnect() cleared all three itself.
                 const own = this._rfedLinkPromises.get(key) === promise;
                 if (own) {
-                    // Link.md: the binding dies with the link. The
-                    // channel-stream memo is per channel, not per link, so it
-                    // must be dropped here or the next link never re-sends
-                    // /channel/stream/open and every /delivery silently goes
-                    // to the deferred queue.
-                    if (key === "link" || key === "channel.stream") this._rfedStreamPromises.clear();
+                    // The subscriptions this connection asked or the hello
+                    // listed are the next hello's to say again (§3.2).
+                    this._rfedSubscriptionPromises.clear();
                     this._rfedLinkPromises.delete(key);
-                    this._rfedLinkState.set(key, established ? RFED_LINK_IDLE : RFED_LINK_FAILED);
+                    this._rfedLinkState.set(key, ready ? RFED_LINK_IDLE : RFED_LINK_FAILED);
                 }
-                if (!established) reject(new Error(`RFed ${key} link closed before establishment`));
+                if (!ready) reject(new Error(established
+                    ? `RFed ${key} link closed before the node accepted its hello`
+                    : `RFed ${key} link closed before establishment`));
                 // A persistent link that was up and closed under us is
                 // re-opened once (RFED_PERSISTENT_KEYS). Not one that
                 // disconnect() already dropped from _rfedLinks.
@@ -8206,67 +8350,227 @@ const RnsClient = {
         return promise;
     },
 
-    /** Something is bound to the persistent link `key`: opened channels
-     *  (both keys) or a distro (rfed.link carries its push and its pull). */
-    _rfedPersistentBound(key) {
-        if (this._rfedOpenedChannelHashes.size > 0) return true;
-        return key === "link" && DistroManager.has;
+    /**
+     * `/hello [true, nil]` on `link` (RFed.md §3.2): this device asks the
+     * node to serve it (`active`; a backup's silent registration and `since`
+     * come with stage 7 of the move). Resolves, never rejects, with the
+     * answer read (lib/rfed.js readHello), or unanswered when the request
+     * failed by its own events or the link closed first.
+     */
+    async _sayHello(link) {
+        let requestId;
+        try {
+            requestId = link.sendRequestPacked(Rfed.PATH.HELLO, Rfed.hello(true, null), { timeoutMs: rfedRequestTimeoutMs(link) });
+        } catch (e) {
+            return Rfed.unanswered(e.message);
+        }
+        try {
+            return Rfed.readHello(await link.responseFor(requestId));
+        } catch (e) {
+            return Rfed.unanswered(e.message);
+        }
     },
 
     /**
-     * A new persistent link is up (a new rfed.link generation). Its re-open
-     * is armed again (app-links: reconnect_armed on each ACTIVE), and the
-     * bindings the node dropped with the last link are sent again before
-     * what they cover is pulled, so a post fanned out after a binding comes
-     * live and one deferred before it comes in the pull (Link.md "The
-     * client re-binds on every link", tiers 1 and 4):
-     *   1. identify: already sent by the "established" handler;
-     *   2. then two orders that depend on nothing of each other's (§5
-     *      allows fan-out only between those), each pulling once its own
-     *      bindings have answered:
-     *      - channels: /channel/stream/open for every opened channel, so
-     *        each one's live posts come again, then /channel/pull for the
-     *        one on screen (iOS and Android pull once per fresh rfed link
-     *        while a channel's screen is open: Android
-     *        ConversationScreen.kt:603-616, iOS ConversationView.swift
-     *        :596-612); a channel opened earlier is pulled when it is
-     *        opened again (openChannel);
-     *      - the distro: /propagation/stream/open (distro push) and the
-     *        registration when it is owed (_registerOwedDistro: one that
-     *        failed with an earlier link, or was refused, goes again once
-     *        on each new link until it is answered yes), then /distro/pull.
-     * Channel history needs neither the distro registration nor the distro
-     * announce sent after its yes, and neither phone makes its channel pull
-     * wait for them (Android LaunchedEffect(rfedLinkGeneration), iOS
-     * .task(id: rfedLinkGeneration)). Until 2026-10-01 every pull waited for
-     * both bindings and the owed registration, so that registration held
-     * the channel pulls back by two round trips, and a register callback
-     * that rfed stalls (the 2026-08-09 wedge in _registerDistro) by a whole
-     * request timeout.
+     * Say the hello again on the link `link` that is up (`trigger`): the
+     * page came back (_onPageResume), or the last accepted hello on it is a
+     * day old or more before a request (RFED_HELLO_RENEW_MS, _rfedRequest;
+     * RFed.md §10). Its answer, accepted, is taken as any hello's is
+     * (_takeHello); refused, or not answered, the link is closed, as a
+     * refused hello closes a new link (§3.1). Resolves with the answer read.
      */
-    async _onRfedLinkEstablished(key, link) {
+    async _rfedHelloAgain(link, trigger) {
+        // One at a time on a link: a second asked while one is on its way
+        // is that one.
+        const pending = this._rfedHelloAgainInFlight;
+        if (pending?.link === link) return pending.hello;
+        const asked = { link, hello: this._sayHello(link) };
+        this._rfedHelloAgainInFlight = asked;
+        let hello;
+        try {
+            hello = await asked.hello;
+        } finally {
+            if (this._rfedHelloAgainInFlight === asked) this._rfedHelloAgainInFlight = null;
+        }
+        if (this._rfedLinks.get("link") !== link || link.status !== Link.ACTIVE) return hello;
+        if (!hello.ok) {
+            console.warn(`[retichat] RFed hello again (${trigger}) not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
+            this._rfedReopenArmed.delete("link");
+            link.close();
+            return hello;
+        }
+        console.log(`[retichat] RFed hello again (${trigger}) accepted`);
+        this._takeHello(link, hello, false);
+        return hello;
+    },
+
+    /** Something is bound to the persistent link `key`: rfed.link is the
+     *  device's one link at its node for everything (RFed.md §3), held
+     *  while a node is configured: the node pushes on it what arrives for
+     *  the device's channels, its Distro and its own address (§3.4). */
+    _rfedPersistentBound(key) {
+        return key === "link" && !!this._cfg?.rfedNodeHash;
+    },
+
+    /**
+     * The node accepted the hello on a new rfed.link (a new generation).
+     * Its re-open is armed again (app-links: reconnect_armed on each
+     * ACTIVE), and the hello's answer is taken (_takeHello): the run that
+     * follows it brings the node and this device in step, pulls what waits,
+     * and, the link having come up, sends what the distro is owed.
+     */
+    _onRfedLinkEstablished(key, link, hello) {
         this._rfedReopenArmed.add(key);
-        if (key !== "link") {
-            await this._rebindChannelStream().catch(e => console.warn(`[retichat] Channel stream re-bind failed: ${e.message}`));
+        ++this._rfedLinkGeneration;
+        this._takeHello(link, hello, true);
+    },
+
+    /**
+     * An accepted hello on `link` (RFed.md §3.2): recorded (its VIP cost,
+     * its time), and what follows it run, one run at a time (a hello
+     * accepted while one runs waits for it to end, the newest only: iOS
+     * RfedHello). `comingUp`: it is the hello of a new link, after whose
+     * Distro step what the distro is owed goes (_sendDistroOutbox).
+     */
+    _takeHello(link, hello, comingUp) {
+        this._rfedHello = { link, answer: hello, at: Date.now() };
+        if (this._rfedForgetting) {
+            // Nothing is registered again at a node this device is telling
+            // to forget it (_forgetAtNode).
+            console.log(`[retichat] RFed hello accepted while this device tells the node to forget it (${this._rfedForgetting}): nothing follows it`);
             return;
         }
-        const generation = ++this._rfedLinkGeneration;
-        // Closed or replaced while the bindings were answered: the next
-        // link's own "established" pulls.
-        const current = () => this._rfedLinks.get(key) === link && link.status === Link.ACTIVE;
-        await Promise.allSettled([
-            Promise.allSettled([
-                this._registerOwedDistro("new rfed.link"),
-                this._bindRfedLinkForDistroPush(),
-            ]).then(() => {
-                if (current() && DistroManager.has) this._pullDistroMessages();
-            }),
-            Promise.allSettled([
-                this._rebindChannelStream(),
-            ]).then(() => {
-                if (current()) this._pullChannelOnScreen("new rfed.link", generation);
-            }),
-        ]);
+        if (this._rfedHelloRun) {
+            const parked = this._rfedHelloParked;
+            this._rfedHelloParked = { link, hello, comingUp: comingUp || !!parked?.comingUp };
+            return;
+        }
+        const run = (async () => {
+            let next = { link, hello, comingUp };
+            while (next) {
+                try {
+                    await this._runAfterHello(next.link, next.hello, next.comingUp);
+                } catch (e) {
+                    console.error(`[retichat] The run after RFed's hello failed: ${e?.message ?? e}`);
+                }
+                next = this._rfedHelloParked;
+                this._rfedHelloParked = null;
+            }
+        })();
+        this._rfedHelloRun = run;
+        run.finally(() => { if (this._rfedHelloRun === run) this._rfedHelloRun = null; });
+    },
+
+    /**
+     * This device's own registrations at its node, from its own stores
+     * (RFed.md §3.2): its channels there, each with its wake flag, false (a
+     * browser is never woken: no bridge, no wake address, the plan's §6);
+     * its Distro Address, when it holds a Distro; no relays.
+     */
+    _rfedOwn() {
+        return {
+            channels: ChannelStore.getAll()
+                .filter(ch => ch.isSubscribed)
+                .map(ch => [ch.channelHash, false]),
+            distros: DistroManager.has ? [DistroManager.lxmfDeliveryHash] : [],
+            relays: [],
+        };
+    },
+
+    /**
+     * What follows a hello the node accepted (RFed.md §3.2): the device
+     * compares the answer's lists with its own (_rfedOwn) and sends only
+     * the differences, then pulls what waits that it still wants, in James's
+     * order (2026-11-05: "distro and propagation should be first"; iOS and
+     * Android RfedHello):
+     *   1. the Distro: a registration under a Distro this device no longer
+     *      holds removed; its own registered when the node lists none, and
+     *      its announce handed in by §5.2's rules (_distroAtHello); then its
+     *      queue (/distro/pull), so a sibling's join or leave of a channel
+     *      is applied before any channel is subscribed again
+     *      (DESIGN_PRINCIPLES §5); on a new link, then, what the distro is
+     *      owed, as Distro Sync (_sendDistroOutbox);
+     *   2. the relays: one the node lists that this device does not have
+     *      (a browser has none) removed;
+     *   3. LXMF: fetched with LXMF's own /get when the answer says messages
+     *      are held for the Device Address (position 5);
+     *   4. the channels, their differences reckoned now, after the Distro's
+     *      queue: /channel/unsubscribe what this device left, then
+     *      /channel/subscribe what the node lost, wake false, then
+     *      /channel/pull what waits, page after page up to
+     *      RFED_HELLO_PULL_PAGES.
+     * Every step is said, and none waits on a clock: each request has its
+     * own bound. The run ends early when its link goes.
+     */
+    async _runAfterHello(link, hello, comingUp) {
+        const gone = () => !!this._rfedForgetting || this._rfedLinks.get("link") !== link || link.status !== Link.ACTIVE;
+        const moved = ChannelStore.moveToNode(this._cfg.rfedNodeHash);
+        if (moved) console.log(`[retichat] 📡 ${moved} channel(s) joined at another RFed node moved to ${this._cfg.rfedNodeHash.slice(0,8)}: this hello's run subscribes them here`);
+        const first = Rfed.afterHello(this._rfedOwn(), hello);
+        console.log(`[retichat] RFed hello: ${Rfed.afterHelloSummary(first)}`);
+        // The hello is the truth of what the node holds: what it lists as
+        // this device has it is subscribed for this link, not asked again
+        // (_ensureChannelSubscribed); a subscription asked on this link
+        // before it is the channel step's to ask again if the hello does not
+        // list it.
+        this._rfedSubscriptionPromises.clear();
+        for (const [channel, wake] of hello.channels) {
+            // Only a channel this device has: one it left is unsubscribed
+            // below, and joined again it must be asked anew.
+            if (wake === false && ChannelStore.getByHash(channel)) this._rfedSubscriptionPromises.set(channel, Promise.resolve());
+        }
+
+        // 1. The Distro, then its queue.
+        for (const distro of first.unregisterDistros) {
+            if (gone()) return;
+            await this._unregisterDistroAt(distro, "the node lists a registration under it that this device no longer holds");
+        }
+        if (DistroManager.has && !gone()) await this._distroAtHello(hello, first);
+        if (first.pullDistros && !gone()) {
+            const got = await this._pullDistroMessages();
+            console.log(`[retichat] RFed hello: ${got.length} Distro message(s) pulled`);
+        }
+        if (comingUp && !gone()) await this._sendDistroOutbox(link, "hello");
+
+        // 2. The relays this device does not have.
+        for (const [wake, bridge] of first.unregisterRelays) {
+            if (gone()) return;
+            const read = await this._rfedAsk(Rfed.PATH.NOTIFY_UNREGISTER, Rfed.notifyUnregister(wake, bridge));
+            console.log(`[retichat] RFed hello: a relay listed for this device (${wake.slice(0,8)}), which a browser does not have: ${read.ok ? "removed" : `not removed (${Rfed.describe(read)})`}`);
+        }
+
+        // 3. LXMF, held for the Device Address at the node (§8): LXMF's own
+        //    /get on the propagation link.
+        if (first.fetchLxmf && !gone()) {
+            if (this._propLink?.status === Link.ACTIVE) await this._fetchPropagatedMessages();
+            else this._redrivePropagationLink("RFed hello: LXMF messages are held");
+        }
+
+        // 4. The channels, reckoned now: the Distro's queue may have changed them.
+        if (gone()) return;
+        const now = Rfed.afterHello(this._rfedOwn(), hello);
+        // One left during the run (a sibling's leave from the Distro's
+        // queue) was unsubscribed by that leave (_leaveChannelHere).
+        for (const channel of now.unsubscribe.filter((c) => first.unsubscribe.includes(c))) {
+            if (gone()) return;
+            const read = await this._rfedAsk(Rfed.PATH.CHANNEL_UNSUBSCRIBE, Rfed.channelUnsubscribe(channel));
+            console.log(`[retichat] 📡 RFed hello: a channel ${channel.slice(0,8)} listed here, left on this device: ${read.ok ? "unsubscribed" : `not unsubscribed (${Rfed.describe(read)})`}`);
+        }
+        for (const [channel] of now.subscribe) {
+            if (gone()) return;
+            const ch = ChannelStore.getByHash(channel);
+            if (!ch) continue;
+            // One subscribed during the run (a sibling's join from the
+            // Distro's queue, the user's open) is that subscription.
+            await this._ensureChannelSubscribed(ch).catch(e =>
+                console.warn(`[retichat] 📡 RFed hello: #${ch.channelName} not subscribed: ${e.message}`));
+        }
+        for (const channel of now.pullChannels) {
+            if (gone()) return;
+            const ch = ChannelStore.getByHash(channel);
+            if (!ch) continue;
+            await this._pullListedChannel(ch);
+        }
     },
 
     /**
@@ -8285,8 +8589,9 @@ const RnsClient = {
             console.error(`[retichat] RFed ${key} link ${hex} timed out (keepalive)`);
         }
         if (reason !== Link.TIMEOUT && reason !== Link.DESTINATION_CLOSED) {
-            // Ours: disconnect() (another tab took over) or an identify
-            // refusal. Re-armed only by a new explicit event.
+            // Ours: disconnect() (another tab took over), a hello the node
+            // did not accept, or a request refused no_identity or no_hello.
+            // Re-armed only by a new explicit event.
             this._rfedReopenArmed.delete(key);
             console.log(`[retichat] RFed ${key} link ${hex} closed by this client — not re-opened`);
             return;
@@ -8338,181 +8643,104 @@ const RnsClient = {
     },
 
     /**
-     * /channel/stream/open once for every opened channel that has no binding
-     * on the current link yet (the memo is cleared when a link closes). One
-     * request carries the whole filter set (_configureChannelStream), so it
-     * is sent once and shared, rather than once per channel.
+     * A refusal that ends the link's standing at the node (RFed.md §3.1):
+     * `no_identity`, the node knows no caller on it; `no_hello`, it holds no
+     * accepted hello for it. The link is closed (_closeRefusedRfedLink), so
+     * the next one identifies and says hello; any other reading is left to
+     * its caller. `what` names the request in the log. Returns whether it
+     * closed the link.
      */
-    _rebindChannelStream() {
-        // Before _initChannels has run, _configureChannelStream sends
-        // nothing; no memo is set then, so _initChannels binds them.
-        if (!this._channelsInitialized) return Promise.resolve();
-        const unbound = ChannelStore.getAll().filter(ch => ch.isSubscribed
-            && this._rfedOpenedChannelHashes.has(ch.channelHash)
-            && !this._rfedStreamPromises.has(ch.channelHash));
-        if (unbound.length === 0) return Promise.resolve();
-        const configured = this._configureChannelStream();
-        for (const ch of unbound) this._rfedStreamPromises.set(ch.channelHash, configured);
-        return configured;
+    _rfedRefusalClosesLink(read, what) {
+        if (!Rfed.isRefused(read, Rfed.REASON.NO_IDENTITY) && !Rfed.isRefused(read, Rfed.REASON.NO_HELLO)) return false;
+        this._closeRefusedRfedLink("link", `${what} refused ${read.reason}`);
+        return true;
     },
 
     /**
-     * /channel/pull the channel on screen (channelOnScreen), if one is open
-     * and subscribed, and nothing else: Android pulls on ON_RESUME and on
-     * each new rfed link generation only from the channel's own screen
-     * (ConversationScreen.kt:603-635), iOS from its channel view
-     * (ConversationView.swift:596-612). One pull per channel at a time
-     * (pullChannel's in-flight guard). With `generation`, a channel already
-     * pulled on that rfed.link generation (openChannel got there first) is
-     * not pulled again; a page resume pulls it whatever the generation, as
-     * Android's ON_RESUME does. Until 2026-10-01 these events pulled every
-     * channel opened this session.
-     */
-    _pullChannelOnScreen(trigger, generation = null) {
-        const name = this.channelOnScreen();
-        const ch = name ? ChannelStore.get(name) : null;
-        if (!ch || !ch.isSubscribed || !this._rfedOpenedChannelHashes.has(ch.channelHash)) return;
-        if (generation !== null && this._rfedPullState.get(ch.channelHash)?.gen === generation) return;
-        this.pullChannel(ch.channelName).catch(e =>
-            console.warn(`[retichat] 📡 Channel pull for #${ch.channelName} (${trigger}) failed: ${e.message}`));
-    },
-
-    /** The key of the link a request on (aspects, path) travels on: rfed.link
-     *  for every mapped path (_rfedRequest), else the aspect's own. */
-    _rfedLinkKeyFor(aspects, path) {
-        return RFED_LINK_PATHS[`${aspects.join(".")}:${path}`] ? "link" : aspects.join(".");
-    },
-
-    /**
-     * An identify refusal (0xF0 NO_IDENTITY, 0xF1 NO_ACCESS) on a pull: tear
-     * down the link it came on, so the next one identifies afresh (Link.md
-     * "Identify"; LXMRouter.py message_list_response). The close is ours
-     * (INITIATOR_CLOSED), so nothing re-opens it, and its re-open is
-     * disarmed: the next link comes from the next request or explicit event,
-     * never from this close, or a refusal that repeats would be an
-     * establish, refuse, close loop (DESIGN_PRINCIPLES §3).
+     * A request refused `no_identity` or `no_hello` (_rfedRefusalClosesLink):
+     * tear down the link it came on, so the next one identifies and says
+     * hello afresh (RFed.md §3.1). The close is ours (INITIATOR_CLOSED), so
+     * nothing re-opens it, and its re-open is disarmed: the next link comes
+     * from the next request or explicit event, never from this close, or a
+     * refusal that repeats would be an establish, refuse, close loop
+     * (DESIGN_PRINCIPLES §3).
      */
     _closeRefusedRfedLink(key, what) {
         this._rfedReopenArmed.delete(key);
         const link = this._rfedLinks.get(key);
         if (!link) return;
-        console.warn(`[retichat] ${what}: tearing down the ${key} link — the next link re-identifies`);
+        console.warn(`[retichat] ${what}: tearing down the ${key} link — the next link identifies and says hello`);
         link.close();
     },
 
     /**
-     * `/propagation/stream/open` on rfed.link: tell the node to push live
-     * LXMF for this device's lxmf.delivery hash down this link. That is the
-     * distro fan-out's first delivery tier; without it every fan-out goes to
-     * the deferred queue and waits for the next /distro/pull — on staging,
-     * 40 s later. The node also pushes this device's own propagated
-     * messages on it as they are stored (_onPropagatedPush), which the next
-     * /get then only purges. Payload: `[bin(16 delivery_hash), pubkey, sign(hash)]`
-     * (LXMFProp.md). Re-sent on every link (re)establishment, since the
-     * binding lives on the link.
+     * A push from the node on rfed.link (RFed.md §3.4): a request on the
+     * device's link, whose answer is the node's proof of delivery, so it
+     * says what actually happened (lib/rfed.js answerPush): `[true]` when
+     * this device now holds the item (stored, or held already: an item can
+     * come twice, and is known by its hash), `[false, "failed"]` when it
+     * could not keep it, `[false, "invalid"]` when the data is not the
+     * standard's form, which is not handed on, or the path is no push of
+     * the standard's. The two pushes:
+     *   - `/channel/delivery [channel, post]`: a post, handled as the
+     *     channel's wire form `channel | post` (_handleChannelPacket);
+     *   - `/lxmf/delivery bin`: one LXMF message, `dest(16) | encrypted`,
+     *     for this device's Distro (_handleDistroBlob) or for its own
+     *     address (_onPropagatedPush, answered once the older ratchets
+     *     were tried, when they had to be); one for neither is not kept.
      */
-    async _bindRfedLinkForDistroPush() {
-        if (!DistroManager.has || !this._rfedLinkAvailable()) return;
-        // Once per link: the binding lives on the link, and a second open on
-        // the same one is refused as `already_open`.
-        const link = this._rfedLinks.get("link");
-        if (link && link._retichatDistroBound) return;
-        if (link) link._retichatDistroBound = true; // claim before the round trip
-        const deliveryHash = Destination.hash(IdMgr.id, "lxmf", "delivery");
-        const payload = MsgPack.pack([deliveryHash, IdMgr.id.getPublicKey(), IdMgr.id.sign(deliveryHash)]);
-        try {
-            const response = await this._rfedRequest(["link"], "/propagation/stream/open", payload);
-            if (!Array.isArray(response) || response[0] !== true) {
-                if (link) link._retichatDistroBound = false;
-                console.warn(`[retichat] rfed.link push binding refused: ${JSON.stringify(response)}`);
-                return;
-            }
-            console.log("[retichat] rfed.link bound for live distro pushes");
-        } catch (e) {
-            if (link) link._retichatDistroBound = false;
-            console.warn(`[retichat] rfed.link push binding failed: ${e.message}`);
-        }
-    },
-
-    /** A push from the node on the rfed.link link. */
     _onRfedLinkPush(link, requestId, pathHash, data) {
         if (!requestId || !Buffer.isBuffer(pathHash)) {
             console.warn(`[retichat] rfed.link push with no request id or a non-binary path (${typeof pathHash}) — ignored`);
             return;
         }
-        const hex = pathHash.toString("hex");
-        console.log(`[retichat] rfed.link push path=${hex.slice(0, 12)} bytes=${data?.length ?? "?"}`);
-        const payload = Buffer.isBuffer(data) ? data : (data instanceof Uint8Array ? Buffer.from(data) : null);
-        // Link.md "The response is the delivery proof": true means we hold
-        // the blob; false is a refusal the node records instead of deferring.
-        if (hex === RFED_LINK_PUSH_HASHES.delivery) {
-            if (!payload) { link.sendResponse(requestId, false); return; }
-            link.sendResponse(requestId, this._handleChannelPacket(payload) === true);
-        } else if (hex === RFED_LINK_PUSH_HASHES.notify) {
-            // A wake: something was deferred for this device, and it is
-            // collected with /distro/pull (SPEC §17.3 tier 3; Android
-            // WakeWorker, iOS RfedDistroClient.pull). Acknowledged at once,
-            // so the node does not count the wake as missed; the pull is
-            // the pull's own request. Until 2026-09-30 it was acknowledged
-            // and nothing was pulled.
-            link.sendResponse(requestId, true);
-            if (DistroManager.has) this._pullDistroMessages();
-        } else if (hex === RFED_LINK_PUSH_HASHES.lxmf) {
-            // A live LXMF push, the bare blob `[dest_hash(16) | encrypted]`,
-            // for an lxmf.delivery hash this link bound (Link.md path map):
-            // the distro's, a fan-out (the node's distro tier 1) that
-            // /distro/pull would otherwise return; or this device's own, a
-            // propagated message that /get would otherwise return
-            // (_bindRfedLinkForDistroPush binds this device's hash). The
-            // destination hash decides which, as on Android
-            // (PropagationStream.onPush) and iOS (configurePropagationStream).
-            // Until 2026-10-01 both went to _handleDistroBlob, which refused
-            // every one of this device's own.
-            if (!payload || payload.length < 48) { link.sendResponse(requestId, false); return; }
-            const destHex = payload.subarray(0, 16).toString("hex");
+        const path = Rfed.pushPath(pathHash);
+        console.log(`[retichat] rfed.link push ${path ?? `of path ${pathHash.toString("hex").slice(0, 12)}`} bytes=${data?.length ?? "?"}`);
+        const answer = Rfed.answerPush(path, data, (pushed, item) => {
+            if (pushed === Rfed.PATH.CHANNEL_DELIVERY) {
+                const { channel, post } = Rfed.readChannelDelivery(item);
+                return this._handleChannelPacket(Buffer.concat([channel, post])) === true;
+            }
+            const message = Rfed.readLxmfDelivery(item);
+            const destHex = message.subarray(0, 16).toString("hex");
             const ownHex = this._lxmfRouter?.destination?.hash?.toString("hex");
             if (DistroManager.has && destHex === DistroManager.lxmfDeliveryHash) {
-                Harness.event("distro-link-push", { bytes: payload.length });
-                link.sendResponse(requestId, this._handleDistroBlob(payload.slice(0, 16), payload) === true);
-            } else if (ownHex && destHex === ownHex) {
-                Harness.event("propagated-link-push", { bytes: payload.length });
-                // answered once the older ratchets were tried, when they had to be
-                const held = this._onPropagatedPush(payload);
-                if (held instanceof Promise) held.then((h) => link.sendResponse(requestId, h === true), () => link.sendResponse(requestId, false));
-                else link.sendResponse(requestId, held === true);
-            } else {
-                console.log(`[retichat] rfed.link /lxmf push for ${destHex.slice(0, 12)}, neither this device's address nor its distro's — refused`);
-                link.sendResponse(requestId, false);
+                Harness.event("distro-link-push", { bytes: message.length });
+                return this._handleDistroBlob(message.subarray(0, 16), message) === true;
             }
+            if (ownHex && destHex === ownHex) {
+                Harness.event("propagated-link-push", { bytes: message.length });
+                return this._onPropagatedPush(message);
+            }
+            console.log(`[retichat] rfed.link /lxmf/delivery for ${destHex.slice(0, 12)}, neither this device's address nor its distro's — not kept`);
+            return false;
+        });
+        if (answer === Rfed.PUSH_INVALID) {
+            console.warn(`[retichat] rfed.link push ${path ?? "of a path no push has"} not in the standard's form — answered invalid`);
+        }
+        if (answer instanceof Promise) {
+            answer.then((a) => link.sendResponse(requestId, a));
         } else {
-            console.warn(`[retichat] unknown push path ${hex.slice(0, 12)} on rfed.link — not acknowledged`);
+            link.sendResponse(requestId, answer);
         }
     },
 
-    /** True once the node has announced `rfed.link`. */
+    /** True once the node has announced `rfed.link` as a node of version 3. */
     _rfedLinkAvailable() {
         return this._rfedServiceReady.has("link");
     },
 
-    async _rfedRequest(aspects, path, packedValue) {
-        // Every mapped control request goes over the single rfed.link
-        // (RFed-spec/Link.md: one link per subscriber; the legacy per-aspect
-        // destinations are kept for pre-split clients, not for this one).
-        // Until 2026-09-23 this raced the rfed.link announce against the
-        // legacy aspect's and took whichever landed first, so on a node whose
-        // rfed.link announce arrived a second later the client opened a
-        // per-aspect link as well and held two links. Now it waits for the
-        // rfed.link announce (path-requested at startup) - an event, not a
-        // timer - and never falls back to a legacy link for a mapped path.
-        const mapped = RFED_LINK_PATHS[`${aspects.join(".")}:${path}`];
-        if (mapped) {
-            if (!this._rfedLinkAvailable()) {
-                await this._waitForRfedService(["link"]);
-            }
-            aspects = ["link"];
-            path = mapped;
-        }
-        const link = await this._ensureRfedLink(aspects);
+    /**
+     * A request `path` with `packedValue` (one msgpack value, lib/rfed.js)
+     * on the device's rfed.link (RFed.md §3.3), once the node's announce is
+     * heard and its hello accepted (_ensureRfedLink): an event, not a
+     * timer. When the hello on the link that is up is a day old or more,
+     * it is said again first (RFED_HELLO_RENEW_MS, §10). Resolves with the
+     * answer as the link decodes it, for lib/rfed.js to read; rejects when
+     * the link or the request failed by its own events.
+     */
+    async _rfedRequest(path, packedValue) {
+        const link = await this._rfedLinkFor(path);
         const startedAt = Date.now();
         // Scaled from the link's measured RTT, per RNS/Link.py:509. The
         // link's request receipt owns the timer (RNS/Link.py RequestReceipt):
@@ -8532,8 +8760,66 @@ const RnsClient = {
         }
     },
 
-    /** Initialize channel support: register rfed.delivery destination
-     *  for incoming channel messages, and re-subscribe to saved channels. */
+    /**
+     * The rfed.link a request on `path` goes on: once the node's announce is
+     * heard (an event, not a timer), the link that is up with its hello
+     * accepted, or a new one (_ensureRfedLink). When the hello on it is a
+     * day old or more, it is said again first, and the request goes after
+     * its answer (RFED_HELLO_RENEW_MS, RFed.md §10); a renewal not accepted
+     * closed the link, and rejects.
+     */
+    async _rfedLinkFor(path) {
+        if (!this._rfedLinkAvailable()) {
+            await this._waitForRfedService(["link"]);
+        }
+        const link = await this._ensureRfedLink(["link"]);
+        if (this._rfedHello?.link === link && Date.now() - this._rfedHello.at >= RFED_HELLO_RENEW_MS) {
+            const hello = await this._rfedHelloAgain(link, `the last hello is a day old, before ${path}`);
+            if (!hello.ok) throw new Error(`${path}: the hello before it was not accepted (${Rfed.describe(hello)})`);
+        }
+        return link;
+    },
+
+    /** The stamp cost of a post at the node (RFed.md §4.2): a VIP's own,
+     *  from the last accepted hello (§3.2, 0: no stamp asked), else the cost
+     *  its announce gives (§2); null when neither says one. */
+    _rfedPostCost() {
+        return this._rfedHello?.answer?.vipCost ?? this._rfedNode?.cost ?? null;
+    },
+
+    /** Ask the network for the node's rfed.link announce (RFed.md §4.2): a
+     *  post refused `stamp_invalid` may have met a cost the node has
+     *  changed. The announce that answers is read as any is
+     *  (_onRfedLinkAnnounce). */
+    _askRfedAnnounce(why) {
+        if (!this._rns || !this._cfg?.rfedNodeHash) return;
+        const hash = Rfed.linkAddress(this._cfg.rfedNodeHash);
+        try {
+            this._rns.transport.requestPath(hash);
+            console.log(`[retichat] Path request sent for rfed.link ${hash.slice(0,12)}... (${why})`);
+        } catch (e) {
+            console.warn(`[retichat] Path request for rfed.link failed: ${e.message}`);
+        }
+    },
+
+    /**
+     * A request whose answer is `[true]` when accepted (RFed.md §3.3), read
+     * (lib/rfed.js readAccepted). Never rejects: no answer reads as
+     * unanswered. A refusal `no_identity` or `no_hello` closes the link
+     * (_rfedRefusalClosesLink).
+     */
+    async _rfedAsk(path, packedValue) {
+        let answer;
+        try {
+            answer = await this._rfedRequest(path, packedValue);
+        } catch (e) {
+            return Rfed.unanswered(e.message);
+        }
+        const read = Rfed.readAccepted(answer);
+        this._rfedRefusalClosesLink(read, path);
+        return read;
+    },
+
     /** Check if an announce is from our configured RFed node and store its pub key. */
     _catchRfedNodeAnnounce(event) {
         if (!event.announce.identity || !this._cfg.rfedNodeHash) return;
@@ -8548,67 +8834,41 @@ const RnsClient = {
         this._requestRfedServicePaths();
     },
 
-    async _initChannels() {
-        if (!this._cfg.rfedNodeHash) {
-            console.log("[retichat] 📡 No RFed node configured, skipping channel init");
-            return;
+    /**
+     * Tell the node this device gives up to forget it (RFed.md §3.6): the
+     * user changed node in Settings, or removes the identity (`why`). It
+     * ends everything this device has registered there at once. Sent on the
+     * link that is up, or on one opened for it when the node's announce is
+     * heard in this connection; with neither, nothing waits for one: the
+     * node is not told, and the log says so. Resolves, never rejects, with
+     * whether the node answered `[true]`. It takes the place of today's
+     * /notify/clear (the plan's §3.6), which this client never sent.
+     */
+    async _forgetAtNode(why) {
+        if (!this._rns || !this._cfg?.rfedNodeHash || !IdMgr.has) return false;
+        if (!this._rfedCarrier() && !this._rfedLinkAvailable()) {
+            console.warn(`[retichat] /forget (${why}): no link to the RFed node ${this._cfg.rfedNodeHash.slice(0,8)} and its announce not heard: not told`);
+            return false;
         }
-
-        if (!this._cfg.rfedNodePubKey || this._cfg.rfedNodePubKey.length !== 128) return;
-        if (!this._channelsInitialized) {
-            const deliveryHash = rfedDeliveryDestHash(IdMgr.id);
-            const deliveryDest = this._rns.registerDestination(
-                IdMgr.id, Destination.IN, Destination.SINGLE, "rfed", "delivery"
-            );
-            // Prove every packet RFed delivers here, as the native apps'
-            // PROVE_ALL rfed.delivery does, so RFed counts a delivery only when
-            // it is proved and queues and pushes the rest (RFed SPEC §7). Until
-            // 2026-09-26 nothing was proved.
-            deliveryDest.on("packet", ({packet, data}) => {
-                try { packet.prove(); } catch (e) { console.warn("[retichat] rfed.delivery proof failed", e.message); }
-                this._handleChannelPacket(data);
-            });
-            // ANNOUNCE rfed.delivery so the RFed learns a path back to us.
-            // The distro fanout checks has_path(rfed.delivery) and the deferred
-            // flush fires on an rfed.delivery announce — but we never announced
-            // it, so fanout always deferred and the flush never fired (devices
-            // never received fanned-out distro messages).  Announce now and on
-            // the periodic _announce() cycle (see _announce()).
-            this._rfedDeliveryDest = deliveryDest;
-            try { deliveryDest.announce(); } catch(e) { console.warn("[retichat] rfed.delivery announce error", e.message); }
-            this._channelsInitialized = true;
-            console.log(`[retichat] 📡 Channel delivery dest registered+announced: ${deliveryHash.slice(0,12)}...`);
-        }
-
-        if (!this._channelsResubscribed) {
-            this._channelsResubscribed = true;
-            // With a distro, its queue first: a channel a sibling left is
-            // left here before anything is subscribed again (_distroFirst).
-            if (DistroManager.has && !(await this._distroFirst())) return;
-            const subscriptions = ChannelStore.getAll()
-                .filter(ch => ch.isSubscribed)
-                .map(channel => this._ensureChannelSubscribed(channel));
-            const results = await Promise.allSettled(subscriptions);
-            results.forEach(result => {
-                if (result.status === "rejected") {
-                    console.warn("[retichat] Persisted channel subscription failed:", result.reason?.message || result.reason);
-                }
-            });
-        }
-        const openedChannels = ChannelStore.getAll().filter(channel =>
-            this._rfedOpenedChannelHashes.has(channel.channelHash)
-        );
-        await Promise.all(openedChannels.map(channel => this._ensureChannelStreamConfigured(channel)));
+        // From now on no hello's run registers anything again there
+        // (_takeHello, _runAfterHello): the connection is about to stop.
+        this._rfedForgetting = why;
+        const read = await this._rfedAsk(Rfed.PATH.FORGET, Rfed.nothing());
+        console.log(`[retichat] /forget at the RFed node ${this._cfg.rfedNodeHash.slice(0,8)} (${why}): ${read.ok ? "forgotten" : `not answered true (${Rfed.describe(read)})`}`);
+        return read.ok;
     },
 
-    /** Handle an incoming channel packet (DATA on rfed.delivery).
-     *  Deduplicates by (sourceHash, tsMs) per the spec security requirements. */
     /**
-     * Returns true when the blob was kept (stored, or already held), false
-     * when it was dropped. Link.md "The response is the delivery proof": the
-     * push acknowledgement must say what actually happened, so callers ack
-     * only a true. Until 2026-09-22 every push was acknowledged, including
-     * ones dropped for an unknown channel or a bad signature.
+     * Handle a channel post in its wire form, `channel(16) | post`: a
+     * `/channel/delivery [channel, post]` push, or an item of a
+     * `/channel/pull` page under its channel (RFed.md §3.4, §4.4).
+     * Deduplicates by (sourceHash, tsMs) per the spec security requirements.
+     *
+     * Returns true when the post was kept (stored, or already held), false
+     * when it was dropped. RFed.md §3.4: the push's answer is the proof of
+     * delivery and must say what actually happened, so a push is answered
+     * `[true]` only for a true. Until 2026-09-22 every push was acknowledged,
+     * including ones dropped for an unknown channel or a bad signature.
      */
     _handleChannelPacket(packetData) {
         try {
@@ -8617,14 +8877,6 @@ const RnsClient = {
 
             // First 16 bytes are the channel identity hash (routing prefix)
             const channelIdPrefix = data.slice(0, 16).toString("hex");
-
-            // Distro fanout arrives on this same rfed.delivery destination as
-            // [ distro_lxmf_hash(16) | lxmf_blob ]. The PULL path carries the
-            // bare lxmf_blob, so strip the extra routing prefix before unwrapping.
-            if (DistroManager.has && channelIdPrefix === DistroManager.lxmfDeliveryHash) {
-                Harness.event("distro-push", { distro: channelIdPrefix.slice(0, 12), bytes: data.length });
-                return this._handleDistroBlob(data.slice(0, 16), data.slice(16));
-            }
 
             const ch = ChannelStore.getByHash(channelIdPrefix);
             if (!ch) {
@@ -8772,19 +9024,19 @@ const RnsClient = {
         }
     },
 
-    /** Subscribe through the persistent legacy rfed.channel compatibility link. */
+    /**
+     * `/channel/subscribe [channel, false]` (RFed.md §4.1) on rfed.link: the
+     * wake flag is false, since a browser is never woken (no bridge, no
+     * wake address; the plan's §6). Answered `[true]`; a refusal
+     * (`not_allowed`, `is_distro`, ...) or no answer rejects, saying why. A
+     * post's cost is no longer the subscription's to say: it is the node's
+     * announce's (§2, _rfedPostCost).
+     */
     async _subscribeChannel(channelName, rfedNodeHash) {
         const chHash = channelIdentity(channelName).hash;
-        const pubKey = IdMgr.id.getPublicKey();
-        const sig = IdMgr.id.sign(chHash);
-        const subscribePayload = MsgPack.pack([chHash, pubKey, sig]);
-        const response = await this._rfedRequest(["channel"], "/rfed/subscribe", subscribePayload);
-        if (!Array.isArray(response) || response[0] !== true) {
-            throw new Error(`RFed refused subscription to #${channelName}`);
-        }
-        ChannelStore.setStampCost(channelName, response[1] ?? null);
-        console.log(`[retichat] 📡 Subscribed to #${channelName} (stamp=${response[1] ?? "none"})`);
-        return response[1] ?? null;
+        const read = await this._rfedAsk(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(chHash, false));
+        if (!read.ok) throw new Error(`RFed did not subscribe this device to #${channelName} (${Rfed.describe(read)})`);
+        console.log(`[retichat] 📡 Subscribed to #${channelName}`);
     },
 
     _ensureChannelSubscribed(channel) {
@@ -8795,27 +9047,36 @@ const RnsClient = {
         // rejects: _leaveChannelHere logs its failure).
         const leaving = this._rfedUnsubscribes.get(key);
         const subscribe = () => this._subscribeChannel(channel.channelName, channel.rfedNodeHash);
-        const subscription = (leaving ? leaving.then(subscribe) : subscribe())
-            .then(stampCost => {
-                this._rfedStampRefreshed.add(key);
-                return stampCost;
-            });
+        const subscription = leaving ? leaving.then(subscribe) : subscribe();
+        // A subscription refused or not answered is asked again by the
+        // next subscription wanted, or the next hello (§3.2): never at once.
+        subscription.catch(() => {
+            if (this._rfedSubscriptionPromises.get(key) === subscription) this._rfedSubscriptionPromises.delete(key);
+        });
         this._rfedSubscriptionPromises.set(key, subscription);
         return subscription;
     },
 
-    /** Unsubscribe from a channel. */
+    /** `/channel/unsubscribe channel` (RFed.md §4.1), answered `[true]`,
+     *  also when there was nothing to end. */
     async _unsubscribeChannel(channelName, rfedNodeHash) {
         const chHash = channelIdentity(channelName).hash;
-        const pubKey = IdMgr.id.getPublicKey();
-        const sig = IdMgr.id.sign(chHash);
-        const unsubscribePayload = MsgPack.pack([chHash, pubKey, sig]);
-        const response = await this._rfedRequest(["channel"], "/rfed/unsubscribe", unsubscribePayload);
-        if (response !== true) throw new Error(`RFed refused unsubscribe from #${channelName}`);
+        const read = await this._rfedAsk(Rfed.PATH.CHANNEL_UNSUBSCRIBE, Rfed.channelUnsubscribe(chHash));
+        if (!read.ok) throw new Error(`RFed did not unsubscribe this device from #${channelName} (${Rfed.describe(read)})`);
         console.log(`[retichat] 📡 Unsubscribed from #${channelName}`);
     },
 
-    /** Register the distro identity with RFed so messages get fanned out. */
+    /**
+     * Register this device under the distro it holds at its node (RFed.md
+     * §5.1): `/distro/register [Distro public key, the Distro identity's
+     * signature over this device's 64-byte public key]`, the link's
+     * identity being the device; then, accepted, hand the node the
+     * Distro's announce (§5.2's first rule: the node holds none). The hello
+     * decides when (_runAfterHello: when it lists no registration under the
+     * distro); so does the user's adopting or making a distro
+     * (App._generateDistro, the import), and the node's `not_registered`
+     * (_onDistroSyncRefused). Resolves to whether the node registered it.
+     */
     async _registerDistro() {
         if (!DistroManager.has) {
             console.warn("[distro] No distro identity to register");
@@ -8823,107 +9084,77 @@ const RnsClient = {
         }
         // Coalesce concurrent registrations into ONE in-flight request.
         //
-        // NEVER REMOVE. _registerDistro() has two independent callers that fire
-        // within the same second of startup: _onExchangeRegistered() (automatic,
-        // as soon as the exchange interface registers) and the UI/test entry
-        // point RetichatTest.registerDistro(). Without this guard both build the
-        // same payload and issue two /rfed/distro/register requests over the SAME
-        // link, back to back. RFed then runs two registration callbacks
-        // concurrently and both wedge — verified in production 2026-08-09
-        // 00:56:54: two `[REQ] resolved path='/rfed/distro/register'` lines on
-        // link 87448189... and NEITHER ever reached `[REQ] callback completed`,
-        // so no response was ever sent and the client waited forever. Single
-        // registrations on the same build complete in well under a second
-        // (18:35:47, 18:38:38, 18:43:38 all logged `callback completed`).
+        // NEVER REMOVE. Two registrations of the same distro on the same
+        // link at once wedged the node before: verified in production
+        // 2026-08-09 00:56:54 with today's node, two registration requests
+        // on link 87448189... and NEITHER ever reached `callback completed`,
+        // so no response was ever sent and the client waited forever.
+        // Registering the same device for the same distro twice is
+        // meaningless. Do not "fix" a slow or missing response by retrying —
+        // that reproduces the exact condition that wedged the server
+        // (DESIGN_PRINCIPLES.md Rule #1).
         //
-        // This is a duplicate-work bug, not a timing one: registering the same
-        // device for the same distro twice is meaningless. Do not "fix" a slow
-        // or missing response by retrying — that reproduces the exact condition
-        // that wedges the server (DESIGN_PRINCIPLES.md Rule #1).
-        //
-        // Until it is answered yes, the registration is owed: every new
-        // rfed.link sends it again, once (_registerOwedDistro).
+        // One not accepted is registered at the next hello that lists none
+        // (RFed.md §3.2): never again at once, which would be a retry (§3).
         //
         // A registration belongs to the connection that sent it (`rns`):
         // disconnect() lets go of the one in flight, and one that ends
         // after it touches nothing of the next connection, which registers
-        // for itself (_onExchangeRegistered). That is still never two on
-        // one link, the case above: the next connection's registration
-        // goes on its own rfed.link, which disconnect() leaves it to open.
+        // for itself at its own hello. That is still never two on one link,
+        // the case above: the next connection's registration goes on its
+        // own rfed.link.
         const distroHash = DistroManager.hash;
         const rns = this._rns;
         const prior = this._registerDistroInFlight;
         if (prior) {
             if (prior.distroHash === distroHash) return prior;
             // A different distro (imported or generated while one is in
-            // flight) is owed, and goes as soon as the one in flight is
-            // done: never two at once on one link (iOS RfedDistroClient
-            // registerAgain). Its caller is answered by its own
-            // registration. Until 2026-10-01 it was handed the one in
-            // flight, and told the other distro's result.
-            this._distroRegistrationOwed = distroHash;
+            // flight) goes as soon as the one in flight is done: never two
+            // at once on one link (iOS RfedDistroClient registerAgain). Its
+            // caller is answered by its own registration.
             return prior.then(() => this._rns === rns ? this._registerDistro() : false);
         }
-        this._distroRegistrationOwed = distroHash;
         // Declared first: the body below reads it in its finally.
         let inFlight = null;
         inFlight = (async () => {
             try {
                 const distroPubKey = DistroManager.identity.getPublicKey();
-                const devicePubKey = IdMgr.id.getPublicKey();
-                const sig = DistroManager.identity.sign(devicePubKey);
-                const payload = MsgPack.pack([devicePubKey, distroPubKey, sig]);
-                const response = await this._rfedRequest(["distro", "register"], "/rfed/distro/register", payload);
-                const accepted = response === true || (Array.isArray(response) && response[0] === true);
+                const signature = Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.getPublicKey());
+                const read = await this._rfedAsk(Rfed.PATH.DISTRO_REGISTER, Rfed.distroRegister(distroPubKey, signature));
                 // Answered after disconnect(): the stopped connection's answer
                 // decides nothing for the next one.
-                if (this._rns !== rns) return accepted;
-                if (accepted) {
-                    if (this._distroRegistrationOwed === distroHash) this._distroRegistrationOwed = null;
-                    this._bindRfedLinkForDistroPush();
-                    console.log(`[distro] ✅ Registered device with RFed (distro=${distroHash.slice(0,12)}...)`);
-                    // Registration must land first: RFed refuses an announce for
-                    // a distro with no registered device, since it would be
-                    // advertising a route it cannot serve.
-                    await this._publishDistroAnnounce();
-                    return true;
-                } else {
-                    // Stays owed: the next rfed.link sends it again, once, as
-                    // iOS and Android re-register on their register link's
-                    // next ACTIVE edge after a refusal (iOS RfedDistroClient
-                    // register: "a refusal while the link stays up waits for
-                    // that edge"). Never again at once: that is a retry (§3).
-                    console.warn(`[distro] RFed refused registration — the next rfed.link sends it again:`, response);
+                if (this._rns !== rns) {
+                    const by = this._stopReasons?.get(rns) ?? "disconnect()";
+                    // Closed under by the stop: cancelled, not failed. One
+                    // the node answered first says what came back.
+                    if (read.kind === "unanswered") console.log(`[distro] Registration cancelled by ${by}: ${Rfed.describe(read)}`);
+                    else console.log(`[distro] Registration answered after ${by} stopped its connection: ${Rfed.describe(read)}`);
+                    return read.ok;
+                }
+                if (!read.ok) {
+                    console.warn(`[distro] RFed did not register this device under the distro (${Rfed.describe(read)}) — the next hello that lists none registers it`);
+                    if (read.kind === "unanswered" && this._rfedLinkState.get("link") === RFED_LINK_FAILED) {
+                        // The link never came up (one lost LINKREQUEST or
+                        // LRPROOF ends an attempt on this transport): its
+                        // re-open is parked for the node's next announce,
+                        // and the link that comes back says the hello whose
+                        // run registers (_runAfterHello).
+                        this._rfedDeferUntilAnnounce("link", "rfed.link re-open", () => this._redriveRfedLink("link", "announce"));
+                    }
                     return false;
                 }
+                console.log(`[distro] ✅ Registered device with RFed (distro=${distroHash.slice(0,12)}...)`);
+                // Registration must land first: the node refuses an announce
+                // for a distro this device is not registered under
+                // (`not_registered`, §5.2).
+                await this._publishDistroAnnounce("registered: the node holds none");
+                return true;
             } catch(e) {
-                // Ended by disconnect() (the request's link closed under it):
-                // cancelled by that switch, not failed, and nothing of the
-                // next connection's is parked (its rfed.link state is its own).
                 if (this._rns !== rns) {
                     console.log(`[distro] Registration cancelled by ${this._stopReasons?.get(rns) ?? "disconnect()"}: ${e?.message ?? e}`);
                     return false;
                 }
                 console.error(`[distro] Registration failed:`, e);
-                // A link that never established is transient on this transport
-                // (one lost LINKREQUEST/LRPROOF ends the attempt). The request
-                // travels on rfed.link (RFED_LINK_PATHS), so it is that link's
-                // re-open that is parked for its next announce — the one
-                // intent the pull and the persistent link park as well
-                // (_rfedDeferUntilAnnounce keeps one per key) — and the link
-                // that comes back, by whatever event, sends the owed
-                // registration (_onRfedLinkEstablished). Until 2026-09-30 this
-                // parked only when "distro.register" had FAILED, a state no
-                // mapped request ever sets, so a registration that failed on
-                // a dead rfed.link was lost for the session.
-                const linkKey = this._rfedLinkKeyFor(["distro", "register"], "/rfed/distro/register");
-                if (this._rfedLinkState.get(linkKey) === RFED_LINK_FAILED) {
-                    if (linkKey === "link") {
-                        this._rfedDeferUntilAnnounce(linkKey, "rfed.link re-open", () => this._redriveRfedLink(linkKey, "announce"));
-                    } else {
-                        this._rfedDeferUntilAnnounce(linkKey, "distro registration", () => this._registerDistro());
-                    }
-                }
                 return false;
             } finally {
                 if (this._registerDistroInFlight === inFlight) this._registerDistroInFlight = null;
@@ -8935,85 +9166,86 @@ const RnsClient = {
     },
 
     /**
-     * A new rfed.link is up (_onRfedLinkEstablished): send the distro
-     * registration again if it is owed — asked for, and not yet answered
-     * yes in this connection (a request lost with a link, a refusal) —
-     * once per link, until one answers yes. iOS and Android re-register on
-     * their register link's next ACTIVE edge (iOS RfedDistroClient
-     * armRetryOnActive, Android armRetryOnActive); rfed.link is that link
-     * here. A registration already in flight is that one (the coalescing
-     * in _registerDistro). Returns its promise, or null when nothing is
-     * owed. No timer re-sends it (DESIGN_PRINCIPLES §3): only a new link.
+     * What the hello says of the distro this device holds (RFed.md §3.2,
+     * list 2), brought in step (§5.1, §5.2): listed nowhere, it is
+     * registered, then its announce handed in (_registerDistro); listed, its
+     * announce is handed in when the node holds none, when what it says has
+     * changed since this device last handed one in at this node, or a day
+     * or more after that (_distroAnnounceDue). At any other hello, none.
      */
-    _registerOwedDistro(trigger) {
-        const owed = this._distroRegistrationOwed;
-        if (!owed) return null;
-        if (!DistroManager.has || DistroManager.hash !== owed) {
-            // Forgotten or replaced since: nothing of it is owed.
-            this._distroRegistrationOwed = null;
-            return null;
+    async _distroAtHello(hello, after) {
+        const mine = DistroManager.lxmfDeliveryHash;
+        if (after.registerDistros.includes(mine)) {
+            await this._registerDistro();
+            return;
         }
-        console.log(`[distro] Registration not yet answered yes — sending it on the new rfed.link (${trigger})`);
-        return this._registerDistro();
+        const holds = hello.distros.find(([d]) => d === mine)?.[1] === true;
+        const due = holds ? this._distroAnnounceDue(mine) : "the node holds none";
+        if (due) await this._publishDistroAnnounce(due);
+        else console.log(`[distro] The node holds this device's registration under the distro and its announce: none handed in at this hello (§5.2)`);
+    },
+
+    /** The app_data of the distro's announce: `[announce name | nil, nil,
+     *  [SF_RFED_DISTRO]]` (DISPLAY_NAMES.md §2.2), between clients (RFed.md
+     *  §5.2): the Announce Display Name as bin, or nil when unset; no stamp
+     *  cost; the SF_RFED_DISTRO flag, by which every reader recognises a
+     *  distro address. */
+    _distroAppData() {
+        return MsgPack.pack([
+            OwnNames.announce ? Buffer.from(OwnNames.announce, "utf8") : null,
+            null,
+            [LXMF.SF_RFED_DISTRO],
+        ]);
+    },
+
+    /** Why the distro `distro`'s announce is due at this node although the
+     *  node holds one (RFed.md §5.2), or null: what it says changed since
+     *  this device last handed one in there, or that was a day ago or more
+     *  (or never). */
+    _distroAnnounceDue(distro) {
+        const last = sGet("rfedDistroAnnounced");
+        if (!last || last.node !== this._cfg.rfedNodeHash || last.distro !== distro || !Number.isFinite(last.at)) {
+            return "this device has handed none in at this node";
+        }
+        if (last.appData !== this._distroAppData().toString("hex")) return "what it says has changed";
+        if (Date.now() - last.at >= RFED_DISTRO_ANNOUNCE_AGAIN_MS) return "a day or more since this device last handed one in";
+        return null;
     },
 
     /**
-     * Hand RFed a pre-signed announce for the distro address so it can
-     * rebroadcast it on the distro's behalf.
-     *
-     * Announces are the only mechanism in Reticulum that distributes a public
-     * key, and only the private key holder can sign one. RFed is given the
-     * distro *public* key at registration and nothing more, so it cannot mint
-     * this itself — without it, no third-party client (MeshChat, Sideband) can
-     * ever learn the distro key, and LXMF cannot even construct a propagated
-     * message to an identity it has no key for.
-     *
-     * This device holds the distro private key, so it signs the announce here
-     * and RFed replays the bytes verbatim — the same operation a transport node
-     * performs when it answers a path request out of its announce cache.
+     * Hand the node a new announce of the distro address (RFed.md §5.2),
+     * `/distro/announce [announce, ratchet]`, which it sends on into the
+     * network unchanged, for the devices that do not answer at that
+     * address. Announces are the only mechanism in Reticulum that
+     * distributes a public key, and only the private key holder can sign
+     * one: the node is given the distro's public key and nothing more, so it
+     * cannot mint this itself. This device holds the distro's private key,
+     * so it makes and signs the announce here (lib/rfed.js
+     * distroAnnounceData), with no ratchet. `why` is the rule that made it
+     * due, for the log. Accepted, the time and what it says are kept for
+     * _distroAnnounceDue. Resolves to whether the node took it.
      */
-    async _publishDistroAnnounce() {
+    async _publishDistroAnnounce(why = "") {
         if (!DistroManager.has) return false;
         const rns = this._rns;
         try {
-            const distroIdentity = DistroManager.identity;
-            // Not registered with the Reticulum instance: this destination is
-            // only a vehicle for building the announce bytes. Registering it
-            // would make this browser claim inbound delivery for the distro.
-            const distroDestination = new Destination(
-                this._rns, distroIdentity, Destination.OUT, Destination.SINGLE, "lxmf", "delivery",
-            );
-            // app_data = [announce_name, nil, [SF_RFED_DISTRO]] (RFed SPEC
-            // §17.10, DISPLAY_NAMES.md §2.2): the Announce Display Name as bin
-            // or nil when unset, no stamp cost, no compression claim — the
-            // SF_RFED_DISTRO flag is how every reader recognises a distro
-            // address.
-            const distroAppData = MsgPack.pack([
-                OwnNames.announce ? Buffer.from(OwnNames.announce, "utf8") : null,
-                null,
-                [LXMF.SF_RFED_DISTRO],
-            ]);
-            const { announceData, contextFlag } = distroDestination.buildAnnounceData(distroAppData);
-
-            // value = flags(1) ‖ announceData; bit 0 signals a ratchet, which
-            // shifts where the signature starts when RFed parses it.
-            const flags = Buffer.from([contextFlag === Packet.FLAG_SET ? 0x01 : 0x00]);
-            const value = Buffer.concat([flags, announceData]);
-
-            const distroPubKey = distroIdentity.getPublicKey();
-            const sig = distroIdentity.sign(value);
-            const payload = MsgPack.pack([value, distroPubKey, sig]);
-
-            const response = await this._rfedRequest(["distro", "register"], "/rfed/distro/announce", payload);
-            if (response === true || (Array.isArray(response) && response[0] === true)) {
-                console.log(`[distro] 📡 RFed is now announcing the distro address (${DistroManager.hash.slice(0,12)}...)`);
+            const appData = this._distroAppData();
+            const announce = Rfed.distroAnnounceData(DistroManager.identity, { appData });
+            const read = await this._rfedAsk(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false));
+            if (this._rns !== rns) {
+                // disconnect() closed the link under it: cancelled, not failed.
+                console.log(`[distro] Announce publication cancelled by ${this._stopReasons?.get(rns) ?? "disconnect()"}: ${Rfed.describe(read)}`);
+                return false;
+            }
+            if (read.ok) {
+                sSet("rfedDistroAnnounced", { node: this._cfg.rfedNodeHash, distro: DistroManager.lxmfDeliveryHash, at: Date.now(), appData: appData.toString("hex") });
+                console.log(`[distro] 📡 RFed is now announcing the distro address (${DistroManager.hash.slice(0,12)}...)${why ? ` — ${why}` : ""}`);
                 return true;
             }
-            console.warn(`[distro] RFed refused the pre-signed announce:`, response);
+            console.warn(`[distro] RFed did not take the distro's announce (${Rfed.describe(read)})`);
             return false;
         } catch(e) {
             if (this._rns !== rns) {
-                // disconnect() closed the link under it: cancelled, not failed.
                 console.log(`[distro] Announce publication cancelled by ${this._stopReasons?.get(rns) ?? "disconnect()"}: ${e?.message ?? e}`);
                 return false;
             }
@@ -9022,127 +9254,92 @@ const RnsClient = {
         }
     },
 
-    /** Unregister the distro identity from RFed. */
-    async _unregisterDistro() {        if (!DistroManager.has) return false;
-        try {
-            const distroPubKey = DistroManager.identity.getPublicKey();
-            const devicePubKey = IdMgr.id.getPublicKey();
-            const sig = DistroManager.identity.sign(devicePubKey);
-            const payload = MsgPack.pack([devicePubKey, distroPubKey, sig]);
-            const response = await this._rfedRequest(["distro", "unregister"], "/rfed/distro/unregister", payload);
-            if (response === true) {
-                console.log(`[distro] ✅ Unregistered device from RFed`);
-                return true;
-            }
-            return false;
-        } catch(e) {
-            console.error(`[distro] Unregistration failed:`, e);
-            return false;
-        }
+    /** Unregister this device from the distro it holds (RFed.md §5.1):
+     *  the user forgets the distro. */
+    async _unregisterDistro() {
+        if (!DistroManager.has) return false;
+        return this._unregisterDistroAt(DistroManager.lxmfDeliveryHash, "the user forgets the distro");
+    },
+
+    /** `/distro/unregister distroAddress` (RFed.md §5.1): a device removes
+     *  only itself. `why` is for the log. Resolves to whether the node
+     *  answered `[true]`. */
+    async _unregisterDistroAt(distro, why) {
+        const read = await this._rfedAsk(Rfed.PATH.DISTRO_UNREGISTER, Rfed.distroUnregister(distro));
+        if (read.ok) console.log(`[distro] ✅ Unregistered device from RFed under ${distro.slice(0,8)} (${why})`);
+        else console.warn(`[distro] RFed did not unregister this device under ${distro.slice(0,8)} (${why}): ${Rfed.describe(read)}`);
+        return read.ok;
     },
 
     /**
-     * PULL deferred distro messages from RFed. One pull at a time: a call
-     * while one is in flight gets that pull's result (the rfed.link
-     * "established", the propagation link, a /notify wake and the page
-     * resuming can all ask at once). A page that says more is queued, and
-     * brought something, is followed by the next page when it has been
-     * handled, in the same pull (until 2026-10-10 as a new pull, so a caller
-     * waiting for it had the first page only): the completed response is the
-     * event, never a timer. The pull carries how it ended (`outcome`).
+     * `/distro/pull nil` (RFed.md §5.4): the distro messages queued for this
+     * device at its node, of every distro at once, in pages
+     * `[true, [message, ...], more]` (§3.5), each message starting with its
+     * Distro Address (_handleDistroBlob). One pull at a time: a call while
+     * one is in flight gets that pull's result. A page that says more is
+     * queued, and brought something, is followed by the next page when it
+     * has been handled, in the same pull: the completed response is the
+     * event, never a timer. The run after a hello pulls when its answer
+     * lists something waiting under the distro (_runAfterHello); so does an
+     * adopt (_registerDistro's caller) and the test harness. The pull
+     * carries how it ended (`outcome`). Resolves with the messages handed on.
      */
     async _pullDistroMessages() {
         if (!DistroManager.has) return [];
         if (this._distroPullInFlight) return this._distroPullInFlight;
-        // Its connection: a disconnect() under it is said as cancelled (catch).
+        // Its connection: a disconnect() under it is said as cancelled.
         const rns = this._rns;
-        // How it ended, for the start's gate (_distroFirst).
         const outcome = { blobs: 0, unfinished: null };
         const pull = (async () => {
-            // The link this pull travels on (rfed.link for the mapped path).
-            const linkKey = this._rfedLinkKeyFor(["distro", "register"], "/rfed/pull");
             const got = [];
-            try {
-                // Page after page while more is queued (see above).
-                for (;;) {
-                    // No request data → msgpack nil, per the Python reference
-                    // (request(path, data=None)). Buffer.alloc(0) here produced a
-                    // malformed 2-element request the server could not parse — see
-                    // sendRequestPacked's guard.
-                    const response = await this._rfedRequest(["distro", "register"], "/rfed/pull", MsgPack.pack(null));
-                    // PULL authenticates by link identity, so the server can
-                    // refuse with a bare LXMF error code — mirroring the reference
-                    // propagation node, LXMF/LXMRouter.py:1445. The reference
-                    // client's reaction (LXMRouter.py:1525) is to tear the link
-                    // down: LINKIDENTIFY is fire-and-forget, so a fresh link whose
-                    // identify precedes the next request is the recovery. The link
-                    // is the one the pull used — rfed.link since the migration;
-                    // until 2026-09-30 this closed "distro.register", which a
-                    // mapped pull never opens, so the refused link stayed up. No
-                    // auto-retry and no re-open (DESIGN_PRINCIPLES §3): the next
-                    // request or explicit event makes the next link.
-                    if (typeof response === "number") {
-                        const names = {0xF0:"NO_IDENTITY",0xF1:"NO_ACCESS",0xF3:"INVALID_KEY",0xF4:"INVALID_DATA"};
-                        console.warn(`[distro] 📬 PULL refused: 0x${response.toString(16)} (${names[response]||"unknown"})`);
-                        outcome.unfinished = `refused: 0x${response.toString(16)} (${names[response]||"unknown"})`;
-                        if (response === 0xF0 || response === 0xF1) {
-                            this._closeRefusedRfedLink(linkKey, "[distro] 📬 PULL refused (ref: LXMRouter.message_list_response)");
-                        }
-                        return got;
-                    }
-                    if (!Array.isArray(response) || response.length < 2) {
-                        // Said, never silent (until 2026-10-10 it returned without a word).
-                        outcome.unfinished = "an answer that is not a page";
-                        console.warn(`[distro] 📬 PULL answered with something that is not a page — nothing handled:`, response);
-                        return got;
-                    }
-                    const [pairs, morePending] = response;
-                    const count = pairs?.length ?? 0;
-                    console.log(`[distro] 📬 PULL returned ${count} blob(s), more=${morePending}`);
-                    for (const pair of pairs || []) {
-                        if (!Array.isArray(pair) || pair.length < 2) continue;
-                        const [distroHash, blob] = pair;
-                        this._handleDistroBlob(distroHash, blob);
-                    }
-                    got.push(...(pairs || []));
-                    outcome.blobs += count;
-                    // A page that brought nothing is not followed, whatever it
-                    // says: pulling again would repeat the same answer.
-                    if (!(morePending === true && count > 0)) return got;
+            for (;;) {
+                let answer;
+                try {
+                    answer = await this._rfedRequest(Rfed.PATH.DISTRO_PULL, Rfed.nothing());
+                } catch (e) {
                     if (this._rns !== rns) {
-                        // Stopped while this page was handled: the next page is
-                        // not pulled on the stopped connection.
-                        const by = this._stopReasons?.get(rns) ?? "disconnect()";
-                        outcome.unfinished = `cancelled by ${by} with more queued`;
-                        console.log(`[distro] 📬 More is queued, but ${by} stopped the connection: the next page is not pulled on it`);
+                        // disconnect() closed the link under it: cancelled by
+                        // that switch, not failed.
+                        outcome.unfinished = `cancelled by ${this._stopReasons?.get(rns) ?? "disconnect()"}`;
+                        console.log(`[distro] 📬 PULL ${outcome.unfinished}: ${e?.message ?? e}`);
                         return got;
                     }
-                    console.log("[distro] 📬 More is queued — pulling the next page");
-                }
-            } catch(e) {
-                if (this._rns !== rns) {
-                    // disconnect() closed the link under it: cancelled by that
-                    // switch, not failed. Nothing of the next connection's is
-                    // parked (its rfed.link state is its own). Until 2026-10-10
-                    // this read "[distro] PULL failed: Error: /distro/pull: the
-                    // link closed before a response".
-                    outcome.unfinished = `cancelled by ${this._stopReasons?.get(rns) ?? "disconnect()"}`;
-                    console.log(`[distro] 📬 PULL ${outcome.unfinished}: ${e?.message ?? e}`);
+                    outcome.unfinished = `failed: ${e?.message ?? e}`;
+                    console.error(`[distro] PULL failed:`, e);
+                    // The link never came up: its re-open is parked (the
+                    // link that comes back says the hello whose run pulls).
+                    if (this._rfedLinkState.get("link") === RFED_LINK_FAILED) {
+                        this._rfedDeferUntilAnnounce("link", "rfed.link re-open", () => this._redriveRfedLink("link", "announce"));
+                    }
                     return got;
                 }
-                outcome.unfinished = `failed: ${e?.message ?? e}`;
-                console.error(`[distro] PULL failed:`, e);
-                // The link never came up. On rfed.link the re-drive is parked
-                // (its "established" pulls again); a legacy link parks the
-                // pull itself.
-                if (this._rfedLinkState.get(linkKey) === RFED_LINK_FAILED) {
-                    if (linkKey === "link") {
-                        this._rfedDeferUntilAnnounce(linkKey, "rfed.link re-open", () => this._redriveRfedLink(linkKey, "announce"));
-                    } else {
-                        this._rfedDeferUntilAnnounce(linkKey, "distro pull", () => this._pullDistroMessages());
-                    }
+                const page = Rfed.readPage(answer);
+                if (!page.ok) {
+                    // Said, never silent. `no_identity` or `no_hello` closes
+                    // the link, so the next one identifies and says hello.
+                    outcome.unfinished = Rfed.describe(page);
+                    console.warn(`[distro] 📬 PULL not answered with a page (${outcome.unfinished}) — nothing handled`);
+                    this._rfedRefusalClosesLink(page, "/distro/pull");
+                    return got;
                 }
-                return got;
+                console.log(`[distro] 📬 PULL returned ${page.items.length} message(s), more=${page.more}`);
+                for (const message of page.items) {
+                    this._handleDistroBlob(message.subarray(0, 16), message);
+                }
+                got.push(...page.items);
+                outcome.blobs += page.items.length;
+                // A page that brought nothing is not followed, whatever it
+                // says: pulling again would repeat the same answer.
+                if (!(page.more && page.items.length > 0)) return got;
+                if (this._rns !== rns) {
+                    // Stopped while this page was handled: the next page is
+                    // not pulled on the stopped connection.
+                    const by = this._stopReasons?.get(rns) ?? "disconnect()";
+                    outcome.unfinished = `cancelled by ${by} with more queued`;
+                    console.log(`[distro] 📬 More is queued, but ${by} stopped the connection: the next page is not pulled on it`);
+                    return got;
+                }
+                console.log("[distro] 📬 More is queued — pulling the next page");
             }
         })();
         pull.outcome = outcome;
@@ -9156,50 +9353,12 @@ const RnsClient = {
     },
 
     /**
-     * With a distro, its queue first (DESIGN_PRINCIPLES §5): the siblings'
-     * joins and leaves RFed holds for this device (RFed SPEC §17.12) are
-     * pulled and applied before _initChannels subscribes the stored channels
-     * again. Found on Android in private staging, 2026-10-10: RFed saw
-     * /rfed/subscribe, then 0.3 s later the /rfed/unsubscribe of the leave
-     * the pull applied, and a post fanned out between them reached a device
-     * whose distro had left the channel; this page subscribed its stored
-     * channels on the rfed.channel announce, beside the distro pull, the same
-     * way. The pull's outcome, whatever it is, is the event: it is said, and
-     * the subscription goes on. Never a timer, never forever: the pull's
-     * request has its own budget, and disconnect() ends it. Resolves, never
-     * rejects: true when the subscription is this connection's to make,
-     * false when the connection was stopped meanwhile (said).
-     */
-    async _distroFirst() {
-        const rns = this._rns;
-        const asked = this._pullDistroMessages();
-        // The pull this joined or started (set before _pullDistroMessages first awaits).
-        const pull = this._distroPullInFlight;
-        let threw = null;
-        try { await asked; } catch (e) { threw = e; }
-        if (this._rns !== rns) {
-            console.log(`[retichat] 📡 Stored channels not subscribed on the stopped connection (${this._stopReasons?.get(rns) ?? "disconnect()"}): the distro pull before it did not finish on it`);
-            return false;
-        }
-        const o = pull?.outcome ?? { blobs: 0, unfinished: null };
-        const later = "a sibling's leave still queued at RFed, if any, is applied when a later pull brings it";
-        if (threw) {
-            console.warn(`[retichat] 📡 Distro pull before re-subscribing threw (${threw?.message ?? threw}): re-subscribing stored channels now; ${later}`);
-        } else if (o.unfinished) {
-            console.warn(`[retichat] 📡 Distro pull before re-subscribing stopped after ${o.blobs} blob(s): ${o.unfinished}; re-subscribing stored channels now; ${later}`);
-        } else {
-            console.log(`[retichat] 📡 Distro queue pulled and applied first (${o.blobs} blob(s)): re-subscribing stored channels`);
-        }
-        return true;
-    },
-
-    /**
-     * Handle a distro blob (a push on rfed.link, the channel stream's distro
-     * prefix, or /distro/pull). Returns true when this device keeps the
-     * message the blob carries, or already holds it; false when the blob was
-     * dropped: the push answers rfed with it (Link.md "The response is the
-     * delivery proof"), so rfed is never told the web holds a blob it threw
-     * away. A dropped blob is not recorded as seen, so a later copy of it is
+     * Handle a distro blob (an /lxmf/delivery push on rfed.link, or an item
+     * of a /distro/pull page: `dest(16) | encrypted`, RFed.md §5.4). Returns
+     * true when this device keeps the message the blob carries, or already
+     * holds it; false when the blob was dropped: the push answers the node
+     * with it (§3.4, the answer is the proof of delivery), so the node is
+     * never told the web holds a blob it threw away. A dropped blob is not recorded as seen, so a later copy of it is
      * judged again.
      */
     /**
@@ -9616,82 +9775,42 @@ const RnsClient = {
         }
     },
 
-    async _configureChannelStream() {
-        if (!this._channelsInitialized) return;
-        const filters = ChannelStore.getAll()
-            .filter(ch => ch.isSubscribed && this._rfedOpenedChannelHashes.has(ch.channelHash))
-            .map(ch => Buffer.from(ch.channelHash, "hex"));
-        if (filters.length === 0 && !this._rfedLinks.has("channel.stream")) return;
-
-        const encodedFilters = MsgPack.pack(filters);
-        const payload = MsgPack.pack([
-            encodedFilters,
-            IdMgr.id.getPublicKey(),
-            IdMgr.id.sign(encodedFilters),
-        ]);
-        const response = await this._rfedRequest(
-            ["channel", "stream"],
-            "/rfed/channel/stream/open",
-            payload
-        );
-        if (!Array.isArray(response) || response[0] !== true) {
-            throw new Error(`RFed channel stream rejected: ${response?.[1] || "unknown"}`);
-        }
-        console.log(`[retichat] 📡 Channel stream configured for ${filters.length} channel(s)`);
-    },
-
     async openChannel(channelName) {
         const channel = ChannelStore.get(channelName);
         if (!channel) return;
         this._rfedOpenedChannelHashes.add(channel.channelHash);
         await this._ensureChannelSubscribed(channel);
-        const stream = this._ensureChannelStreamConfigured(channel);
         // One page on every explicit open, as Android and iOS pull when the
-        // channel screen opens (ConversationScreen.kt:603-615 and
-        // ConversationView.swift:596-612: their per-screen generation guard
-        // starts empty on each open); a new rfed.link, or the page coming
-        // back, pulls it once more while it is on screen
-        // (_pullChannelOnScreen). The pages after the
-        // first are the user's: "Load earlier messages" (pullChannel). Until
-        // 2026-09-30 a channel was pulled at most once per page load, then
-        // at most once per rfed.link generation, opens included.
-        const pull = this.pullChannel(channelName);
-        await Promise.all([stream, pull]);
+        // channel screen opens: what the node queued for this device under
+        // the channel (RFed.md §4.4). The pages after it are the user's:
+        // "Load earlier messages" (pullChannel). What a hello lists as
+        // waiting is pulled by the run after it (_runAfterHello).
+        await this.pullChannel(channelName);
     },
 
     /** What the channel's "Load earlier messages" control shows
      *  (App._buildChannelLoadMore): whether a pull is running, and whether
-     *  the last one that completed said the node holds more (more_pending
-     *  true). Nothing is known before the first pull completes. */
+     *  the last page that came said the node holds more (its `more`).
+     *  Nothing is known before the first pull completes. */
     channelPullState(channelName) {
         const channel = ChannelStore.get(channelName);
         const state = channel ? this._rfedPullState.get(channel.channelHash) : null;
         return { inFlight: state?.inFlight === true, morePending: state?.morePending === true };
     },
 
-    _ensureChannelStreamConfigured(channel) {
-        const key = channel.channelHash;
-        this._rfedOpenedChannelHashes.add(key);
-        const existing = this._rfedStreamPromises.get(key);
-        if (existing) return existing;
-        const configured = this._configureChannelStream();
-        this._rfedStreamPromises.set(key, configured);
-        return configured;
-    },
-
     /**
-     * /channel/pull one channel: one page of what the node deferred for this
-     * subscriber on it (Channel.md /rfed/pull). One pull per channel at a
-     * time (the in-flight guard). The page's more_pending is recorded, never
-     * followed: Channel.md has the client show a "load more" control while
-     * it is true, and Android and iOS page channel history by hand ("Load
-     * earlier messages"), so the next page is the user's (the same
-     * "Load earlier messages", App._buildChannelLoadMore). Until 2026-09-30 the web
-     * followed it, one pull per completed non-empty page, which drained the
-     * whole deferred queue after an idle gap. /distro/pull, which is message
-     * delivery and not history, still follows it (_pullDistroMessages). The
-     * rfed.link generation of a completed pull is recorded
-     * (_pullChannelOnScreen). Resolves to whether the node holds more.
+     * `/channel/pull channel` (RFed.md §4.4): one page of what the node
+     * queued for this device under the channel, `[true, [post, ...], more]`
+     * (§3.5), oldest first; each post is handled in the channel's wire form
+     * `channel | post` (_handleChannelPacket). One pull per channel at a
+     * time (the in-flight guard). The page's `more` is recorded, never
+     * followed here: the channel shows "Load earlier messages" while it is
+     * true, and the next page is the user's (App._buildChannelLoadMore);
+     * the run after a hello follows it a few pages (_pullListedChannel).
+     * A refusal `no_identity` or `no_hello` closes the link
+     * (_rfedRefusalClosesLink); any refusal rejects, saying why. The
+     * rfed.link generation of a completed pull is recorded. Resolves to
+     * whether the node holds more.
      */
     async pullChannel(channelName) {
         const channel = ChannelStore.get(channelName);
@@ -9702,40 +9821,50 @@ const RnsClient = {
         this._rfedPullState.set(key, {inFlight: true, morePending: current?.morePending, gen: current?.gen});
         this._onMsg.forEach(fn => fn({kind: "channel-pull-start"}, channelName));
         try {
-            const response = await this._rfedRequest(
-                ["channel", "pull"],
-                "/rfed/pull",
-                MsgPack.pack(Buffer.from(key, "hex"))
-            );
-            // Link.md "Identify": ERROR_NO_IDENTITY (0xF0) means the node saw no
-            // LINKIDENTIFY on this link. Close it; the next link identifies
-            // on it (same rule as /distro/pull). The close does not re-open
-            // the link (_closeRefusedRfedLink).
-            if (typeof response === "number") {
-                const names = {0xF0:"NO_IDENTITY",0xF1:"NO_ACCESS",0xF3:"INVALID_KEY",0xF4:"INVALID_DATA"};
-                console.warn(`[retichat] 📡 channel PULL refused: 0x${response.toString(16)} (${names[response]||"unknown"})`);
-                if (response === 0xF0 || response === 0xF1) {
-                    this._closeRefusedRfedLink(this._rfedLinkKeyFor(["channel", "pull"], "/rfed/pull"), "📡 channel PULL refused");
-                }
-                throw new Error(`channel pull refused: 0x${response.toString(16)}`);
+            const channelBytes = Buffer.from(key, "hex");
+            const answer = await this._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(channelBytes));
+            const page = Rfed.readPage(answer);
+            if (!page.ok) {
+                console.warn(`[retichat] 📡 channel PULL of #${channelName} not answered with a page (${Rfed.describe(page)})`);
+                this._rfedRefusalClosesLink(page, "📡 channel /channel/pull");
+                throw new Error(`channel pull: ${Rfed.describe(page)}`);
             }
-            if (!Array.isArray(response) || !Array.isArray(response[0])) {
-                throw new Error("Malformed RFed pull response");
+            for (const post of page.items) {
+                this._handleChannelPacket(Buffer.concat([channelBytes, post]));
             }
-            for (const pair of response[0]) {
-                if (!Array.isArray(pair) || pair.length !== 2) continue;
-                this._handleChannelPacket(Buffer.concat([Buffer.from(pair[0]), Buffer.from(pair[1])]));
-            }
-            const morePending = response[1] === true;
-            this._rfedPullState.set(key, {inFlight: false, morePending, gen: this._rfedLinkGeneration});
-            if (morePending) console.log(`[retichat] 📡 More is queued for #${channelName} — "Load earlier messages" pulls the next page`);
-            return morePending;
+            this._rfedPullState.set(key, {inFlight: false, morePending: page.more, gen: this._rfedLinkGeneration, got: page.items.length});
+            if (page.more) console.log(`[retichat] 📡 More is queued for #${channelName} — "Load earlier messages" pulls the next page`);
+            return page.more;
         } catch(e) {
             this._rfedPullState.set(key, {inFlight: false, morePending: current?.morePending, gen: current?.gen});
             throw e;
         } finally {
             this._onMsg.forEach(fn => fn({kind: "channel-pull-complete"}, channelName));
         }
+    },
+
+    /**
+     * What a hello lists as waiting under the channel `ch` (RFed.md §3.2,
+     * list 4): pulled page after page while the node says more, up to
+     * RFED_HELLO_PULL_PAGES, as the phones pull it (iOS
+     * RfedChannelClient.pullListed); what is left after them comes with the
+     * channel's "Load earlier messages". A page that brought nothing ends
+     * it. Never rejects: a failure is said.
+     */
+    async _pullListedChannel(ch) {
+        for (let pages = 0; pages < RFED_HELLO_PULL_PAGES; pages++) {
+            let more;
+            try {
+                more = await this.pullChannel(ch.channelName);
+            } catch (e) {
+                console.warn(`[retichat] 📡 RFed hello: #${ch.channelName} not pulled: ${e.message}`);
+                return;
+            }
+            // A page that brought nothing ends it, whatever it says: pulling
+            // again would repeat the same answer (as _pullDistroMessages).
+            if (!more || this._rfedPullState.get(ch.channelHash)?.got === 0) return;
+        }
+        console.log(`[retichat] 📡 RFed hello: #${ch.channelName} pulled ${RFED_HELLO_PULL_PAGES} pages, more is queued: "Load earlier messages" pulls it`);
     },
 
     /** The user's join of a channel: persist + subscribe (queues if pub key
@@ -9764,8 +9893,7 @@ const RnsClient = {
 
         (async () => {
             try {
-                const stampCost = await this._ensureChannelSubscribed(ch);
-                ChannelStore.setStampCost(channelName, stampCost);
+                await this._ensureChannelSubscribed(ch);
                 await this.openChannel(channelName);
                 this._onMsg.forEach(fn => fn({kind: "channel-activated"}, channelName));
             } catch(e) {
@@ -9798,21 +9926,19 @@ const RnsClient = {
      * Leave `ch` on this device, by the user's action or a sibling's
      * (§17.12 rule 6): its posts, its names and its entry go now, so the
      * list is what the user last chose whatever rfed answers, and no later
-     * join finds it still listed; then /channel/unsubscribe with the device
-     * key, after any subscription still in flight for it, and the stream's
-     * filter set without it. Until 2026-10-03 the subscription stayed
-     * memoised after a leave, so joining the channel again in the same
-     * connection never subscribed. Resolves when both are done; never
-     * rejects (each failure is logged). Sends no membership message.
-     * `synced` says the leave is a sibling's (§17.12 rule 6).
+     * join finds it still listed; then /channel/unsubscribe (RFed.md §4.1),
+     * after any subscription still in flight for it. Until 2026-10-03 the
+     * subscription stayed memoised after a leave, so joining the channel
+     * again in the same connection never subscribed. Resolves when it is
+     * done; never rejects (a failure is logged, and the next hello, which
+     * still lists the channel, unsubscribes it). Sends no membership
+     * message. `synced` says the leave is a sibling's (§17.12 rule 6).
      */
     _leaveChannelHere(ch, synced = false) {
         const { channelName, channelHash: key } = ch;
         const subscribing = this._rfedSubscriptionPromises.get(key);
         this._rfedSubscriptionPromises.delete(key);
-        this._rfedStampRefreshed.delete(key);
         this._rfedOpenedChannelHashes.delete(key);
-        this._rfedStreamPromises.delete(key);
         ChannelMsgStore.remove(channelName);
         ChannelSenderNamesStore.forget(channelName);
         ChannelPostNamesStore.forget(channelName);
@@ -9828,9 +9954,7 @@ const RnsClient = {
         unsubscribed.then(() => {
             if (this._rfedUnsubscribes.get(key) === unsubscribed) this._rfedUnsubscribes.delete(key);
         });
-        const stream = this._configureChannelStream()
-            .catch(e => console.warn(`[retichat] 📡 Channel stream reconfiguration after leaving #${channelName} failed:`, e.message));
-        return Promise.all([unsubscribed, stream]);
+        return unsubscribed;
     },
 
     /** Send a message to a channel: the `/channel/publish` request on
@@ -9888,8 +10012,9 @@ const RnsClient = {
         try {
             const ch = ChannelStore.get(channelName);
             if (!ch) throw new Error("Channel not found");
+            // Subscribed, so the node's echo of the post comes back to this
+            // device (RFed.md §4.3: the poster's own device included).
             await this._ensureChannelSubscribed(ch);
-            await this._ensureChannelStreamConfigured(ch);
 
             // Pack the channel message, carrying the Channel Display Name
             // when the channel rule says so (DISPLAY_NAMES.md §4.2). It
@@ -9900,21 +10025,23 @@ const RnsClient = {
             const postName = ChannelPostNamesStore.decide(channelName, posterHash, OwnNames.channel, nameDecidedAt);
             const { wire, tsMs } = channelLxmPack(channelName, poster.identity, content, postName, postedAt);
 
-            // Compute PoW stamp (only if server requires one). The publish
-            // is a request, which goes whatever its size (a packet, or a
-            // request Resource over the link MDU), so no stamp is mined for
-            // a send that cannot be made.
-            const stampCost = ChannelStore.get(channelName)?.stampCost;
-            let stamp = null;
-            if (stampCost != null && stampCost > 0) {
-                stamp = await channelComputeStamp(wire, stampCost);
-                if (!stamp) throw new Error(`Could not compute required channel stamp at cost ${stampCost}`);
-            }
-
-            // Append stamp if available. Only its size is kept below: a
-            // post that fails stays tracked, and must not hold its bytes.
-            const finalPayload = stamp ? Buffer.concat([wire, stamp]) : wire;
-            const payloadBytes = finalPayload.length;
+            // RFed.md §4.2: `/channel/publish [channel, post, stamp or nil]`,
+            // the channel being the wire form's first 16 bytes and the post
+            // the rest, stamped over SHA-256(channel | post) with 16 rounds
+            // at the cost the node's announce gives (§2), or a VIP's own
+            // from its hello (§3.2): nil when that is 0 or none
+            // (_rfedPostCost; lib/rfed.js postStamp). The publish is a
+            // request, which goes whatever its size (a packet, or a request
+            // Resource over the link MDU), so no stamp is mined for a send
+            // that cannot be made.
+            const channelBytes = wire.subarray(0, 16);
+            const postBytes = wire.subarray(16);
+            const stampCost = this._rfedPostCost();
+            const stamp = await Rfed.postStamp(channelBytes, postBytes, stampCost);
+            // Only its size is kept below: a post that fails stays tracked,
+            // and must not hold its bytes.
+            const publish = Rfed.channelPublish(channelBytes, postBytes, stamp);
+            const payloadBytes = publish.length;
 
             if (!this._chanSeenIds) this._chanSeenIds = new Set();
             const echoKey = `${posterHash}:${tsMs}`;
@@ -9922,8 +10049,7 @@ const RnsClient = {
 
             // On rfed.link, as every other request to rfed (_rfedRequest):
             // the subscription above already waited for it.
-            if (!this._rfedLinkAvailable()) await this._waitForRfedService(["link"]);
-            const link = await this._ensureRfedLink(["link"]);
+            const link = await this._rfedLinkFor(CHANNEL_PUBLISH_PATH);
             // rfed's answer, or its echo of the post, makes it "sent"; a
             // definite failure, rfed's refusal, or last the request's own
             // budget, "failed" (lib/channel_publish.js). Tracked before the
@@ -9947,7 +10073,7 @@ const RnsClient = {
                 },
             });
             const tracked = post;
-            const requestId = link.sendRequestPacked(CHANNEL_PUBLISH_PATH, MsgPack.pack(finalPayload), {
+            const requestId = link.sendRequestPacked(CHANNEL_PUBLISH_PATH, publish, {
                 timeoutMs: rfedRequestTimeoutMs(link),
                 // rfed holds it: the packet went, or the request Resource
                 // was proved. The §1 clock starts.
@@ -9976,7 +10102,15 @@ const RnsClient = {
                 });
             }
             link.responseFor(requestId).then(
-                (response) => this._channelPublishes.answered(tracked, response),
+                (response) => {
+                    // §4.2: a device refused `stamp_invalid` asks the network
+                    // for the node's announce before it stamps another post:
+                    // the cost may have changed.
+                    const read = Rfed.readAccepted(response);
+                    if (Rfed.isRefused(read, Rfed.REASON.STAMP_INVALID)) this._askRfedAnnounce("a post refused stamp_invalid");
+                    else this._rfedRefusalClosesLink(read, CHANNEL_PUBLISH_PATH);
+                    this._channelPublishes.answered(tracked, response);
+                },
                 (e) => this._channelPublishes.unanswered(tracked, e.message),
             );
             await post.outcome;
@@ -10024,25 +10158,33 @@ const RnsClient = {
         this._rfedReopenArmed.clear();
         this._propReopenArmed = false;
         this._distroPullInFlight = null;
-        // A stopped tab owes nothing, and its registration in flight is not
-        // the next connection's: left in place, the next connection's own
-        // (_onExchangeRegistered) joined it and was never sent, while it
-        // waited on an rfed.link attempt of the stopped interface and failed
-        // on that attempt's own timeout (review of 2026-09-30). One that
-        // ends late touches nothing of the next connection (_registerDistro).
-        this._distroRegistrationOwed = null;
+        // A stopped tab's registration in flight is not the next
+        // connection's: left in place, the next connection's own joined it
+        // and was never sent, while it waited on an rfed.link attempt of the
+        // stopped interface and failed on that attempt's own timeout (review
+        // of 2026-09-30). One that ends late touches nothing of the next
+        // connection (_registerDistro). The next connection's hello says
+        // what the node holds (RFed.md §3.2), and its run registers what the
+        // node has lost (_runAfterHello).
         this._registerDistroInFlight = null;
+        this._rfedNode = null;
+        this._rfedLxmfTerms = null;
+        this._rfedHello = null;
+        this._rfedHelloRun = null;
+        this._rfedHelloParked = null;
+        this._rfedHelloAgainInFlight = null;
+        this._rfedForgetting = null;
         this._pendingTickets.clear();
         // The uploads made for the distro that still wait for their proof:
         // none can come now (the proof's entry goes just below, and the
         // links close). Each is decided lost, said in the log and the
         // Harness, and no §1 line follows for a proof nobody waits for any
         // more; what it carried stays owed, and the next connection sends it
-        // when its propagation link comes up (lib/distro_outbox.js). Until
+        // when its rfed.link comes up (lib/distro_outbox.js). Until
         // 2026-10-03 they were left open: the §1 watch fired 5 s later,
         // saying the proof or the exchange would decide it though neither
         // could, and nothing ever said they had ended.
-        this._distroUploads.cut("the connection stopped before the propagation node proved it");
+        this._distroUploads.cut("the connection stopped before the RFed node answered it");
         this._pendingPacketHashes.clear();
         for (const tid of this._pendingTimeouts.values()) clearTimeout(tid);
         this._pendingTimeouts.clear();
@@ -10060,10 +10202,8 @@ const RnsClient = {
         this._rfedServiceWaiters.clear();
         this._rfedOpenedChannelHashes.clear();
         this._rfedPullState.clear();
-        this._rfedStampRefreshed.clear();
         this._rfedSubscriptionPromises.clear();
         this._rfedUnsubscribes.clear();
-        this._rfedStreamPromises.clear();
         // A channel post still waiting for rfed's answer fails as its
         // rfed.link closes above (the request's own failure), and stays
         // tracked: its echo on the next connection makes it "sent"
@@ -10094,8 +10234,6 @@ const RnsClient = {
         try { propLink?.close(); } catch(e) {}
         this._propagationInitialized = false;
         this._initialized = false;
-        this._channelsInitialized = false;
-        this._channelsResubscribed = false;
         // Disconnect all interfaces
         if (this._rns?.interfaces) {
             for (const iface of this._rns.interfaces) {
@@ -10599,6 +10737,13 @@ const App = {
                     onClick: () => { this.state.showSettings = true; this.state.settingsFocus = "cfg-exchange"; this.render(); } }, "Open Settings"));
             } else if (stopped) {
                 banner.appendChild(document.createTextNode(stopped));
+            } else if (RnsClient.rfedNotice) {
+                // What the client told the user of its RFed node: the chosen
+                // node was of an old version, and the default is used
+                // (RnsClient._rfedOldVersion). Shown until dismissed.
+                banner.appendChild(document.createTextNode(`${RnsClient.rfedNotice} `));
+                banner.appendChild(h("button", { className: "conn-banner-action",
+                    onClick: () => { RnsClient.rfedNotice = null; this._applyStatusDot(); } }, "Dismiss"));
             }
         }
     },
@@ -11903,8 +12048,8 @@ const App = {
 
     /**
      * The open channel's "Load earlier messages" control, at the top of its
-     * message list: Channel.md /rfed/pull ("Client should display a 'load
-     * more' control if more_pending == true"), as Android and iOS page
+     * message list, while the last /channel/pull page said `more` (RFed.md
+     * §3.5, §4.4; the "load more" of Channel.md), as Android and iOS page
      * channel history by hand, with the same words in the same place
      * (ConversationScreen.kt:738-773, the list's top; ConversationView.swift
      * :480-507). One click is one /channel/pull, the next page
@@ -12747,6 +12892,15 @@ const App = {
         }
         const rfedHash = document.getElementById("cfg-rfed")?.value?.trim();
         const propOverride = document.getElementById("cfg-prop-override")?.value?.trim();
+        // RFed.md §3.6: the node this device gives up is told to forget it,
+        // on this connection, before the change; the next connection's hello
+        // registers it at the new one (the plan's §3.6, iOS RfedNotifyRegistrar
+        // deregisterFrom). Its answer, or its failure, is the event the
+        // change waits for; the Settings sheet closes at once.
+        const givenUp = rfedHash !== undefined && rfedHash !== (RnsClient._cfg?.rfedNodeHash ?? "") ? RnsClient._forgetAtNode("the user chose another RFed node") : Promise.resolve(false);
+        this.state.showSettings = false;
+        this.render();
+        await givenUp;
         if (exchangeUrl !== undefined) { RnsClient._cfg.exchangeUrl = exchangeUrl; sSet("exchangeUrl", exchangeUrl); }
         // rfedNodePubKey is deliberately not editable: it is learned from the
         // node's own announce (_catchRfedNodeAnnounce), and a hand-entered value
@@ -12754,7 +12908,6 @@ const App = {
         if (rfedHash !== undefined) { RnsClient._cfg.rfedNodeHash = rfedHash; sSet("rfedNodeHash", rfedHash); }
         if (propOverride !== undefined) { RnsClient._cfg.lxmfPropagationOverride = propOverride; sSet("lxmfPropagationOverride", propOverride); }
         try { await RnsClient.reconnect("reconnect() for the saved settings"); } catch(e) { console.error(e); }
-        this.state.showSettings = false;
         this.render();
     },
 
@@ -12762,9 +12915,14 @@ const App = {
         if (confirm("Delete your identity and ALL messages? This cannot be undone.")) {
             // The attachment bytes (IndexedDB) go with the messages.
             const done = () => { IdMgr.forget(); localStorage.clear(); location.reload(); };
-            Attachments.clear().then(done, (e) => {
-                console.error("[attachments] could not delete the stored attachments:", e?.message || e);
-                done();
+            // RFed.md §3.6: the node is told to forget this device before
+            // its identity goes (the plan's §3.6). Its answer, or its
+            // failure, is the event the deletion waits for.
+            RnsClient._forgetAtNode("the identity is removed").finally(() => {
+                Attachments.clear().then(done, (e) => {
+                    console.error("[attachments] could not delete the stored attachments:", e?.message || e);
+                    done();
+                });
             });
         }
     },
@@ -13762,8 +13920,8 @@ const App = {
     // ===== REACTIVE WIRING =====
 
     _wire() {
-        // The channel on screen: the one a page event or a new rfed.link
-        // pulls (RnsClient._pullChannelOnScreen).
+        // The channel on screen (RnsClient.channelOnScreen): a post that
+        // comes in while it is open moves it to the top of the chat list.
         RnsClient.channelOnScreen = () => (this.state.activeHash && ChannelStore.get(this.state.activeHash) ? this.state.activeHash : null);
 
         // The announce interval came round: the date markers' day may have
@@ -13946,13 +14104,12 @@ window.RetichatTest = {
             identityHash: IdMgr.hash,
             publicKey: IdMgr.pubKey,
             lxmfDest: ownLxmfDestinationHash(),
-            rfedDeliveryDest: IdMgr.has ? rfedDeliveryDestHash(IdMgr.id) : null,
             status: RnsClient.status,
             exchangeUrl: RnsClient._cfg?.exchangeUrl ?? null,
         };
     },
 
-    /** Announce lxmf.delivery (and rfed.delivery once channels are up). */
+    /** Announce lxmf.delivery. */
     announce() { RnsClient._announce(); return true; },
 
     /** Register a peer's public key so we can address it without an announce.
@@ -14050,7 +14207,7 @@ window.RetichatTest = {
     /** §17.12 rule 5's record: channel hash → {op, at}. */
     channelMembership() { return JSON.parse(JSON.stringify(ChannelMembershipStore.rows)); },
     /** What this device still owes the distro, oldest first, each kept until
-     *  the propagation node proves it (lib/distro_outbox.js). */
+     *  the RFed node's [true] proves its Distro Sync (lib/distro_outbox.js). */
     distroOwed() {
         return DistroOutboxStore.list().map(e => ({ id: e.id, kind: e.kind, distro: e.distro, label: e.label,
             ...(e.kind === "channel" ? { op: e.op, name: e.name, at: e.at } : e.kind === "group" ? { op: e.op, groupId: e.groupId } : { to: e.to }) }));

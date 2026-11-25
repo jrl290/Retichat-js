@@ -58,16 +58,26 @@ function publishes() {
 }
 
 const KEY = "ab".repeat(16) + ":1790894643281";
-const OK = [true, null];
+const OK = [true];
 const settled = async (promise) => promise.then(() => "sent", (e) => `failed: ${e.message}`);
 
-test("the path is rfed.link's publish, and rfed's answer reads as Link.md says", () => {
+test("the path is rfed.link's publish, and the node's answer reads as RFed.md §3.3 says: [true], or [false, reason]", () => {
     assert.equal(CHANNEL_PUBLISH_PATH, "/channel/publish");
-    assert.equal(publishRefusal([true, null]), null);
+    assert.equal(publishRefusal([true]), null, "accepted");
     assert.equal(publishRefusal([false, "stamp_invalid"]), "rfed refused it (stamp_invalid)");
-    assert.equal(publishRefusal([false, null]), "rfed refused it (no reason given)");
-    assert.match(publishRefusal(true), /^rfed's answer was not \[ok, reason\]: true$/, "a bare bool is not the publish answer");
-    assert.match(publishRefusal(null), /not \[ok, reason\]/);
+    assert.equal(publishRefusal([false, "not_allowed"]), "rfed refused it (not_allowed)");
+    // Anything else is no answer of the standard's, said with what came.
+    assert.equal(publishRefusal([false, null]),
+        "rfed's answer was not [true] or [false, reason] (a refusal with no reason): [false,null]");
+    assert.equal(publishRefusal([false]),
+        "rfed's answer was not [true] or [false, reason] (a refusal with no reason): [false]");
+    assert.equal(publishRefusal(true),
+        "rfed's answer was not [true] or [false, reason] (not an array): true", "a bare bool is not the publish answer");
+    assert.equal(publishRefusal(null), "rfed's answer was not [true] or [false, reason] (not an array): null");
+    assert.equal(publishRefusal([1]), "rfed's answer was not [true] or [false, reason] (does not start with a bool): [1]");
+    assert.equal(publishRefusal(undefined),
+        "rfed's answer was not [true] or [false, reason] (not one msgpack value): undefined");
+    assert.match(publishRefusal([false, "x".repeat(200)]), /^rfed refused it \(x{200}\)$/, "the node's reason as it gave it");
 });
 
 test("rfed's answer makes the post sent, at once, and its §1 clock stops", async () => {

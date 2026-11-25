@@ -43,6 +43,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test, { afterEach, beforeEach } from "node:test";
 
+import * as Rfed from "./lib/rfed.js";
 import Cryptography from "./lib/rns/cryptography.js";
 import Link from "./lib/rns/link.js";
 import MsgPack from "./lib/rns/msgpack.js";
@@ -504,25 +505,35 @@ const quiet = { log() {}, warn() {}, error() {} };
 
 test("app.js _rfedRequest resolves with a response that takes longer than its budget to transfer", async () => {
     const { a, b } = linkPair({ delay: (p) => (p.context === Packet.RESOURCE ? 25 : 0) });
-    const page = bytes(150_000, 5);
-    respondWith(b, () => page);
-    const self = { _rfedLinkAvailable: () => true, _ensureRfedLink: async () => a };
-    const rfedRequest = appMethod("async _rfedRequest(aspects, path, packedValue)", {
-        RFED_LINK_PATHS: {}, rfedRequestTimeoutMs: () => 150, Buffer, console: quiet,
+    // A /channel/pull page of one large post, [true, [post], more] (RFed.md
+    // §3.5): a response Resource far longer to transfer than the budget.
+    const post = bytes(150_000, 5);
+    const channel = Buffer.alloc(16, 0x3c);
+    const asked = [];
+    respondWith(b, (request) => { asked.push(request.data); return [true, [post], false]; });
+    const self = { _rfedLinkFor: async () => a };
+    const rfedRequest = appMethod("async _rfedRequest(path, packedValue)", {
+        rfedRequestTimeoutMs: () => 150, Buffer, console: quiet,
     })(self);
     const started = clock.now();
-    const response = await within(rfedRequest(["link"], "/rfed/pull", MsgPack.pack(null)), 20_000, "_rfedRequest");
+    const response = await within(rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(channel)), 20_000, "_rfedRequest");
     assert.ok(clock.now() - started > 300, "the transfer outlasted the 150 ms budget");
-    assert.ok(Buffer.from(response).equals(page));
+    assert.ok(Buffer.from(asked[0]).equals(channel), "the request's data is the channel, bin(16) (RFed.md §4.4)");
+    const page = Rfed.readPage(response);
+    assert.equal(page.ok, true, "the answer as the link decodes it, for lib/rfed.js to read");
+    assert.equal(page.items.length, 1);
+    assert.ok(page.items[0].equals(post));
+    assert.equal(page.more, false);
 });
 
 test("app.js _rfedRequest rejects when no response starts within the budget", async () => {
     const { a } = linkPair();
-    const self = { _rfedLinkAvailable: () => true, _ensureRfedLink: async () => a };
-    const rfedRequest = appMethod("async _rfedRequest(aspects, path, packedValue)", {
-        RFED_LINK_PATHS: {}, rfedRequestTimeoutMs: () => 60, Buffer, console: quiet,
+    const self = { _rfedLinkFor: async () => a };
+    const rfedRequest = appMethod("async _rfedRequest(path, packedValue)", {
+        rfedRequestTimeoutMs: () => 60, Buffer, console: quiet,
     })(self);
-    await assert.rejects(within(rfedRequest(["link"], "/rfed/pull", MsgPack.pack(null)), 2000), /\/rfed\/pull: no response within 60 ms/);
+    await assert.rejects(within(rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(Buffer.alloc(16, 0x3c))), 2000),
+        /\/channel\/pull: no response within 60 ms/);
 });
 
 test("app.js _waitForResponse gives the response of a long transfer, and null for a failed request", async () => {

@@ -19,16 +19,20 @@
 // request with no payload, which is why every other request worked and this
 // one "regressed". The clients that pull successfully all send nil (0xc0).
 //
+// In RFed version 3 the requests with no data are /distro/pull and /forget
+// (RFed.md §5.4, §3.6: "nil"), and lib/rfed.js nothing() is their data.
+//
 // These run the real Link (two ends joined in process, test_link_pair.mjs)
 // and decode what actually went on the wire.
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import * as Rfed from "./lib/rfed.js";
 import MsgPack from "./lib/rns/msgpack.js";
 import Packet from "./lib/rns/packet.js";
 import { linkPair } from "./test_link_pair.mjs";
+import { app, methodBody } from "./test_app_source.mjs";
 
 /** sendRequestPacked on a real link; `captured` gets the REQUEST as sent. */
 function makeSendRequestPacked(captured) {
@@ -49,7 +53,7 @@ function makeSendRequestPacked(captured) {
 test("sendRequestPacked emits a parseable three-element request for nil data", () => {
     const captured = {};
     const send = makeSendRequestPacked(captured);
-    send("/rfed/pull", MsgPack.pack(null));
+    send(Rfed.PATH.DISTRO_PULL, Rfed.nothing());
 
     assert.equal(captured.context, 0x09, "must send with REQUEST context");
     const payload = captured.payload;
@@ -66,7 +70,7 @@ test("sendRequestPacked refuses an empty buffer instead of emitting a truncated 
     const captured = {};
     const send = makeSendRequestPacked(captured);
     assert.throws(
-        () => send("/rfed/pull", Buffer.alloc(0)),
+        () => send(Rfed.PATH.DISTRO_PULL, Buffer.alloc(0)),
         /msgpack value|MsgPack\.pack\(null\)/,
         "an empty buffer is not a msgpack value and must be rejected loudly — " +
         "sent to the wire it becomes a malformed request the server can only " +
@@ -75,19 +79,21 @@ test("sendRequestPacked refuses an empty buffer instead of emitting a truncated 
     assert.equal(captured.payload, undefined, "nothing may reach the wire");
 });
 
-test("the distro pull call site sends nil, not an empty buffer", async () => {
-    const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8");
-    const pullStart = appSource.indexOf("async _pullDistroMessages()");
-    assert.notEqual(pullStart, -1, "_pullDistroMessages present");
-    const window = appSource.slice(pullStart, pullStart + 1500);
+test("the requests with no data, /distro/pull and /forget, send nil, not an empty buffer", () => {
+    assert.ok(Rfed.nothing().equals(Buffer.from([0xc0])), "lib/rfed.js nothing() is msgpack nil (0xc0)");
     assert.match(
-        window,
-        /"\/rfed\/pull", MsgPack\.pack\(null\)/,
-        "the pull request must send msgpack nil (0xc0) as its data",
+        methodBody("async _pullDistroMessages()"),
+        /this\._rfedRequest\(Rfed\.PATH\.DISTRO_PULL, Rfed\.nothing\(\)\)/,
+        "the distro pull must send msgpack nil (0xc0) as its data (RFed.md §5.4)",
+    );
+    assert.match(
+        methodBody("async _forgetAtNode(why)"),
+        /this\._rfedAsk\(Rfed\.PATH\.FORGET, Rfed\.nothing\(\)\)/,
+        "and so must /forget (RFed.md §3.6)",
     );
     assert.doesNotMatch(
-        window,
-        /"\/rfed\/pull", Buffer\.alloc\(0\)/,
-        "Buffer.alloc(0) has regressed back into the pull call site",
+        app,
+        /(_rfedRequest|_rfedAsk|sendRequestPacked)\([^;]*Buffer\.alloc\(0\)/,
+        "Buffer.alloc(0) has regressed back into a request's call site",
     );
 });

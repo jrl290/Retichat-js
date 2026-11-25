@@ -21,9 +21,12 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 import MsgPack from "./lib/rns/msgpack.js";
+import Identity from "./lib/rns/identity.js";
 import LXMF from "./lib/rns/lxmf/lxmf.js";
 import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
 import EventEmitter from "./lib/rns/utils/events.js";
+import * as Rfed from "./lib/rfed.js";
+import { install, memoryStorage } from "./test_app_source.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -99,29 +102,47 @@ test("an unnamed distro announce carries no display name", () => {
     assert.equal(LXMF.displayNameFromAppData(MsgPack.pack([null, null, [0xD0]])), null);
 });
 
-/** The real _publishDistroAnnounce, capturing the app_data it signs. */
+/**
+ * The real _publishDistroAnnounce and _distroAppData over a real Distro
+ * identity, the request going through the real _rfedAsk: the app_data
+ * inside the announce it hands the node, `/distro/announce [announce,
+ * false]` (RFed.md §5.2), checked to be what the Distro's signature covers.
+ */
 async function distroAppData(announceName) {
-    const body = app.slice(app.indexOf("{", app.indexOf("\n    async _publishDistroAnnounce() {")) + 1);
-    let depth = 1, end = 0;
-    for (let i = 0; i < body.length; i++) {
-        if (body[i] === "{") depth++;
-        else if (body[i] === "}" && --depth === 0) { end = i; break; }
-    }
-    let captured = null;
-    class Destination {
-        static OUT = 1; static SINGLE = 1;
-        buildAnnounceData(appData) { captured = Buffer.from(appData); return { announceData: Buffer.alloc(8), contextFlag: 0 }; }
-    }
-    const identity = { getPublicKey: () => Buffer.alloc(64), sign: () => Buffer.alloc(64) };
+    const distro = Identity.create();
+    const address = Rfed.distroAddress(distro.hash);
+    const asked = [];
+    const storage = memoryStorage();
     const env = {
-        DistroManager: { has: true, identity, hash: "d".repeat(32) },
-        Destination, Packet: { FLAG_SET: 1 }, MsgPack, Buffer, LXMF,
+        DistroManager: { has: true, identity: distro, hash: distro.hash.toString("hex"), lxmfDeliveryHash: address },
+        Rfed, MsgPack, Buffer, LXMF, Date, sSet: storage.sSet,
         OwnNames: { announce: announceName }, console: { log() {}, warn() {}, error() {} },
     };
-    const self = { _rns: {}, _rfedRequest: async () => true };
-    const fn = new Function(...Object.keys(env), "self", `return (async () => {${body.slice(0, end).replaceAll("this.", "self.")}})();`);
-    assert.equal(await fn(...Object.values(env), self), true);
-    return captured;
+    const self = {
+        _rns: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
+        _rfedRequest: async (path, packed) => { asked.push([path, Rfed.decode(packed)]); return [true]; },
+        _closeRefusedRfedLink: () => assert.fail("an accepted announce closes nothing"),
+    };
+    install(self, env, [
+        'async _publishDistroAnnounce(why = "")', "_distroAppData()",
+        "async _rfedAsk(path, packedValue)", "_rfedRefusalClosesLink(read, what)",
+    ]);
+    assert.equal(await self._publishDistroAnnounce("a test"), true);
+    assert.equal(asked.length, 1, "one request");
+    const [path, value] = asked[0];
+    assert.equal(path, "/distro/announce");
+    assert.ok(Array.isArray(value) && value.length === 2 && Buffer.isBuffer(value[0]), "[bin announce, ratchet]");
+    assert.equal(value[1], false, "no ratchet");
+    // public key (64) | name hash (10) | random hash (10) | signature (64) | app_data
+    const announce = value[0];
+    assert.equal(announce.subarray(0, 64).toString("hex"), distro.getPublicKey().toString("hex"), "the Distro's own key");
+    const head = announce.subarray(0, 84);
+    const signature = announce.subarray(84, 148);
+    const appData = announce.subarray(148);
+    assert.ok(distro.validate(signature, Buffer.concat([Buffer.from(address, "hex"), head, appData])),
+        "the app_data is what the Distro signed");
+    assert.equal(storage.sGet("rfedDistroAnnounced").appData, appData.toString("hex"), "what it said is kept for §5.2's rules");
+    return appData;
 }
 
 test("_publishDistroAnnounce signs [announce_name | nil, nil, [SF_RFED_DISTRO]]", async () => {

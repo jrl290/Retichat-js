@@ -13,8 +13,12 @@
  * and "pageshow" from the back/forward cache once per connection, and
  * disconnect() unhooks them. Each is an explicit event (_onPageResume): it
  * arms every persistent link's one-shot re-open, re-drives a link that is
- * down, and pulls on one that is up. Only the tab holding the identity does
- * anything.
+ * down, and on one that is up collects what the node holds meanwhile: at
+ * the RFed node by saying the hello again, whose answer lists what waits
+ * there and which the run after it pulls (RFed.md §3.2, _rfedHelloAgain;
+ * iOS RfedHello.collect says it again on a held link), at the propagation
+ * node by LXMF's /get. Until RFed version 3 it pulled the channel on screen
+ * and the distro itself. Only the tab holding the identity does anything.
  *
  * The exchange coming back after it went down is the same event
  * (_followExchange), the web's interface up-edge (app-links
@@ -114,9 +118,13 @@ test("connect() hooks the page events and disconnect() unhooks them", () => {
     assert.match(extractMethod("disconnect()"), /this\._unhookPageLifecycle\(\);/);
 });
 
-/** _onPageResume over recorded stubs. */
-function makeResume({ rfedLink = null, propLink = null, distro = true, held = true, connected = true, exchangeDown = false } = {}) {
+/** _onPageResume over recorded stubs. `helloAgain` answers the hello said
+ *  again (a promise, as _rfedHelloAgain's). */
+function makeResume({ rfedLink = null, propLink = null, distro = true, held = true, connected = true, exchangeDown = false,
+    helloAgain = () => Promise.resolve({ ok: true }) } = {}) {
     const calls = [];
+    const helloOn = [];
+    const warnings = [];
     const self = {
         _rns: connected ? {} : null,
         _exchangeIsDown: () => exchangeDown,
@@ -124,26 +132,37 @@ function makeResume({ rfedLink = null, propLink = null, distro = true, held = tr
         _rfedReopenArmed: new Set(),
         _propReopenArmed: false,
         _propLink: propLink,
-        _pullChannelOnScreen: (trigger) => calls.push(`pull channel on screen (${trigger})`),
+        _rfedHelloAgain: (link, trigger) => { calls.push(`hello again (${trigger})`); helloOn.push(link); return helloAgain(); },
+        // What a resume no longer does itself (RFed version 3): the hello's answer lists what waits.
+        pullChannel: (name) => calls.push(`pull #${name}`),
         _pullDistroMessages: () => calls.push("pull distro"),
         _redriveRfedLink: (key, trigger) => calls.push(`redrive ${key} (${trigger})`),
         _fetchPropagatedMessages: () => calls.push("fetch propagated"),
         _redrivePropagationLink: (trigger) => calls.push(`redrive propagation (${trigger})`),
     };
-    const env = { ActiveTab: { held }, DistroManager: { has: distro }, Link, RFED_PERSISTENT_KEYS, console: quiet };
+    const env = { ActiveTab: { held }, DistroManager: { has: distro }, Link, RFED_PERSISTENT_KEYS,
+        console: { ...quiet, warn: (...a) => warnings.push(a.join(" ")) } };
     self._onPageResume = compile("_onPageResume(trigger)", env)(self);
-    return { self, calls };
+    return { self, calls, helloOn, warnings };
 }
 
-test("a resume with the links up pulls: the channel on screen, the distro, and the propagation node", () => {
-    const { self, calls } = makeResume({ rfedLink: { status: Link.ACTIVE }, propLink: { status: Link.ACTIVE } });
+test("a resume with the links up says the hello again on rfed.link, whose answer lists what waits at the node, and fetches from the propagation node", async () => {
+    const rfedLink = { status: Link.ACTIVE };
+    const { self, calls, helloOn } = makeResume({ rfedLink, propLink: { status: Link.ACTIVE } });
     self._onPageResume("visible");
-    assert.deepEqual(calls, ["pull channel on screen (visible)", "pull distro", "fetch propagated"]);
+    assert.deepEqual(calls, ["hello again (visible)", "fetch propagated"]);
+    assert.deepEqual(helloOn, [rfedLink], "on the link that is up");
     assert.deepEqual([...self._rfedReopenArmed].sort(), [...RFED_PERSISTENT_KEYS].sort(), "every persistent link's re-open is armed");
     assert.equal(self._propReopenArmed, true);
+
+    // A hello again that fails is said, never thrown out of the page's event.
+    const failing = makeResume({ rfedLink, propLink: { status: Link.ACTIVE }, helloAgain: () => Promise.reject(new Error("the link closed")) });
+    failing.self._onPageResume("online");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(failing.warnings.some((w) => /hello again \(online\) failed: the link closed/.test(w)), `said: ${failing.warnings}`);
 });
 
-test("a resume with the links down re-drives them; their \"established\" pulls", () => {
+test("a resume with the links down re-drives them; each one's own hello lists what waits", () => {
     const { self, calls } = makeResume({ rfedLink: null, propLink: null });
     self._onPageResume("online");
     assert.deepEqual(calls, ["redrive link (online)", "redrive propagation (online)"]);
@@ -155,10 +174,15 @@ test("a resume with the links down re-drives them; their \"established\" pulls",
     assert.deepEqual(stale.calls, ["redrive link (pageshow)", "redrive propagation (pageshow)"]);
 });
 
-test("no distro, no distro pull", () => {
-    const { self, calls } = makeResume({ rfedLink: { status: Link.ACTIVE }, propLink: { status: Link.ACTIVE }, distro: false });
-    self._onPageResume("visible");
-    assert.deepEqual(calls, ["pull channel on screen (visible)", "fetch propagated"]);
+test("with or without a distro, a resume pulls nothing at the RFed node itself: the hello's answer says what waits under the distro", () => {
+    // Until RFed version 3 a resume pulled the distro when the device held
+    // one; now what waits under it is listed in the hello's answer (RFed.md
+    // §3.2, list 4), and the run after it pulls only that (_runAfterHello).
+    for (const distro of [true, false]) {
+        const { self, calls } = makeResume({ rfedLink: { status: Link.ACTIVE }, propLink: { status: Link.ACTIVE }, distro });
+        self._onPageResume("visible");
+        assert.deepEqual(calls, ["hello again (visible)", "fetch propagated"], `distro ${distro}: no pull of its own`);
+    }
 });
 
 test("a resume while the exchange is still down arms the links and does nothing else; the exchange's return does the rest", () => {
@@ -187,46 +211,53 @@ test("a tab without the lock, or a stopped connection, does nothing on resume", 
     assert.deepEqual(stopped.calls, []);
 });
 
-test("every page event pulls the channel on screen only, not every channel opened this session (Android ON_RESUME, iOS .active)", () => {
-    // Android pulls on ON_RESUME from the channel's own screen
-    // (ConversationScreen.kt:618-635), iOS from its channel view: a channel
-    // opened earlier and left is pulled when it is opened again. Until
-    // 2026-10-01 each event pulled every channel opened this session.
+test("no page event pulls a channel itself, not even the one on screen: each says the hello again once, whose run pulls what its answer lists (Android ON_RESUME, iOS .active)", () => {
+    // Android pulled on ON_RESUME from the channel's own screen
+    // (ConversationScreen.kt:618-635), iOS from its channel view; until
+    // 2026-10-01 each event pulled every channel opened this session, and
+    // until RFed version 3 the channel on screen. Now the hello said again
+    // on the link that is up lists what waits under every channel this
+    // device has at the node (RFed.md §3.2, list 4), and the run after it
+    // pulls that (_runAfterHello, _pullListedChannel).
     const rows = ["alpha", "beta", "gamma", "left"].map((name) => ({
         channelName: name, channelHash: Buffer.from(name.padEnd(16, "_")).toString("hex"), isSubscribed: name !== "left" }));
     const ChannelStore = { get: (name) => rows.find((r) => r.channelName === name) ?? null, getAll: () => rows };
     const pulls = [];
-    const screen = { name: "beta" };
+    const hellos = [];
+    const screen = { name: "beta", read: 0 };
+    const rfedLink = { status: Link.ACTIVE };
     const self = {
         _rns: {},
         _exchangeIsDown: () => false,
-        _rfedLinks: new Map([["link", { status: Link.ACTIVE }]]),
+        _rfedLinks: new Map([["link", rfedLink]]),
         _rfedReopenArmed: new Set(),
         _propReopenArmed: false,
         _propLink: null,
         _rfedOpenedChannelHashes: new Set(rows.filter((r) => r.channelName !== "gamma").map((r) => r.channelHash)),
         _rfedPullState: new Map(),
-        channelOnScreen: () => screen.name,
+        channelOnScreen: () => { screen.read++; return screen.name; },
         pullChannel: async (name) => { pulls.push(name); },
+        _rfedHelloAgain: async (link, trigger) => { hellos.push([link, trigger]); return { ok: true }; },
         _pullDistroMessages: () => {},
         _redrivePropagationLink: () => {},
     };
     const env = { ActiveTab: { held: true }, DistroManager: { has: false }, Link, RFED_PERSISTENT_KEYS, ChannelStore, console: quiet };
-    self._pullChannelOnScreen = compile("_pullChannelOnScreen(trigger, generation = null)", env)(self);
     self._onPageResume = compile("_onPageResume(trigger)", env)(self);
 
-    for (const trigger of ["visible", "online", "pageshow", "exchange back"]) self._onPageResume(trigger);
-    assert.deepEqual(pulls, ["beta", "beta", "beta", "beta"], "beta, on screen, once per event; alpha, opened earlier, never");
-
-    pulls.length = 0;
+    const triggers = ["visible", "online", "pageshow", "exchange back"];
+    for (const trigger of triggers) self._onPageResume(trigger);
+    assert.deepEqual(pulls, [], "beta on screen is not pulled by the event, nor alpha, opened earlier");
+    assert.deepEqual(hellos, triggers.map((trigger) => [rfedLink, trigger]), "one hello again per event, on the link that is up");
     for (const [name, why] of [[null, "no channel on screen (a DM or the chat list)"], ["gamma", "a channel never opened"],
         ["left", "a channel left (not subscribed)"], ["nosuch", "a name that is no channel"]]) {
         screen.name = name;
         self._onPageResume("visible");
         assert.deepEqual(pulls, [], why);
     }
+    assert.equal(screen.read, 0, "the resume does not ask which channel is on screen");
 
-    // The UI says which channel is on screen: the open chat, when it is a channel.
+    // The UI still says which channel is on screen (a post that comes in
+    // while it is open moves it to the top of the chat list).
     assert.match(extractMethod("_wire()"),
         /RnsClient\.channelOnScreen = \(\) => \(this\.state\.activeHash && ChannelStore\.get\(this\.state\.activeHash\) \? this\.state\.activeHash : null\);/);
 });

@@ -1,145 +1,181 @@
 // REGRESSION GUARD — do not delete, do not weaken.
 //
-// /rfed/pull is the one rfed request authenticated by link identity, so the
-// server can refuse it with a bare msgpack integer error code — LXMF
-// reference codes (LXMF/LXMPeer.py): 0xF0 NO_IDENTITY, 0xF1 NO_ACCESS.
-// The reference client's reaction (LXMF/LXMRouter.py:1525
-// message_list_response) is to TEAR THE LINK DOWN: LINKIDENTIFY is
-// fire-and-forget, so a fresh link whose identify precedes the next request
-// is the recovery. No in-place retry (DESIGN_PRINCIPLES §3).
+// `/distro/pull nil` (RFed.md §5.4) is answered with a page, `[true,
+// [message, ...], more]` (§3.5), or with a refusal, `[false, reason]`
+// (§3.3). Two refusals end the link's standing at the node (§3.1):
+// `no_identity`, the node knows no caller on the link, and `no_hello`, it
+// holds no accepted hello for it. The device's answer to either is to TEAR
+// THE LINK DOWN, so that the next link identifies and says hello afresh: as
+// the LXMF reference does for its numeric refusals (LXMF/LXMRouter.py:1525
+// message_list_response; LINKIDENTIFY is fire-and-forget). No in-place
+// retry (DESIGN_PRINCIPLES §3), and the re-open is disarmed, or a refusal
+// that repeats would be an establish, refuse, close loop.
 //
-// Until 2026-08-17 the server sent nothing at all for an unidentified pull
-// and this client had no numeric-response branch, so a refusal was
-// indistinguishable from a dead node: a silent 43-49s timeout per attempt.
+// Until 2026-08-17 the node sent nothing at all for an unidentified pull
+// and this client had no branch for a refusal, so a refusal was
+// indistinguishable from a dead node: a silent 43-49 s timeout per attempt.
+// Until the move to version 3 those refusals were the bare integers 0xF0
+// and 0xF1; such an answer is now unreadable, said, and closes nothing.
 //
-// This runs the real shipped _pullDistroMessages body against stubs.
+// Every other refusal, and every answer that is not the standard's, is
+// said and closes nothing. A page that brought something and says more is
+// followed by the next once it has been handled; an empty page is not
+// followed, whatever it says. No timer: the completed response is the
+// event.
+//
+// This runs the real shipped _pullDistroMessages, _rfedRefusalClosesLink
+// and _closeRefusedRfedLink (test_app_source.mjs) against a scripted node.
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { Buffer } from "node:buffer";
 
 import MsgPack from "./lib/rns/msgpack.js";
+import * as Rfed from "./lib/rfed.js";
+import { constValue, install, methodBody } from "./test_app_source.mjs";
 
-const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8");
-
-function extractMethod(source, signature, label) {
-    const start = source.indexOf(`\n    ${signature} {`);
-    assert.notEqual(start, -1, `${signature} is missing from ${label}`);
-    const bodyStart = source.indexOf("{", start);
-    let depth = 0;
-    for (let i = bodyStart; i < source.length; i++) {
-        if (source[i] === "{") depth++;
-        else if (source[i] === "}") {
-            depth--;
-            if (depth === 0) return source.slice(bodyStart + 1, i);
-        }
-    }
-    throw new Error(`could not brace-match ${signature} in ${label}`);
-}
-
-/** The object literal of a top-level `const NAME = { … };` in app.js. */
-function extractConst(name) {
-    const start = appSource.indexOf(`\nconst ${name} = {`);
-    assert.notEqual(start, -1, `${name} is missing from app.js`);
-    const open = appSource.indexOf("{", start);
-    let depth = 0;
-    for (let i = open; i < appSource.length; i++) {
-        if (appSource[i] === "{") depth++;
-        else if (appSource[i] === "}" && --depth === 0) return appSource.slice(open, i + 1);
-    }
-    throw new Error(`could not brace-match ${name}`);
-}
-
-const RFED_LINK_PATHS = new Function(`return ${extractConst("RFED_LINK_PATHS")};`)();
-
-/** A real app.js method body, `this.` read as `self.`, its free names from env. */
-function compile(signature, env) {
-    const body = extractMethod(appSource, signature, "app.js").replaceAll("this.", "self.");
-    const params = signature.slice(signature.indexOf("(") + 1, signature.lastIndexOf(")"))
-        .split(",").map((p) => p.trim()).filter(Boolean);
-    const names = Object.keys(env);
-    const fn = new Function(...names, "self", ...params,
-        signature.startsWith("async ") ? `return (async () => {${body}})();` : body);
-    return (self) => (...args) => fn(...names.map((n) => env[n]), self, ...args);
-}
-
-const quiet = { log() {}, warn() {}, error() {} };
+const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
+const DISTRO = Buffer.alloc(16, 0xd0);
+/** A message for the Distro as the node hands it over: its Distro Address, then the rest. */
+const message = (text) => Buffer.concat([DISTRO, Buffer.from(text)]);
+/** An answer as the link hands it over: packed by the node, decoded by msgpackr. */
+const asSent = (value) => MsgPack.unpack(MsgPack.pack(value));
 
 /**
- * The real _pullDistroMessages over the real _rfedLinkKeyFor and
- * _closeRefusedRfedLink. `responses` are answered in turn; each request
- * waits for `gate()` when one is given.
+ * The real pull over rfed.link. `responses` are answered in turn (an Error
+ * is thrown by the request, as _rfedRequest rejects); each request waits
+ * for `gate()` when one is given.
  */
-function makePull({ response, responses = [response], gate = null }) {
+function makePull({ response, responses = [response], gate = null, linkState = null } = {}) {
     const closed = [];
     const requests = [];
     const handled = [];
-    // The pull travels on rfed.link (RFED_LINK_PATHS maps it there); a
-    // stray legacy link is never touched.
-    const rfedLink = { close: () => closed.push("link") };
-    const legacy = { close: () => closed.push("distro.register") };
-    const env = { DistroManager: { has: true }, MsgPack, Buffer, RFED_LINK_PATHS, RFED_LINK_FAILED: "link_failed", console: quiet };
+    const deferred = [];
+    const logged = { log: [], warn: [], error: [] };
+    const say = (level) => (...args) => logged[level].push(args.map((a) => (a instanceof Error ? `Error: ${a.message}` : String(a))).join(" "));
+    const link = { close: () => closed.push("link") };
+    const env = {
+        DistroManager: { has: true }, Rfed, Buffer, RFED_LINK_FAILED,
+        console: { log: say("log"), warn: say("warn"), error: say("error") },
+    };
     const self = {
-        _rfedRequest: async (aspects, path) => {
-            requests.push(`${aspects.join(".")}:${path}`);
+        _rns: { name: "connection 1" },
+        _stopReasons: new WeakMap(),
+        _rfedRequest: async (path, packed) => {
+            requests.push({ path, data: Buffer.from(packed).toString("hex") });
             if (gate) await gate();
-            return responses[Math.min(requests.length, responses.length) - 1];
+            const answer = responses[Math.min(requests.length, responses.length) - 1];
+            if (answer instanceof Error) throw answer;
+            return asSent(answer);
         },
-        _rfedLinks: new Map([["link", rfedLink], ["distro.register", legacy]]),
-        _rfedLinkState: new Map(),
+        _rfedLinks: new Map([["link", link]]),
+        _rfedLinkState: new Map(linkState ? [["link", linkState]] : []),
         _rfedReopenArmed: new Set(["link"]),
         _distroPullInFlight: null,
-        _handleDistroBlob: (hash, blob) => { handled.push(Buffer.from(blob).toString()); return true; },
+        _rfedDeferUntilAnnounce: (key, what) => deferred.push(`${key}: ${what}`),
+        _redriveRfedLink() {},
+        _handleDistroBlob: (hash, blob) => {
+            assert.equal(Buffer.from(hash).toString("hex"), Buffer.from(blob).subarray(0, 16).toString("hex"), "handed on under the address it starts with");
+            handled.push(Buffer.from(blob).subarray(16).toString());
+            return true;
+        },
     };
-    for (const signature of ["async _pullDistroMessages()", "_rfedLinkKeyFor(aspects, path)", "_closeRefusedRfedLink(key, what)"]) {
-        self[signature.replace(/^async /, "").split("(")[0]] = compile(signature, env)(self);
-    }
-    return { run: () => self._pullDistroMessages(), closed, requests, handled, self };
+    install(self, env, ["async _pullDistroMessages()", "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)"]);
+    /** The pull, carrying how it ended (`outcome`: the pull in flight's, set as it starts). */
+    const run = () => {
+        const pull = self._pullDistroMessages();
+        pull.outcome = self._distroPullInFlight?.outcome;
+        return pull;
+    };
+    return { run, closed, requests, handled, deferred, logged, self };
 }
 
-test("PULL refused with NO_IDENTITY tears the link down, reference-style", async () => {
-    const { run, closed, self } = makePull({ response: 0xF0 });
-    const result = await run();
+test("a pull refused no_identity closes the link it came on, rfed.link, and disarms its re-open", async () => {
+    const { run, closed, self, requests, logged } = makePull({ response: [false, "no_identity"] });
+    const pull = run();
+    const result = await pull;
     assert.deepEqual(result, [], "a refusal yields no messages");
+    assert.deepEqual(requests, [{ path: "/distro/pull", data: "c0" }], "`/distro/pull nil`");
     assert.deepEqual(closed, ["link"],
-        "the link the pull came on — rfed.link — must be torn down so the " +
-        "next link re-identifies (LXMF/LXMRouter.py:1525). Until 2026-09-30 " +
-        "this closed the legacy distro.register link, which a mapped pull " +
-        "never uses, and the refused rfed.link stayed up");
+        "the link must be torn down, so the next one identifies and says hello (RFed.md §3.1; LXMF/LXMRouter.py:1525)");
     assert.equal(self._rfedReopenArmed.has("link"), false,
-        "and its one-shot re-open is disarmed: a refusal must not become an " +
-        "establish, refuse, close loop (DESIGN_PRINCIPLES §3)");
+        "and its one-shot re-open is disarmed: a refusal must not become an establish, refuse, close loop (DESIGN_PRINCIPLES §3)");
+    assert.equal(pull.outcome.unfinished, "refused: no_identity");
+    assert.deepEqual(logged.warn, [
+        "[distro] 📬 PULL not answered with a page (refused: no_identity) — nothing handled",
+        "[retichat] /distro/pull refused no_identity: tearing down the link link — the next link identifies and says hello",
+    ]);
 });
 
-test("PULL refused with NO_ACCESS also tears the link down", async () => {
-    const { run, closed, self } = makePull({ response: 0xF1 });
-    await run();
+test("a pull refused no_hello also closes the link and disarms its re-open", async () => {
+    const { run, closed, self } = makePull({ response: [false, "no_hello"] });
+    assert.deepEqual(await run(), []);
     assert.deepEqual(closed, ["link"]);
     assert.equal(self._rfedReopenArmed.has("link"), false);
 });
 
-test("other numeric errors are surfaced without teardown", async () => {
-    const { run, closed } = makePull({ response: 0xF4 });
-    const result = await run();
-    assert.deepEqual(result, [], "no messages on error");
-    assert.deepEqual(closed, [],
-        "INVALID_DATA is a client bug, not an identity race — tearing the " +
-        "link down would not help and costs a re-establishment");
+test("any other refusal is said, and closes nothing", async () => {
+    for (const reason of ["invalid", "failed", "not_registered", "too_many"]) {
+        const { run, closed, self, logged } = makePull({ response: [false, reason] });
+        const pull = run();
+        assert.deepEqual(await pull, [], `${reason}: no messages`);
+        assert.deepEqual(closed, [],
+            `${reason}: not an identity race — tearing the link down would not help and costs a re-establishment`);
+        assert.equal(self._rfedReopenArmed.has("link"), true, `${reason}: the re-open stays armed`);
+        assert.equal(pull.outcome.unfinished, `refused: ${reason}`);
+        assert.deepEqual(logged.warn, [`[distro] 📬 PULL not answered with a page (refused: ${reason}) — nothing handled`]);
+    }
+});
+
+test("an answer that is not the standard's is said, never dropped silently, and closes nothing", async () => {
+    const cases = [
+        [0xF0, "not an array"],                       // an old node's NO_IDENTITY
+        [0xF1, "not an array"],                       // an old node's NO_ACCESS
+        [true, "not an array"],                       // a bare bool
+        [[[], false], "does not start with a bool"],  // the old page [[pairs], more]
+        [[false], "a refusal with no reason"],
+        [[true, [], "yes"], "not a page"],            // more is not a bool
+        [[true, ["not bytes"], false], "not a page"], // an item that is not a bin
+    ];
+    for (const [answer, why] of cases) {
+        const { run, closed, logged, handled } = makePull({ response: answer });
+        assert.deepEqual(await run(), [], `${JSON.stringify(answer)}: nothing handed on`);
+        assert.deepEqual(handled, []);
+        assert.deepEqual(closed, [], `${JSON.stringify(answer)}: closes nothing`);
+        assert.deepEqual(logged.warn, [`[distro] 📬 PULL not answered with a page (unreadable answer: ${why}) — nothing handled`],
+            `${JSON.stringify(answer)} is said`);
+    }
 });
 
 test("a served empty page is not treated as an error", async () => {
-    const { run, closed } = makePull({ response: [[], false] });
-    const result = await run();
-    assert.deepEqual(result, [], "empty page yields no messages");
+    const { run, closed, logged, requests } = makePull({ response: [true, [], false] });
+    assert.deepEqual(await run(), [], "an empty page yields no messages");
     assert.deepEqual(closed, [], "a successful response must not close the link");
+    assert.deepEqual(logged.warn, []);
+    assert.deepEqual(logged.error, []);
+    assert.equal(requests.length, 1);
 });
 
-// ── One pull at a time; more_pending is followed on the response ────────────
+test("no answer (the request failed by its own events) is said as failed, closes nothing, and a link that never came up is parked for the node's next announce", async () => {
+    const failing = makePull({ response: new Error("/distro/pull: no response within 14000 ms (rtt=80ms)") });
+    const pull = failing.run();
+    assert.deepEqual(await pull, []);
+    assert.deepEqual(failing.closed, []);
+    assert.deepEqual(failing.logged.error, ["[distro] PULL failed: Error: /distro/pull: no response within 14000 ms (rtt=80ms)"]);
+    assert.equal(pull.outcome.unfinished, "failed: /distro/pull: no response within 14000 ms (rtt=80ms)");
+    assert.deepEqual(failing.deferred, [], "the link was up: nothing to park");
+
+    const neverUp = makePull({ response: new Error("/distro/pull: RFed link closed before establishment"), linkState: RFED_LINK_FAILED });
+    await neverUp.run();
+    assert.deepEqual(neverUp.deferred, ["link: rfed.link re-open"], "re-opened by the node's next announce, never by a clock");
+});
+
+// ── One pull at a time; more is followed on the response ───────────────────
 
 test("a pull asked for while one is in flight is that pull, not a second request", async () => {
     let release;
     const { self, requests } = makePull({
-        responses: [[[[Buffer.alloc(16), Buffer.from("blob-1")]], false]],
+        responses: [[true, [message("blob-1")], false]],
         gate: () => new Promise((resolve) => { release = resolve; }),
     });
     const first = self._pullDistroMessages();
@@ -153,28 +189,37 @@ test("a pull asked for while one is in flight is that pull, not a second request
     assert.equal(self._distroPullInFlight, null, "the guard is released when the pull ends");
 });
 
-test("a page that says more is queued is followed by one more pull, once it has been handled", async () => {
+test("a page that brought something and says more is followed by one more pull, once it has been handled", async () => {
+    const order = [];
     const { self, requests, handled } = makePull({
         responses: [
-            [[[Buffer.alloc(16), Buffer.from("page-1")]], true],
-            [[[Buffer.alloc(16), Buffer.from("page-2")]], false],
+            [true, [message("page-1a"), message("page-1b")], true],
+            [true, [message("page-2")], false],
         ],
     });
-    await self._pullDistroMessages();
+    const handle = self._handleDistroBlob;
+    self._handleDistroBlob = (hash, blob) => { order.push(`handled ${Buffer.from(blob).subarray(16)}`); return handle(hash, blob); };
+    const request = self._rfedRequest;
+    self._rfedRequest = (path, packed) => { order.push(path); return request(path, packed); };
+    const got = await self._pullDistroMessages();
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
-    assert.equal(requests.length, 2, "more_pending: exactly one follow-up");
-    assert.deepEqual(handled, ["page-1", "page-2"], "each page handled, in order");
+    assert.equal(requests.length, 2, "more: exactly one follow-up");
+    assert.deepEqual(requests.map((r) => r.data), ["c0", "c0"], "each `/distro/pull nil`");
+    assert.deepEqual(handled, ["page-1a", "page-1b", "page-2"], "each message handled, in order");
+    assert.deepEqual(order, ["/distro/pull", "handled page-1a", "handled page-1b", "/distro/pull", "handled page-2"],
+        "the next page is asked once this one has been handled");
+    assert.deepEqual(got.map((m) => Buffer.from(m).subarray(16).toString()), ["page-1a", "page-1b", "page-2"], "the pull resolves with them");
 });
 
 test("a page that brought nothing is not followed, whatever it says", async () => {
     // Finite answers, so that code which did follow would stop and show it.
-    const { self, requests } = makePull({ responses: [[[], true], [[], false]] });
+    const { self, requests } = makePull({ responses: [[true, [], true], [true, [], false]] });
     await self._pullDistroMessages();
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
-    assert.equal(requests.length, 1, "an empty page with more_pending would repeat the same answer forever");
+    assert.equal(requests.length, 1, "an empty page that says more would repeat the same answer forever");
 });
 
 test("the distro pull path schedules nothing", () => {
-    const body = extractMethod(appSource, "async _pullDistroMessages()", "app.js");
-    assert.doesNotMatch(body, /setTimeout|setInterval/, "the follow-up is on the response, never on a clock");
+    assert.doesNotMatch(methodBody("async _pullDistroMessages()"), /setTimeout|setInterval/,
+        "the follow-up is on the response, never on a clock");
 });

@@ -15,8 +15,16 @@
  * re-opened once, the flag armed again by the next establishment and by
  * explicit events; an attempt that fails waits for the next event — the
  * node's lxmf.propagation announce (_initPropagation), the page coming back,
- * or an upload that needs the link. After establishment: identify, then
- * /get, then /distro/pull, each on the one before.
+ * or an upload that needs the link. After establishment: identify, then the
+ * parked copies, then /get, each on the one before.
+ *
+ * RFed version 3 (RFed-spec-next RFed.md §5.4, §5.5): the Distro is no
+ * longer this link's. What the distro is owed goes as Distro Sync on
+ * rfed.link, and the Distro's queue comes by /distro/pull there, both after
+ * the node's hello (app.js _runAfterHello). So this link's establishment no
+ * longer sends the outbox or pulls the Distro after /get, its "recovered"
+ * no longer sends the outbox, and its "close" decides no Distro Sync
+ * (distro_sent_sync.test.mjs has those on rfed.link).
  *
  * These run the real shipped method bodies from app.js over the real Link
  * class (only the wire handshake skipped). Any app-level timer on these
@@ -29,6 +37,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 import Link from "./lib/rns/link.js";
+import Packet from "./lib/rns/packet.js";
 import Identity from "./lib/rns/identity.js";
 import Destination from "./lib/rns/destination.js";
 import { DistroUploads } from "./lib/distro_upload.js";
@@ -63,6 +72,9 @@ const LIFECYCLE = [
     "_exchangeIsDown()",
 ];
 
+/** `source` without its comments (no string in these methods holds a "//"). */
+const codeOf = (source) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+
 /** Link events are a setTimeout 0 per listener (Node: ≥ 1 ms); wait past them and their promise chains. */
 const settle = async (rounds = 4) => {
     for (let i = 0; i < rounds; i++) {
@@ -95,10 +107,11 @@ function makeClient({ distro = true } = {}) {
         _propLink: null, _propLinkPromise: null, _propagationInitialized: false, _propReopenArmed: false,
         _distroUploads: new DistroUploads({ log: { error() {}, warn() {} } }),
         _flushPropagation: () => { order.push("flush"); },
-        // What the distro is still owed (lib/distro_outbox.js) goes with
-        // the parked copies.
+        // What the distro is owed (lib/distro_outbox.js) and its queue go on
+        // rfed.link since RFed version 3: here so that a call from this
+        // link's lifecycle would show in `order`.
         _sendDistroOutbox: (link, trigger) => { order.push(`owed (${trigger})`); },
-        // /get takes its time: the distro pull must wait for it, not for a clock.
+        // /get takes its time: nothing after it may run on a clock.
         _fetchPropagatedMessages: () => { order.push("fetch"); return new Promise((resolve) => { fetched = resolve; }); },
         _pullDistroMessages: async () => { order.push("distro pull"); return []; },
     };
@@ -116,24 +129,52 @@ test("no backoff loop remains", () => {
     }
 });
 
-test("after establishment: identify, then /get, then /distro/pull, each on the one before", async () => {
+test("after establishment: identify, then the parked copies, then /get, each on the one before; the Distro is not this link's", async () => {
+    // Until RFed version 3 the outbox went after the parked copies and the
+    // Distro's /distro/pull after /get; both are rfed.link's now, after the
+    // node's hello (RFed.md §5.4, §5.5; app.js _runAfterHello).
     const c = makeClient();
     c.self._initPropagation(); // the node's lxmf.propagation announce
     assert.equal(c.links.length, 1);
     await c.establish(c.links[0]);
-    assert.deepEqual(c.order, ["identify", "flush", "owed (established)", "fetch"], "identify first; the fetch follows it on the same link");
-    await settle();
-    assert.deepEqual(c.order, ["identify", "flush", "owed (established)", "fetch"], "the distro pull waits for the fetch to conclude");
+    assert.deepEqual(c.order, ["identify", "flush", "fetch"], "identify first; the fetch follows it on the same link");
     c.finishFetch();
     await settle();
-    assert.deepEqual(c.order, ["identify", "flush", "owed (established)", "fetch", "distro pull"]);
+    assert.deepEqual(c.order, ["identify", "flush", "fetch"], "nothing follows the fetch: no Distro Sync and no Distro pull here");
 
     const none = makeClient({ distro: false });
     none.self._initPropagation();
     await none.establish(none.links[0]);
     none.finishFetch();
     await settle();
-    assert.deepEqual(none.order, ["identify", "flush", "owed (established)", "fetch"], "no distro, no distro pull");
+    assert.deepEqual(none.order, ["identify", "flush", "fetch"], "the same without a distro");
+    assert.doesNotMatch(codeOf(extractMethod("async _onPropagationLinkEstablished(link)")), /_sendDistroOutbox|_pullDistroMessages|_distro/,
+        "the 'established' work names nothing of the Distro");
+});
+
+test("the propagation link's recovery sends nothing owed to the distro, and its close decides no Distro Sync", async () => {
+    // RFed version 3: rfed.link's own "recovered" and "close" do these
+    // (distro_sent_sync.test.mjs). An upload tracked here on the propagation
+    // link stands for one made before the move: its close leaves it alone.
+    const c = makeClient();
+    c.self._initPropagation();
+    const link = c.links[0];
+    await c.establish(link);
+    c.finishFetch();
+    await settle();
+    const before = [...c.order];
+    link.status = Link.STALE;
+    link.staleSince = Date.now();
+    link.onPacket({ context: Packet.KEEPALIVE, data: Buffer.from([0xFE]) });
+    assert.equal(link.status, Link.ACTIVE, "the real Link recovers");
+    await settle();
+    assert.deepEqual(c.order, before, "the recovery sends nothing owed to the distro, and runs no 'established' work");
+
+    const upload = c.self._distroUploads.track("a Distro Sync (§17.11)", link);
+    await c.closeUnder(link, Link.INITIATOR_CLOSED);
+    assert.equal(upload.settled, null, "the propagation link's close decides no Distro Sync: rfed.link's own close does");
+    assert.doesNotMatch(codeOf(extractMethod("_establishPropagationLink()")), /_sendDistroOutbox|_distroUploads/,
+        "the propagation link's listeners name neither the outbox nor the Distro's uploads (in its code: its comments still tell of them)");
 });
 
 test("an established propagation link that closes under us re-opens exactly once; a failed attempt waits for an event", async () => {

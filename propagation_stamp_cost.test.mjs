@@ -58,13 +58,20 @@ test("announce data that LXMF would reject yields null", () => {
     assert.equal(parse(MsgPack.pack([false, 1, true, 256, 1024, "costs", new Map()])), null, "stamp costs must be a list");
 });
 
-test("the stamp target is the announced cost, with rfed's default when nothing is known", () => {
+test("the stamp target is the announced cost less its flexibility, with rfed's default when nothing is known", () => {
+    // RFed-spec-next RFed.md §8: "A device of this standard stamps at 8,
+    // the cost the announce asks less its flexibility".
     const stored = {};
     const sGet = (k) => stored[k] ?? null;
     const target = (cfg) => lift("_propagationStampTarget()", { _cfg: cfg }, { sGet, Number })();
-    assert.equal(target({ propagationStampCost: 12 }), 12);
+    assert.equal(target({ propagationStampCost: 16, propagationStampFlexibility: 8 }), 8, "the new node: LXMF's 16 less its 8");
+    assert.equal(target({ propagationStampCost: 12 }), 12, "a flexibility not known is none");
+    assert.equal(target({ propagationStampCost: 3, propagationStampFlexibility: 5 }), 0, "never below no work");
     assert.equal(target({ propagationStampCost: 0 }), 0, "an announced zero cost means no work");
     stored.propagationStampCost = "9"; // persisted across reloads as a JSON string
+    stored.propagationStampFlexibility = "1";
+    assert.equal(target({}), 8);
+    delete stored.propagationStampFlexibility;
     assert.equal(target({}), 9);
     delete stored.propagationStampCost;
     assert.equal(target({}), 16, "rfed's default policy until the announce arrives");

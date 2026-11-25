@@ -41,6 +41,7 @@ import { Reticulum, Identity, Destination, Link, Packet } from "./lib/rns/reticu
 import PostInterface from "./lib/rns/interfaces/post_interface.js";
 import Interface from "./lib/rns/interfaces/interface.js";
 import MsgPack from "./lib/rns/msgpack.js";
+import * as Rfed from "./lib/rfed.js";
 import { compile, constValue, fn, methodName } from "./test_app_source.mjs";
 import { DistroUploads } from "./lib/distro_upload.js";
 
@@ -312,7 +313,7 @@ const APP_CONSTS = Object.fromEntries([
 
 const APP_METHODS = [
     "_followExchange(iface)", "_onPageResume(trigger)", "_exchangeIsDown()", "_redriveRfedLink(key, trigger)",
-    "_ensureRfedLink(aspects)", "_rfedPersistentBound(key)", "_rfedDeferUntilAnnounce(key, label, run)",
+    "_ensureRfedLink(aspects)", "async _sayHello(link)", "_rfedPersistentBound(key)", "_rfedDeferUntilAnnounce(key, label, run)",
     "_rfedRunPending(key)",
 ];
 
@@ -320,21 +321,26 @@ test("the exchange's return is not swallowed by an attempt whose LINKREQUEST the
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
+    const rfedRequestTimeoutMs = fn("rfedRequestTimeoutMs", "link", {
+        TRAFFIC_TIMEOUT_FACTOR: constValue("TRAFFIC_TIMEOUT_FACTOR"), RESPONSE_MAX_GRACE_MS: constValue("RESPONSE_MAX_GRACE_MS"),
+    });
     const env = {
-        ...APP_CONSTS, Link, Date, console,
+        ...APP_CONSTS, Link, Date, console, Rfed, rfedRequestTimeoutMs,
         IdMgr: { id: Identity.create() }, ActiveTab: { held: true }, DistroManager: { has: true },
         ChannelStore: { getAll: () => [] }, RFED_LINK_MAX_REQUEST_SIZE: 1_000_129,
     };
     const calls = [];
     const self = {
+        // rfed.link is held while a node is configured (_rfedPersistentBound).
+        _cfg: { rfedNodeHash: "c".repeat(32) },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
-        _rfedServiceReady: new Set(["link"]), _rfedReopenArmed: new Set(), _rfedOpenedChannelHashes: new Set(),
-        _rfedStreamPromises: new Map(), _propLink: null,
+        _rfedServiceReady: new Set(["link"]), _rfedReopenArmed: new Set(), _rfedSubscriptionPromises: new Map(),
+        _rfedHello: null, _distroUploads: new DistroUploads(), _propLink: null,
         _setStatus() {}, _onExchangeRegistered() {}, _onPacketsLost() {}, _sendDistroNeverLeft() {},
-        _onRfedLinkPush() {}, _handleChannelPacket() {}, _onRfedLinkClosed() {},
-        _onRfedLinkEstablished: async () => { calls.push("established"); },
-        _pullOpenedChannels: () => calls.push("channel-pull"),
-        _pullDistroMessages: () => calls.push("distro-pull"),
+        _onRfedLinkPush() {}, _onRfedLinkClosed() {}, _rfedCarrier: () => null, _sendDistroOutbox() {},
+        // The link is up only once the node accepts its hello (RFed.md §3.1).
+        _onRfedLinkEstablished: (key, link, hello) => { calls.push("hello accepted"); },
+        _rfedHelloAgain: async () => { calls.push("hello again"); return { ok: true }; },
         _fetchPropagatedMessages() {}, _redrivePropagationLink() {},
     };
     for (const signature of APP_METHODS) self[methodName(signature)] = compile(signature, env)(self);
@@ -368,7 +374,7 @@ test("the exchange's return is not swallowed by an attempt whose LINKREQUEST the
     assert.equal(self._rfedLinkPromises.has("link"), true);
     await tick(); await tick();
     assert.equal(node.linkRequests().length, 2, "exactly one: the return is one event");
-    assert.deepEqual(calls, [], "nothing is pulled before a link is up");
+    assert.deepEqual(calls, [], "nothing is asked before a link is up: no hello is said on a link that is not established");
 });
 
 const PROPAGATION_METHODS = [
@@ -598,7 +604,7 @@ test("only a report of the request's own packet, from every interface it went to
     assert.equal(link.pendingRequests[0].requestId.toString("hex"), Buffer.from(kept).toString("hex"));
 });
 
-test("app.js _rfedRequest: /rfed/subscribe fails at the 503 that loses its packet, not at its timeout", async (t) => {
+test("app.js _rfedRequest: /channel/subscribe fails at the 503 that loses its packet, not at its timeout", async (t) => {
     quiet(t);
     const clock = fakeTimers(t);
     const node = fakeNode(t);
@@ -607,12 +613,11 @@ test("app.js _rfedRequest: /rfed/subscribe fails at the 503 that loses its packe
     const rfedRequestTimeoutMs = fn("rfedRequestTimeoutMs", "link", {
         TRAFFIC_TIMEOUT_FACTOR: constValue("TRAFFIC_TIMEOUT_FACTOR"), RESPONSE_MAX_GRACE_MS: constValue("RESPONSE_MAX_GRACE_MS"),
     });
-    const self = { _rfedLinkAvailable: () => true, _ensureRfedLink: async () => link };
-    const rfedRequest = compile("async _rfedRequest(aspects, path, packedValue)", {
-        RFED_LINK_PATHS: constValue("RFED_LINK_PATHS"), rfedRequestTimeoutMs, Date, console,
-    })(self);
+    // The link that is up, its hello accepted (_rfedLinkFor).
+    const self = { _rfedLinkFor: async () => link };
+    const rfedRequest = compile("async _rfedRequest(path, packedValue)", { rfedRequestTimeoutMs, Date, console })(self);
 
-    const subscribing = outcome(rfedRequest(["channel"], "/rfed/subscribe", MsgPack.pack(null)));
+    const subscribing = outcome(rfedRequest(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(Buffer.alloc(16, 0x5a), false)));
     const carrying = await node.pending("exchange");
     assert.equal(requestsIn(carrying).length, 1, "the request went as one packet");
     const [budget] = clock.armed(rfedRequestTimeoutMs(link));

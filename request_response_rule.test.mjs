@@ -90,9 +90,9 @@ test("no response 5 s after delivery is said once; the response after it is said
 
 test("a request that fails before 5 s leaves no line: its own failure decided it", async () => {
     const { a, restore } = pair();
-    const timedOut = a.sendRequest("/rfed/pull", null, { timeoutMs: 3_000 });
+    const timedOut = a.sendRequest("/channel/pull", null, { timeoutMs: 3_000 });
     await assert.rejects(within(a.responseFor(timedOut), 30_000, "the timeout"), /no response within 3000 ms/);
-    const lost = a.sendRequest("/rfed/pull", Buffer.from([1]), { timeoutMs: 20_000 });
+    const lost = a.sendRequest("/channel/pull", Buffer.from([1]), { timeoutMs: 20_000 });
     const [receipt] = a.pendingRequests;
     a.requestPacketsLost(a.attachedInterface, new Set([receipt.packetHash]), "HTTP 503");
     await assert.rejects(a.responseFor(lost), /its packet was lost \(HTTP 503\)/);
@@ -160,13 +160,26 @@ test("responseWatch: false keeps no watch on the request: a caller that watches 
     restore();
 });
 
-test("both §1 lines carry their NEVER REMOVE comment, and a channel post's publish keeps only its own watch", async () => {
+test("both §1 lines carry their NEVER REMOVE comment, and a channel post's publish and a Distro Sync keep only their own watch", async () => {
     const link = await readFile(new URL("./lib/rns/link.js", import.meta.url), "utf8");
     const marked = link.match(/\/\/ NEVER REMOVE EVER — see DESIGN_PRINCIPLES\.md §1\n\s+Link\.requestLog\.error\?\.\(`\[§1\] VIOLATION/g) ?? [];
     assert.equal(marked.length, 2);
     assert.equal((link.match(/Link\.requestLog\.error/g) ?? []).length, 2, "every line of the watch is marked");
     const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
-    const publish = app.slice(app.indexOf("link.sendRequestPacked(CHANNEL_PUBLISH_PATH"), app.indexOf("link.responseFor(requestId).then("));
+    // Each request's options, up to where its answer is read (the first
+    // `link.responseFor(requestId).then(` after it).
+    const options = (marker) => {
+        const from = app.indexOf(marker);
+        assert.notEqual(from, -1, `${marker} is missing from app.js`);
+        const to = app.indexOf("link.responseFor(requestId).then(", from);
+        assert.notEqual(to, -1, `${marker}: its answer is not read`);
+        return app.slice(from, to);
+    };
+    const publish = options("link.sendRequestPacked(CHANNEL_PUBLISH_PATH");
     assert.match(publish, /onDelivered: \(\) => this\._channelPublishes\.left\(tracked\)/);
     assert.match(publish, /responseWatch: false/);
+    // /distro/sync (RFed.md §5.5): its §1 watch is the upload's own (lib/distro_upload.js).
+    const sync = options("link.sendRequestPacked(Rfed.PATH.DISTRO_SYNC");
+    assert.match(sync, /onDelivered: \(\) => this\._distroUploads\.left\(upload\)/);
+    assert.match(sync, /responseWatch: false/);
 });
