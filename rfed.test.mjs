@@ -123,6 +123,17 @@ test("answers are accepted or refused with their reason (rfed.rs answers_are_acc
     assert.equal(Rfed.describe(none), "no answer (the link closed)");
 });
 
+test("the answer to /backup names a link address or none (RFed.md §7.2; rfed_app.rs the_backup_request_says_nothing_and_its_answer_names_a_link_address_or_none)", () => {
+    const read = (b) => Rfed.readBackup(Rfed.decode(b));
+    assert.equal(Rfed.PATH.BACKUP, "/backup");
+    assert.deepEqual(Rfed.nothing(), bytes(0xc0), "its data is nil");
+    assert.deepEqual(read(pack([true, a(7)])), { ok: true, link: a(7).toString("hex") });
+    assert.deepEqual(read(pack([true, null])), { ok: true, link: null }, "nil: none to name");
+    assert.equal(read(pack([false, "no_hello"])).reason, "no_hello");
+    assert.equal(read(pack([true, Buffer.from([1, 2])])).kind, "unreadable", "two bytes are no link address");
+    assert.equal(read(pack([true])).kind, "unreadable", "true alone names nothing");
+});
+
 const helloAnswerBytes = () => pack([
     true,
     [[a(1), true]],

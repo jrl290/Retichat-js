@@ -167,6 +167,8 @@ function page({
         _distroPullInFlight: null,
         _registerDistroInFlight: null,
         _rfedHello: null, _rfedHelloRun: null, _rfedHelloParked: null, _rfedForgetting: null,
+        // The backup the home node names (rfed_backup_app.test.mjs): not this file's.
+        _askHomeForBackup: async () => {},
         _propLink: propLink ? { status: Link.ACTIVE, close() { this.status = Link.CLOSED; } } : null,
         _propLinkPromise: null,
         _exchangeIsDown: () => false,

@@ -74,13 +74,13 @@ const METHODS = [
     "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", "_distroAppData()",
     "async _forgetAtNode(why, pull = true)", "async _pullListedHere(hello)",
     // the backup
-    "_rfedNodeInUse()", "_backupNode(choose = false)", "_backupInUseAtStart()", "backupState()", "_tellBackupState()",
+    "_rfedNodeInUse()", "_backupNode()", "async _askHomeForBackup(why)", "_takeNamedBackup(entry)", "_backupInUseAtStart()", "backupState()", "_tellBackupState()",
     "_onNodeHeard(node, announce, event)", "_rfedOpening(link)", "_heardHomeOn(link)", "_backupActivated(node)",
     "_backupOver(why)", "_rfedRetarget(node, why, how = null)", "_usePropagationOf(rfedNode, why)",
     "async _backupBeforeRun(link)", "_backupBack(why)", "_probeHome(trigger)", "_backupInStep(why)",
     "async _runBackupInStep(why)", "async _bringBackupInStep(link, hello, own, backup)", "async _backupRefusedAt(link, backup)",
     "async _giveUpNode(node, why, { active, pull = true })", "async _forgetEverywhere(why)",
-    "async _backupSettingsChanged({ home, on, chosen })",
+    "async _backupSettingsChanged({ home, on, automatic = true, chosen })",
     "async _rfedVisit(node, { active, hello: sayHello = true, why }, body)",
     "async _rfedOn(link, path, packedValue, read = Rfed.readAccepted)", "async _pullWaitingOn(link, hello, node)",
 ];
@@ -117,7 +117,7 @@ function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro =
         nodes.set(name, {
             name, identity, hash: hex(identity.hash), up: true, takesBackups: true,
             registration: null, waiting: { channels: new Map(), distro: [] }, lxmfHeld: 0,
-            gate: {}, refuse: {},
+            gate: {}, refuse: {}, named: null,
         });
     }
     const byHash = (h) => [...nodes.values()].find((n) => n.hash === h);
@@ -178,6 +178,8 @@ function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro =
             case "/distro/announce": reg.distros.set(D, true); return [true];
             case "/distro/unregister": reg.distros.delete(hex(value)); return [true];
             case "/notify/unregister": reg.relays = reg.relays.filter(([w]) => w !== hex(value[0])); return [true];
+            // RFed.md §7.2: the node it names (`node.named`), by its link address; nil: none.
+            case "/backup": return [true, node.named ? Buffer.from(Rfed.linkAddress(nodes.get(node.named).hash), "hex") : null];
         }
         return [false, "invalid"];
     };
@@ -269,7 +271,7 @@ function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro =
         _backup: new BackupState({ get: storage.sGet, set: storage.sSet, now: () => clock.now }),
         _nodesHeard: new NodesHeard(),
         _rfedOpenings: new WeakMap(), _rfedVisits: new Set(), _backupRefused: new Set(),
-        _rfedUsing: null, _backupWanted: null, _rfedProbe: null, _backupBackRun: null,
+        _rfedUsing: null, _backupNamed: null, _backupAsking: false, _homeAnswered: false, _rfedProbe: null, _backupBackRun: null,
         _backupInStepRuns: null, _backupInStepWaits: null,
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
         _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
@@ -331,51 +333,82 @@ async function upAtHome(n, { hops = 0 } = {}) {
     assert.equal(n.self._rfedCarrier()?.node, n.home(), "the held link is up at home");
 }
 
-// ── The choice of the backup ────────────────────────────────────────────────
+// ── The backup node the home node names (RFed.md §7.3, item 25) ──────────
 
-test("the backup is chosen when first wanted: the nearest other node heard whose announce says backup, never home, and it is kept", async () => {
-    const n = network({ names: ["home", "b", "c", "d", "e"] });
-    n.hear("b", 3);
-    n.hear("d", 1, { backup: false });
-    n.hear("e", 1, { version: 2 });
-    n.hear("c", 2);
-    assert.equal(n.self._backup.auto, null, "heard, but not chosen until a backup is wanted");
-    await upAtHome(n);
-    assert.equal(n.self._backup.auto, n.node("c").hash,
-        "after the run that follows home's hello: c, the fewest hops among the other nodes of version 3 that take backups");
-    assert.deepEqual(n.at("c").slice(0, 2), ["link", "/hello [false, nil]"], "and brought in step with a silent hello");
-    assert.deepEqual(n.at("b"), [], "nothing at the others");
-    n.hear("b", 0);
-    n.clock.now += 25 * HOUR;
-    await n.self._backupInStep("a day later");
-    assert.equal(n.self._backup.auto, n.node("c").hash, "kept, though a nearer one is heard since");
-    assert.ok(n.events.some(([kind, d]) => kind === "rfed-backup-chosen" && d.node === n.node("c").hash.slice(0, 8)));
-});
-
-test("never home: when home is the only node heard that takes backups, none is chosen, and the first other one heard is", async () => {
-    const n = network({ names: ["home", "b"] });
-    await upAtHome(n);
-    assert.equal(n.self._backup.auto, null, "home is never the backup");
-    assert.deepEqual(n.self._backupWanted, { why: "after the run that follows a hello at home", over: false }, "a backup is wanted");
-    n.hear("b", 4);
-    await settle();
-    assert.equal(n.self._backup.auto, n.node("b").hash, "the first announce of a node that takes backups makes the choice");
-    assert.deepEqual(n.at("b").slice(0, 2), ["link", "/hello [false, nil]"], "and what wanted it goes on: the backup brought in step");
-});
-
-test("no_backup: the node is given up (/forget on the same link), the automatic choice let go, and another chosen; not that one again in this connection", async () => {
+test("the backup is the node the home node names at the first hello it accepts on a connection (/backup): taken, brought in step, kept", async () => {
     const n = network({ names: ["home", "b", "c"] });
+    n.node("home").named = "c";
     n.hear("b", 1);
     n.hear("c", 2);
+    assert.equal(n.self._backup.auto, null, "heard, but none named until home is asked");
+    await upAtHome(n);
+    await settle();
+    assert.deepEqual(n.at("home").filter((w) => w === "/backup"), ["/backup"], "home asked, after the hello it accepted");
+    assert.equal(n.self._backup.auto, n.node("c").hash, "the node it named is the backup, kept");
+    assert.deepEqual(n.at("c").slice(0, 2), ["link", "/hello [false, nil]"], "and brought in step with a silent hello");
+    assert.deepEqual(n.at("b"), [], "nothing at the others, nearer as they are");
+    assert.ok(n.events.some(([kind, d]) => kind === "rfed-backup-chosen" && d.node === n.node("c").hash.slice(0, 8)));
+    await n.self._rfedHelloAgain(n.self._rfedCarrier(), "another hello on the same connection");
+    await settle();
+    assert.deepEqual(n.at("home").filter((w) => w === "/backup"), ["/backup"], "asked once on a connection");
+});
+
+test("a node the home node names before its announce is heard: its path is asked for, and its announce makes it the backup", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.node("home").named = "b";
+    await upAtHome(n);
+    await settle();
+    assert.equal(n.self._backup.auto, null, "not the backup before its announce is heard");
+    assert.ok(n.pathRequests.includes("b"), "its rfed.link's path asked for");
+    n.hear("b", 4);
+    await settle();
+    assert.equal(n.self._backup.auto, n.node("b").hash, "its announce makes it the backup");
+    assert.deepEqual(n.at("b").slice(0, 2), ["link", "/hello [false, nil]"], "brought in step");
+});
+
+test("the node named is taken only when it is of version 3, takes backups and is not home; none named leaves none; off, home is not asked", async () => {
+    const cases = [
+        [(n) => { n.node("home").named = "b"; n.hear("b", 1, { version: 2 }); }, "a node of another version"],
+        [(n) => { n.node("home").named = "b"; n.hear("b", 1, { backup: false }); }, "a node whose announce says no backup"],
+        [(n) => { n.node("home").named = "home"; }, "home itself"],
+    ];
+    for (const [set, why] of cases) {
+        const n = network({ names: ["home", "b"] });
+        set(n);
+        await upAtHome(n);
+        await settle();
+        assert.equal(n.self._backup.auto, null, `${why} is not taken`);
+        assert.deepEqual(n.at("b").filter((w) => w.startsWith("/hello")), [], `${why}: nothing said at b`);
+    }
+    const none = network({ names: ["home", "b"] });
+    await upAtHome(none);
+    await settle();
+    assert.deepEqual(none.at("home").filter((w) => w === "/backup"), ["/backup"]);
+    assert.equal(none.self._backup.auto, null, "home names none: none, until the next connection asks again");
+    assert.ok(none.events.some(([kind, d]) => kind === "rfed-backup-named" && d.node === null));
+    for (const off of [(b) => b.setOn(false), (b) => b.setAutomatic(false)]) {
+        const m = network({ names: ["home", "b"] });
+        m.node("home").named = "b";
+        off(m.self._backup);
+        await upAtHome(m);
+        await settle();
+        assert.deepEqual(m.at("home").filter((w) => w === "/backup"), [], "backup or the automatic choice off: home is not asked");
+    }
+});
+
+test("no_backup: the node named is given up (/forget on the same link) and let go; not taken again in this connection", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.node("home").named = "b";
+    n.hear("b", 1);
     n.node("b").takesBackups = false;
     await upAtHome(n);
+    await settle();
     assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]", "/forget", "closed"],
         "its silent hello refused no_backup (RFed.md §7.1): /forget, which a node takes before any hello is accepted (§3.1), then the link closed");
-    assert.equal(n.self._backup.auto, n.node("c").hash, "let go, and the next one chosen at once");
-    assert.deepEqual(n.at("c").slice(0, 2), ["link", "/hello [false, nil]"]);
-    assert.ok(n.self._backupRefused.has(n.node("b").hash), "not chosen again in this connection");
+    assert.equal(n.self._backup.auto, null, "let go");
+    assert.ok(n.self._backupRefused.has(n.node("b").hash), "not taken again in this connection");
     assert.ok(n.events.some(([kind]) => kind === "rfed-backup-refused"));
-    // Its announce saying it takes backups again lets it be chosen again.
+    // Its announce saying it takes backups again lets it be named again.
     n.hear("b", 1, { backup: true });
     assert.equal(n.self._backupRefused.has(n.node("b").hash), false);
 });
@@ -384,6 +417,7 @@ test("no_backup: the node is given up (/forget on the same link), the automatic 
 
 test("in step: a link of its own to the backup, a silent hello, the same differences as at home, nothing pulled, the link closed", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa", "ab"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     // What the backup holds: a channel this device left, and what waits there.
@@ -424,6 +458,7 @@ test("in step: a link of its own to the backup, a silent hello, the same differe
 
 test("in step, one run at a time: a change during a run asks one more after it, and the asks meanwhile are that one", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     const held = gate();
@@ -448,6 +483,7 @@ test("in step, one run at a time: a change during a run asks one more after it, 
 
 test("in step waits for the backup's announce when it is not heard yet: its announce is the event, and the network is asked for it", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     await upAtHome(n);
     assert.deepEqual(n.at("b"), [], "no key, no version 3 heard: no link");
@@ -460,6 +496,7 @@ test("in step waits for the backup's announce when it is not heard yet: its anno
 
 test("no in step while the backup is the node in use: what changes goes to it then as to home", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.self._backup.setActivated(n.node("b").hash);
     n.self._rfedUsing = n.node("b").hash;
@@ -475,6 +512,7 @@ test("no in step while the backup is the node in use: what changes goes to it th
 
 test("over: home's link cannot be made, so the held link goes to the backup with an active hello and since, the seconds since home was last heard", async () => {
     const n = network({ names: ["home", "b"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     await upAtHome(n);
@@ -503,6 +541,7 @@ test("over: home's link cannot be made, so the held link goes to the backup with
 
 test("over while a link of its own to the backup is open (in step): it is let go first, so the held link is the device's one link there", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     const held = gate();
@@ -523,6 +562,7 @@ test("over while a link of its own to the backup is open (in step): it is let go
 
 test("over: since is nil when home was never heard, and a backup activated already says nil again", async () => {
     const n = network({ names: ["home", "b"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     n.home().up = false;
@@ -534,6 +574,7 @@ test("over: since is nil when home was never heard, and a backup activated alrea
 
 test("a refused hello at home is an answer, not a home that is down: no switch over", async () => {
     const n = network({ names: ["home", "b"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     n.home().refuse["/hello"] = "invalid";
@@ -547,6 +588,7 @@ test("a refused hello at home is an answer, not a home that is down: no switch o
 
 test("an attempt this device's own exchange lost says nothing of home: no switch over", async () => {
     const n = network({ names: ["home", "b"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     n.home().up = false;
@@ -566,6 +608,7 @@ test("an attempt this device's own exchange lost says nothing of home: no switch
 
 test("home and the backup both down: one attempt at each, then nothing until the next event (no attempt follows a failure)", async () => {
     const n = network({ names: ["home", "b"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     n.home().up = false;
@@ -583,6 +626,7 @@ test("home and the backup both down: one attempt at each, then nothing until the
 
 /** A page whose held link is up at the backup b, activated there. */
 async function upAtBackup(n) {
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.self._backup.setActivated(n.node("b").hash);
     n.self._rfedUsing = n.self._backupInUseAtStart();
@@ -621,6 +665,7 @@ test("back: at the first hello home accepts, the backup gets a silent hello on i
 
 test("back with the held link at the backup down: a link of its own to the backup for the silent hello and the pull", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.self._backup.setActivated(n.node("b").hash);
     n.hear("b", 1);
@@ -652,6 +697,7 @@ test("a page resume while the backup is in use links home again; home still down
 
 test("giving up the backup (switched off): a hello there as it was, what waits pulled, then /forget; also when the hello is refused", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     await upAtHome(n);
@@ -666,6 +712,7 @@ test("giving up the backup (switched off): a hello there as it was, what waits p
 
     // A node that refuses the hello is told to forget all the same.
     const m = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    m.self._backup.setAutomatic(false);
     m.self._backup.setChosen(m.node("b").hash);
     m.hear("b", 1);
     await upAtHome(m);
@@ -686,6 +733,7 @@ test("giving up the backup while it is the node in use: the held link goes home,
 
 test("the identity removed: /forget at home and at the backup, in place of a hello there, nothing pulled", async () => {
     const n = network({ names: ["home", "b"], channels: ["aa"] });
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.hear("b", 1);
     await upAtHome(n);
@@ -714,11 +762,12 @@ test("home given up while the backup is in use: home gets a link of its own, an 
 
 // ── Settings ────────────────────────────────────────────────────────────────
 
-test("Settings: the backup's switch and node; a field that is no node's hash, or is the RFed node, is refused and nothing is saved; a change is kept after the node given up is told", async () => {
+test("Settings: the backup's switch, Automatic backup node and the node; with automatic off a field that is no node's hash, or is the RFed node, is refused and nothing is saved; a change is kept after the node given up is told", async () => {
     const make = (fields) => {
         const n = network({ names: ["home", "b"], distro: false, channels: [] });
         const elements = {
             "cfg-backup-on": { checked: fields.on },
+            "cfg-backup-auto": { checked: fields.automatic ?? false },
             "cfg-backup-node": { value: fields.node },
             "cfg-backup-refusal": { textContent: "" },
         };
@@ -746,35 +795,42 @@ test("Settings: the backup's switch and node; a field that is no node's hash, or
     }
     const s = make({ on: false, node: ` ${"cc".repeat(16).toUpperCase()} ` });
     await s.save();
-    assert.deepEqual(s.calls, [["backup", { home: s.n.home().hash, on: false, chosen: "cc".repeat(16) }], "reconnect() for the saved settings"],
+    assert.deepEqual(s.calls, [["backup", { home: s.n.home().hash, on: false, automatic: false, chosen: "cc".repeat(16) }], "reconnect() for the saved settings"],
         "the backup's change goes first (its node given up is told), then the reconnect");
-    const automatic = make({ on: true, node: "" });
+    const automatic = make({ on: true, automatic: true, node: "not a node" });
     await automatic.save();
-    assert.deepEqual(automatic.calls[0], ["backup", { home: automatic.n.home().hash, on: true, chosen: null }], "empty: automatic");
+    assert.deepEqual(automatic.calls[0], ["backup", { home: automatic.n.home().hash, on: true, automatic: true, chosen: null }],
+        "automatic: the field, not shown, is not looked at");
 });
 
-test("Settings shows the switch, the field with the automatic choice, and while the backup is in use, which node serves the device", () => {
+test("Settings shows the switch, Automatic backup node with the node named, the field with it off, and while the backup is in use, which node serves the device", () => {
     const modal = methodBody("_renderSettingsModal()");
     assert.match(modal, /h\("span", \{ className: "row-label" \}, "Backup node"\)/);
     assert.match(modal, /h\("input", \{ id: "cfg-backup-on", type: "checkbox", checked: backup\.on \}\)/, "on by default (BackupState)");
+    assert.match(modal, /h\("span", \{ className: "row-label" \}, "Automatic backup node"\)/);
+    assert.match(modal, /h\("input", \{ id: "cfg-backup-auto", type: "checkbox", checked: backup\.automatic,/, "on by default (BackupState)");
+    assert.match(modal, /h\("div", \{ className: "field-hint", id: "cfg-backup-named", hidden: !backup\.automatic \}/, "the node named, while automatic");
+    assert.match(modal, /h\("div", \{ className: "settings-field", id: "cfg-backup-node-field", hidden: backup\.automatic \}/, "the field, with automatic off");
     assert.match(modal, /h\("label", \{ htmlFor: "cfg-backup-node" \}, "Backup RFed node"\)/);
-    assert.match(modal, /placeholder: backup\.auto \? `\$\{backup\.auto\} \(chosen automatically\)` : "Chosen automatically"/, "empty: automatic, shown with the node chosen");
     assert.match(modal, /backup\.using\s*\? h\("div", \{ className: "field-hint", id: "cfg-backup-in-use" \}/, "a line while the backup is in use");
     const n = network({ names: ["home", "b"] });
-    assert.deepEqual(n.self.backupState(), { on: true, chosen: null, auto: null, node: null, using: null });
+    assert.deepEqual(n.self.backupState(), { on: true, automatic: true, chosen: null, auto: null, node: null, using: null });
     n.self._backup.setAuto(n.node("b").hash);
     n.self._rfedUsing = n.node("b").hash;
-    assert.deepEqual(n.self.backupState(), { on: true, chosen: null, auto: n.node("b").hash, node: n.node("b").hash, using: n.node("b").hash });
+    assert.deepEqual(n.self.backupState(), { on: true, automatic: true, chosen: null, auto: n.node("b").hash, node: n.node("b").hash, using: n.node("b").hash });
 });
 
 test("a start keeps the backup in use while it is activated, and only when it is still this device's backup", () => {
     const n = network({ names: ["home", "b", "c"] });
     assert.equal(n.self._backupInUseAtStart(), null, "nothing activated: home");
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.self._backup.setActivated(n.node("b").hash);
     assert.equal(n.self._backupInUseAtStart(), n.node("b").hash);
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("c").hash);
     assert.equal(n.self._backupInUseAtStart(), null, "activated at a node that is no longer the backup: home");
+    n.self._backup.setAutomatic(false);
     n.self._backup.setChosen(n.node("b").hash);
     n.self._backup.setOn(false);
     assert.equal(n.self._backupInUseAtStart(), null, "backup off: home");

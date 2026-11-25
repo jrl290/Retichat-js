@@ -44,20 +44,26 @@ test("backup is on by default, and a switch the user turns off stays off across 
     assert.equal(again.on, true);
 });
 
-test("the backup node is the user's choice, else the automatic one; never the home node; none while backup is off", () => {
+test("the backup node: with Automatic backup node on, the node home named; with it off, the user's choice; never home; none while backup is off", () => {
     const { backup } = state();
-    assert.equal(backup.node(HOME), null, "nothing chosen yet");
+    assert.equal(backup.automatic, true, "Automatic backup node is on by default (RFed.md §7.3, item 25)");
+    assert.equal(backup.node(HOME), null, "none named yet");
     backup.setAuto(B);
-    assert.equal(backup.node(HOME), B, "the automatic choice");
+    assert.equal(backup.node(HOME), B, "the node home named");
     backup.setChosen(C.toUpperCase());
     assert.equal(backup.chosen, C, "a node's identity hash, kept lowercase");
-    assert.equal(backup.node(HOME), C, "the user's choice comes first");
+    assert.equal(backup.node(HOME), B, "automatic: the user's choice waits until automatic is off");
+    backup.setAutomatic(false);
+    assert.equal(backup.automatic, false);
+    assert.equal(backup.node(HOME), C, "automatic off: the user's choice");
     assert.equal(backup.node(C), null, "never the home node");
     backup.setChosen(null);
-    assert.equal(backup.node(HOME), B, "empty: the automatic one again");
+    assert.equal(backup.node(HOME), null, "automatic off and nothing entered: none");
+    backup.setAutomatic(true);
+    assert.equal(backup.node(HOME), B, "automatic again: the node home named");
     backup.setOn(false);
     assert.equal(backup.node(HOME), null, "none while backup is off");
-    assert.equal(backup.auto, B, "the automatic choice is kept until the user changes it or the node answers no_backup");
+    assert.equal(backup.auto, B, "the node named is kept until the user changes home or the backup, or it answers no_backup");
     backup.setChosen("not a node");
     assert.equal(backup.chosen, null);
 });
@@ -122,28 +128,19 @@ test("the backup's key and the Distro's announce there are kept for that node on
     assert.match(backup.distroAnnounceDue(B, D, "aa", HOUR), /a day or more/);
 });
 
-// ── The automatic choice ───────────────────────────────────────────────────
+// ── The nodes heard ────────────────────────────────────────────────────────
 
-test("the automatic choice: the nodes heard whose announce says version 3 and backup, never home, the fewest hops, then the first heard", () => {
+test("the nodes heard: one is found by what its entry says (the node at a link address home named)", () => {
     const heard = new NodesHeard();
-    assert.equal(heard.choose(HOME), null, "none heard: none (the first such announce makes it)");
-    heard.hear(HOME, { ...usable("home"), hops: 0 });
-    assert.equal(heard.choose(HOME), null, "never the home node, however near");
+    assert.equal(heard.find(() => true), null, "none heard: none");
     heard.hear(B, { ...usable("b"), hops: 3 });
-    heard.hear(C, { ...usable("c"), hops: 2 });
-    heard.hear(D, { ...usable("d", false), hops: 1 });
-    heard.hear("ee".repeat(16), { announce: { name: "old", cost: null, version: 2, backup: false }, usable: false, hops: 1 });
-    assert.equal(heard.choose(HOME).node, C, "the fewest hops among those that take backups");
-    heard.hear("11".repeat(16), { ...usable("same hops, heard later"), hops: 2 });
-    assert.equal(heard.choose(HOME).node, C, "at the same hops, the first heard");
-    heard.hear("22".repeat(16), { ...usable("no path held"), hops: null });
-    assert.equal(heard.choose(HOME).node, C, "a node whose hops are not known counts after every node whose are");
-    assert.equal(heard.choose(HOME, [C]).node, "11".repeat(16), "one refused no_backup in this connection is left out");
     heard.hear(C, { ...usable("c", false), hops: 2 });
-    assert.equal(heard.choose(HOME).node, "11".repeat(16), "a node whose announce now says no backup is left out");
-    assert.equal(heard.get(C).first, 2, "heard again, it keeps its place in the order (third heard)");
+    assert.equal(heard.find((entry) => entry.node === C).backup, false, "its announce as heard");
+    assert.equal(heard.find((entry) => entry.node === "ee".repeat(16)), null);
+    heard.hear(C, { ...usable("c"), hops: 2 });
+    assert.equal(heard.get(C).first, 1, "heard again, it keeps its place in the order");
     heard.clear();
-    assert.equal(heard.choose(HOME), null, "a new connection hears again");
+    assert.equal(heard.find(() => true), null, "a new connection hears again");
 });
 
 test("a node heard keeps its key and the announce it last gave, for a link to it", () => {
@@ -203,8 +200,8 @@ test("home is down when its link never came up or closed before its hello was an
 
 // ── The Settings field ─────────────────────────────────────────────────────
 
-test("the Backup RFed node field: empty is automatic; a node's identity hash otherwise, and not the RFed node", () => {
-    assert.equal(backupFieldRefusal("", HOME), null, "empty: chosen automatically");
+test("the Backup RFed node field: empty is none; a node's identity hash otherwise, and not the RFed node", () => {
+    assert.equal(backupFieldRefusal("", HOME), null, "empty: no backup node");
     assert.equal(backupFieldRefusal("  ", HOME), null);
     assert.equal(backupFieldRefusal(B, HOME), null);
     assert.equal(backupFieldRefusal(B.toUpperCase(), HOME), null, "hex in any case");

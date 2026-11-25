@@ -399,6 +399,8 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         _rfedHello: null,
         _rfedHelloRun: null,
         _rfedHelloParked: null,
+        // The backup the home node names (rfed_backup_app.test.mjs): not this file's.
+        _askHomeForBackup: async () => {},
         _rfedHelloAgainInFlight: null,
         _rfedForgetting: null,
         _distroUploads: new DistroUploads(),

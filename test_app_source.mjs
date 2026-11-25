@@ -115,11 +115,13 @@ export function messageHandler(env) {
  * that has none in use: home is the node in use (as _rfedNodeInUse reads it
  * with no backup in use), no link of its own is open, no node has been
  * heard, the held link's opening says [true, nil] and means nothing for a
- * backup, and nothing runs before or after a hello's run. Spread into the
- * stub of a test of the held link's methods that has no backup.
+ * backup, nothing runs before or after a hello's run, and home is not
+ * asked for a backup node. Spread into the stub of a test of the held
+ * link's methods that has no backup.
  */
 export function withoutBackup() {
     return {
+        async _askHomeForBackup() {},
         _rfedUsing: null,
         _rfedOpenings: new WeakMap(),
         _rfedVisits: new Set(),

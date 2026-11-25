@@ -215,9 +215,10 @@ const RESPONSE_MAX_GRACE_MS = 10_000;
 // ── Backup (RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7, stage 7) ──
 //
 // Besides its home node (Settings' RFed node) the device registers at a
-// backup node: the user's choice, or else the nearest other node heard
-// whose announce says it takes backups (lib/rfed_backup.js NodesHeard). It
-// is kept in step there with a silent hello, which queues and sends the
+// backup node: with "Automatic backup node" on (the default), the node the
+// home node names when asked (/backup, RFed.md §7.2, item 25), at the first
+// hello it accepts on a connection (_askHomeForBackup); with it off, the
+// user's choice. It is kept in step there with a silent hello, which queues and sends the
 // device nothing (_backupInStep). When the link to home cannot be made the
 // held link goes to the backup with an active hello and `since`, and the
 // backup is the node in use (_rfedNodeInUse: posts, Distro Sync,
@@ -2581,8 +2582,8 @@ const RnsClient = {
     // activated (_rfedNodeInUse); null while it goes to the home node.
     _rfedUsing: null,
     // The nodes whose rfed.link announce this connection heard
-    // (NodesHeard): the automatic choice of a backup, and the key of a node
-    // a link of its own goes to (_rfedVisit).
+    // (NodesHeard): the node the home node names as the backup, and the key
+    // of a node a link of its own goes to (_rfedVisit).
     _nodesHeard: new NodesHeard(),
     // The hello each rfed.link says (_rfedOpening, _sayHello): link →
     // { node, active, sinceFrom }: `since` with the hello that activates the
@@ -2595,10 +2596,13 @@ const RnsClient = {
     // (§7.1): not chosen again, nor linked as backup, until one says in its
     // announce that it takes backups.
     _backupRefused: new Set(),
-    // Why a backup was wanted while none was known and none heard: the
-    // first announce of a node that takes backups makes the choice and
-    // goes on with it (_onNodeHeard). Null otherwise.
-    _backupWanted: null,
+    // The link address the home node named as the backup (/backup,
+    // _askHomeForBackup), while its announce is awaited (_onNodeHeard); null
+    // otherwise. One /backup at a time (_backupAsking), and home is asked at
+    // the first hello it accepts on a connection (_homeAnswered).
+    _backupNamed: null,
+    _backupAsking: false,
+    _homeAnswered: false,
     // The link to home made while the backup is in use (_probeHome), and
     // the switch back (_backupBack), each while it runs.
     _rfedProbe: null,
@@ -8587,6 +8591,12 @@ const RnsClient = {
             console.log(`[retichat] RFed hello accepted while this device tells the node to forget it (${this._rfedForgetting}): nothing follows it`);
             return;
         }
+        // RFed.md §7.3 (item 25): the first hello home accepts on a
+        // connection asks it for a backup node, when one is wanted.
+        if (!this._rfedUsing && !this._homeAnswered) {
+            this._homeAnswered = true;
+            this._askHomeForBackup("the first hello home accepted").catch((e) => console.warn(`[retichat] 🛟 /backup: ${e.message}`));
+        }
         if (this._rfedHelloRun) {
             const parked = this._rfedHelloParked;
             this._rfedHelloParked = { link, hello, comingUp: comingUp || !!parked?.comingUp };
@@ -9069,27 +9079,91 @@ const RnsClient = {
     },
 
     /**
-     * This device's backup node (the plan's §7): the user's choice, else the
-     * automatic one; never home; none (null) while backup is off. With
-     * `choose`, a backup is wanted now: with neither choice made, the
-     * automatic one is made among the nodes heard in this connection
-     * (NodesHeard.choose: version 3, takes backups, not home, the fewest
-     * hops, then the first heard) and kept (BackupState.setAuto) until the
-     * user changes it or it answers `no_backup`. With none heard, null: the
-     * first such announce makes it (_onNodeHeard).
+     * This device's backup node (RFed.md §7.3): with "Automatic backup node"
+     * on (the default), the node the home node named (_askHomeForBackup),
+     * kept (BackupState.auto) until the user changes the home node or the
+     * backup, or it answers `no_backup`; with it off, the user's choice;
+     * never home; none (null) while backup is off or none is named yet.
      */
-    _backupNode(choose = false) {
+    _backupNode() {
+        return this._backup.node(this._cfg?.rfedNodeHash ?? "");
+    },
+
+    /**
+     * Ask the home node which node to use as the backup (`/backup`, RFed.md
+     * §7.2, §7.3, item 25; James, 2026-11-25: "Have the phone query the RFed
+     * node for a backup node", which the standard reads for every device),
+     * when backup and "Automatic backup node" are on, no node is named and
+     * home is the node in use: at the first hello home accepts on a
+     * connection (_takeHello); a change in Settings reconnects. One request
+     * at a time; after one that names none or fails, home is asked again at
+     * the next connection. The answer names a link address: the node is
+     * taken (_takeNamedBackup) once its announce is heard, at once when it
+     * was, else when the path request asked here brings it (_onNodeHeard).
+     */
+    async _askHomeForBackup(why) {
+        if (!this._backup.on || !this._backup.automatic || this._backup.auto || this._rfedUsing || this._backupAsking) return;
         const home = this._cfg?.rfedNodeHash ?? "";
-        const node = this._backup.node(home);
-        if (node || !choose || !this._backup.on || this._backup.chosen) return node;
-        const picked = this._nodesHeard.choose(home, [...this._backupRefused]);
-        if (!picked) return null;
-        this._backup.setAuto(picked.node);
-        if (picked.key) this._backup.setPublicKey(picked.node, picked.key);
-        console.log(`[retichat] 🛟 Backup node chosen: "${picked.name}" ${picked.node.slice(0,8)}, ${picked.hops ?? "?"} hop(s) away, the nearest other node heard that takes backups (RFed.md §7.3)`);
-        Harness.event("rfed-backup-chosen", { node: picked.node.slice(0, 8), hops: picked.hops });
+        if (!home) return;
+        this._backupAsking = true;
+        let read;
+        try {
+            read = Rfed.readBackup(await this._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()));
+        } catch (e) {
+            read = Rfed.unanswered(e.message);
+        } finally {
+            this._backupAsking = false;
+        }
+        if (home !== this._cfg?.rfedNodeHash) return;
+        if (!read.ok) {
+            this._rfedRefusalClosesLink(read, Rfed.PATH.BACKUP);
+            console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} named no backup node (${Rfed.describe(read)}; ${why}): it is asked again at the next connection`);
+            return;
+        }
+        if (!read.link) {
+            console.log(`[retichat] 🛟 The home node ${home.slice(0,8)} has no node to name as the backup (${why}): it is asked again at the next connection`);
+            Harness.event("rfed-backup-named", { node: null });
+            return;
+        }
+        this._backupNamed = read.link;
+        const heard = this._nodesHeard.find((entry) => Rfed.linkAddress(entry.node) === read.link);
+        if (heard) {
+            this._takeNamedBackup(heard);
+            return;
+        }
+        try {
+            this._rns.transport.requestPath(read.link);
+            console.log(`[retichat] 🛟 The home node ${home.slice(0,8)} named the backup node at rfed.link ${read.link.slice(0,12)}...: its announce is asked for`);
+        } catch (e) {
+            console.warn(`[retichat] Path request for the named backup node's rfed.link failed: ${e.message}`);
+        }
+    },
+
+    /**
+     * The node the home node named, its announce heard (a NodesHeard
+     * entry): the backup from now on (BackupState.setAuto) when it is of
+     * version 3, takes backups, is not home and did not answer `no_backup`
+     * on this connection; then brought in step.
+     */
+    _takeNamedBackup(entry) {
+        this._backupNamed = null;
+        const home = this._cfg?.rfedNodeHash ?? "";
+        const refusal = !entry.usable ? `it is of version ${entry.announce?.version}`
+            : !entry.backup ? "its announce says it takes no backups"
+            : entry.node === home ? "it is the home node"
+            : this._backupRefused.has(entry.node) ? "it answered no_backup on this connection"
+            : null;
+        if (refusal) {
+            console.warn(`[retichat] 🛟 The node the home node named, ${entry.node.slice(0,8)}, is not the backup: ${refusal}`);
+            return;
+        }
+        if (!this._backup.on || !this._backup.automatic || this._backup.auto) return;
+        this._backup.setAuto(entry.node);
+        if (entry.key) this._backup.setPublicKey(entry.node, entry.key);
+        console.log(`[retichat] 🛟 Backup node named by the home node: "${entry.name}" ${entry.node.slice(0,8)}, ${entry.hops ?? "?"} hop(s) away (RFed.md §7.3)`);
+        Harness.event("rfed-backup-chosen", { node: entry.node.slice(0, 8), hops: entry.hops });
         this._tellBackupState();
-        return picked.node;
+        this._backupInStep("the home node named the backup node");
     },
 
     /** The backup node in use at a start (connect; RFed.md §7.3, the plan's
@@ -9104,13 +9178,14 @@ const RnsClient = {
         return activated;
     },
 
-    /** What the page shows of the backup (App's Settings): backup on, the
-     *  user's backup node or the automatic one, and the node in use when it
-     *  is the backup. */
+    /** What the page shows of the backup (App's Settings): backup on,
+     *  "Automatic backup node", the node home named and the user's backup
+     *  node, and the node in use when it is the backup. */
     backupState() {
         const home = this._cfg?.rfedNodeHash ?? "";
         return {
             on: this._backup.on,
+            automatic: this._backup.automatic,
             chosen: this._backup.chosen,
             auto: this._backup.auto,
             node: this._backup.node(home),
@@ -9126,15 +9201,14 @@ const RnsClient = {
 
     /**
      * An RFed node's rfed.link announce, any node's (RFed.md §2, §7.3): kept
-     * (NodesHeard) with its hops and key, for the automatic choice of a
-     * backup and for the links to a node beside the held link. The home
+     * (NodesHeard) with its hops and key, for the node the home node names
+     * as the backup and for the links to a node beside the held link. The home
      * node's key is kept as always (_catchRfedNodeAnnounce), and while the
      * backup is in use its announce links home again (_probeHome). The
      * backup node's key is kept across restarts (BackupState.publicKey), and
-     * what waited for its announce goes on: the backup brought in step. A
-     * node's announce that says it takes backups is, when a backup was
-     * wanted and none was known, the event that makes the automatic choice
-     * and goes on with what wanted it (the plan's §7).
+     * what waited for its announce goes on: the backup brought in step. The
+     * announce of the node the home node named, while it is awaited, makes
+     * it the backup (_takeNamedBackup).
      */
     _onNodeHeard(node, announce, event) {
         const usable = Rfed.nodeUsable(announce);
@@ -9149,6 +9223,9 @@ const RnsClient = {
             if (this._rfedUsing) this._probeHome("the home node announced");
             return;
         }
+        if (this._backupNamed && Rfed.linkAddress(node) === this._backupNamed && !this._backupNode()) {
+            this._takeNamedBackup(this._nodesHeard.get(node));
+        }
         if (!usable) return;
         if (!known) console.log(`[retichat] 🛟 RFed node "${announce.name}" ${node.slice(0,8)} heard, ${event.hops ?? "?"} hop(s) away${announce.backup ? ", takes backups" : ""}`);
         const backup = this._backupNode();
@@ -9158,14 +9235,6 @@ const RnsClient = {
             this._backupInStepWaits = null;
             if (waits) this._backupInStep(`${waits}; its announce heard`);
             return;
-        }
-        if (!backup && this._backupWanted && announce.backup && this._backupNode(true)) {
-            const wanted = this._backupWanted;
-            this._backupWanted = null;
-            // Home down meanwhile: the switch over; in step otherwise (it
-            // looks for itself whether the backup is in use by then).
-            if (wanted.over) this._backupOver(wanted.why);
-            this._backupInStep(wanted.why);
         }
     },
 
@@ -9244,19 +9313,17 @@ const RnsClient = {
      * hello and `since`, the seconds since this device last heard from home
      * (nil when the backup is activated already); once the backup accepts
      * it, it is recorded activated, and the whole run after a hello follows
-     * there. With no backup known while backup is on, the first node heard
-     * that takes backups is chosen and the switch made then (_onNodeHeard).
-     * Nothing while home came back meanwhile, or another attempt at it runs.
+     * there. With no backup known, nothing: the home node names one at the
+     * first hello it accepts (_askHomeForBackup). Nothing while home came
+     * back meanwhile, or another attempt at it runs.
      */
     _backupOver(why) {
         if (!this._rns || !ActiveTab.held || this._rfedForgetting || this._rfedUsing) return;
         if (this._rfedCarrier() || this._rfedLinkPromises.has("link")) return;
         const home = this._cfg.rfedNodeHash;
-        const backup = this._backupNode(true);
+        const backup = this._backupNode();
         if (!backup) {
-            const choosing = this._backup.on && !this._backup.chosen;
-            if (choosing) this._backupWanted = { why: `home is down: ${why}`, over: true };
-            console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}), and no backup node is known${choosing ? ": the first node heard that takes backups is chosen" : this._backup.on ? "" : " (backup is off)"}`);
+            console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}), and no backup node is known${this._backup.on ? "" : " (backup is off)"}`);
             return;
         }
         const heard = this._nodesHeard.get(backup);
@@ -9498,14 +9565,8 @@ const RnsClient = {
     async _runBackupInStep(why) {
         if (!this._rns || !ActiveTab.held || this._rfedForgetting || !this._cfg?.rfedNodeHash) return;
         if (this._rfedUsing || this._backup.activated) return;
-        const backup = this._backupNode(true);
-        if (!backup) {
-            if (this._backup.on && !this._backup.chosen && !this._backupWanted) {
-                console.log(`[retichat] 🛟 A backup node is wanted (${why}), and none that takes backups is heard yet: the first one heard is chosen`);
-                this._backupWanted = { why, over: false };
-            }
-            return;
-        }
+        const backup = this._backupNode();
+        if (!backup) return;
         if (this._backupRefused.has(backup)) return;
         const own = this._rfedOwn();
         const due = this._backup.inStepDue(backup, own);
@@ -9611,11 +9672,11 @@ const RnsClient = {
      * The backup `backup` refused the silent hello on `link` with
      * `no_backup` (RFed.md §7.1: its settings say backup = no). It is given
      * up (the plan's §7): `/forget` on the same link, which a node takes
-     * before any hello is accepted (§3.1 item 5); the automatic choice is
-     * let go, and the node is not chosen again in this connection unless
-     * its announce says it takes backups; a node the user chose stays
-     * theirs, unused. Another one is chosen at the next chance (asked now:
-     * the refusal is the event).
+     * before any hello is accepted (§3.1 item 5); the node the home node
+     * named is let go, and the node is not taken again in this connection
+     * unless its announce says it takes backups; a node the user chose
+     * stays theirs, unused. The home node is asked for another at the next
+     * connection (RFed.md §7.3).
      */
     async _backupRefusedAt(link, backup) {
         console.warn(`[retichat] 🛟 The backup node ${backup.slice(0,8)} takes no backups (no_backup): it is given up`);
@@ -9690,25 +9751,33 @@ const RnsClient = {
     },
 
     /**
-     * Settings saved with backup `on` and the user's backup node `chosen`
-     * (null: automatic) beside the home node `home` (the plan's §7). The
-     * backup node this gives up (backup switched off, another one chosen,
-     * or it is home now) is given up on this connection, before the change
-     * (_giveUpNode: a hello as it was there, a pull, /forget); then the
-     * change is kept (BackupState), the automatic choice let go when it is
-     * home now, and the activation when it was at a node no longer the
-     * backup. Resolves, never rejects.
+     * Settings saved with backup `on`, "Automatic backup node" `automatic`
+     * and the user's backup node `chosen` (null: none) beside the home node
+     * `home` (RFed.md §7.3). The node the home node named is let go when the
+     * user changed the home node or switched backup or the automatic choice
+     * (§7.3: "kept until the user changes it or the home node"): the next
+     * connection's first hello at home asks again (_askHomeForBackup). The
+     * backup node this gives up is given up on this connection, before the
+     * change (_giveUpNode: a hello as it was there, a pull, /forget); then
+     * the change is kept (BackupState), and the activation let go when it
+     * was at a node no longer the backup. Resolves, never rejects.
      */
-    async _backupSettingsChanged({ home, on, chosen }) {
+    async _backupSettingsChanged({ home, on, automatic = true, chosen }) {
         const before = this._backup.node(this._cfg?.rfedNodeHash ?? "");
-        const auto = this._backup.auto === home ? null : this._backup.auto;
-        const wanted = chosen ?? auto;
+        const homeChanged = home !== String(this._cfg?.rfedNodeHash ?? "").toLowerCase();
+        const keepNamed = !homeChanged && on === this._backup.on && automatic === this._backup.automatic;
+        const auto = keepNamed && this._backup.auto !== home ? this._backup.auto : null;
+        const wanted = automatic ? auto : chosen;
         const after = on && wanted && wanted !== home ? wanted : null;
         if (before && before !== after && before !== home) {
-            const why = !on ? "backup is switched off" : "the user chose another backup node";
+            const why = !on ? "backup is switched off"
+                : homeChanged ? "the user chose another RFed node"
+                : automatic !== this._backup.automatic ? "the automatic choice was switched"
+                : "the user chose another backup node";
             await this._giveUpNode(before, why, { active: this._backup.activated === before });
         }
         this._backup.setOn(on);
+        this._backup.setAutomatic(automatic);
         this._backup.setChosen(chosen);
         if (auto !== this._backup.auto) this._backup.setAuto(auto);
         if (this._backup.activated && this._backup.activated !== after) this._backup.setActivated(null);
@@ -11166,7 +11235,8 @@ const RnsClient = {
         this._rfedUsing = null;
         this._nodesHeard.clear();
         this._backupRefused.clear();
-        this._backupWanted = null;
+        this._backupNamed = null;
+        this._homeAnswered = false;
         this._backupInStepWaits = null;
         this._rfedProbe = null;
         this._backupBackRun = null;
@@ -13651,11 +13721,16 @@ const App = {
             } catch(e) { return ""; }
         })();
         // The backup (RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7):
-        // under the RFed node, the switch (on by default), the backup node
-        // (empty: chosen automatically, and the one chosen shown), and while
-        // the backup is in use, a line that says so.
+        // under the RFed node, the switch (on by default), "Automatic backup
+        // node" (on by default: the node the RFed node names, shown once
+        // named), the user's backup node with it off, and while the backup
+        // is in use, a line that says so.
         const backup = RnsClient.backupState();
         const clearBackupRefusal = () => { const el = document.getElementById("cfg-backup-refusal"); if (el) el.textContent = ""; };
+        const showBackupField = (shown) => {
+            document.getElementById("cfg-backup-node-field")?.toggleAttribute("hidden", !shown);
+            document.getElementById("cfg-backup-named")?.toggleAttribute("hidden", shown);
+        };
         body.appendChild(
             h("div", { className: "settings-section compact" },
                 h("h3", {}, "RFed & Propagation"),
@@ -13676,16 +13751,24 @@ const App = {
                 ),
                 h("div", { className: "field-hint" },
                     "A second RFed node keeps your channels and Distro too, and serves you while your RFed node cannot be reached."),
-                h("div", { className: "settings-field" },
+                h("div", { className: "settings-row" },
+                    h("span", { className: "row-label" }, "Automatic backup node"),
+                    h("label", { className: "toggle" },
+                        h("input", { id: "cfg-backup-auto", type: "checkbox", checked: backup.automatic,
+                            onChange: (e) => { showBackupField(!e.target.checked); clearBackupRefusal(); } }),
+                        h("span", { className: "slider" }),
+                    ),
+                ),
+                h("div", { className: "field-hint", id: "cfg-backup-named", hidden: !backup.automatic },
+                    backup.auto ? `Your RFed node named ${backup.auto.slice(0,16)}… as your backup node.`
+                        : "Your RFed node names one for you: it is asked when Retichat next connects to it."),
+                h("div", { className: "settings-field", id: "cfg-backup-node-field", hidden: backup.automatic },
                     h("label", { htmlFor: "cfg-backup-node" }, "Backup RFed node"),
                     h("input", { id: "cfg-backup-node", type: "text",
                         value: backup.chosen || "",
-                        placeholder: backup.auto ? `${backup.auto} (chosen automatically)` : "Chosen automatically",
+                        placeholder: "Node identity hash",
                         onInput: clearBackupRefusal }),
-                    h("div", { className: "field-hint" },
-                        backup.chosen ? "Leave empty to have the nearest node that takes backups chosen automatically."
-                            : backup.auto ? `Empty: chosen automatically. Now ${backup.auto.slice(0,16)}…, the nearest node heard that takes backups.`
-                            : "Empty: the nearest node that takes backups is chosen automatically, once one is heard."),
+                    h("div", { className: "field-hint" }, "Empty: no backup node."),
                     // Why Save refused the field (lib/rfed_backup.js
                     // backupFieldRefusal), until it is edited.
                     h("div", { className: "field-error", id: "cfg-backup-refusal", role: "alert" }),
@@ -13932,15 +14015,17 @@ const App = {
         }
         const rfedHash = document.getElementById("cfg-rfed")?.value?.trim();
         const propOverride = document.getElementById("cfg-prop-override")?.value?.trim();
-        // The backup (app-links APPS-NEW-PROTOCOL-PLAN.md §7): its switch, and
-        // its node, empty for the automatic choice. A node that is no node's
-        // identity hash, or is the RFed node itself, is refused, and nothing
-        // is saved; the reason shows under the field until it is edited.
+        // The backup (app-links APPS-NEW-PROTOCOL-PLAN.md §7): its switch,
+        // "Automatic backup node", and with it off the user's node, empty for
+        // none. A node that is no node's identity hash, or is the RFed node
+        // itself, is refused, and nothing is saved; the reason shows under
+        // the field until it is edited.
         const backupOn = document.getElementById("cfg-backup-on")?.checked;
+        const backupAutomatic = document.getElementById("cfg-backup-auto")?.checked !== false;
         const backupText = document.getElementById("cfg-backup-node")?.value?.trim();
         const backupSaved = backupOn !== undefined && backupText !== undefined;
         const home = backupSaved ? ((rfedHash !== undefined ? rfedHash : RnsClient._cfg?.rfedNodeHash) || DEFAULT_CONFIG.rfedNodeHash).toLowerCase() : null;
-        const backupRefusal = backupSaved ? backupFieldRefusal(backupText, home) : null;
+        const backupRefusal = backupSaved && !backupAutomatic ? backupFieldRefusal(backupText, home) : null;
         if (backupRefusal) {
             console.warn(`[settings] backup RFed node ${backupText} refused: ${backupRefusal}`);
             const el = document.getElementById("cfg-backup-refusal");
@@ -13953,11 +14038,11 @@ const App = {
         // deregisterFrom). Its answer, or its failure, is the event the
         // change waits for; the Settings sheet closes at once.
         const givenUp = rfedHash !== undefined && rfedHash !== (RnsClient._cfg?.rfedNodeHash ?? "") ? RnsClient._forgetAtNode("the user chose another RFed node") : Promise.resolve(false);
-        // So is a backup node the change gives up (backup switched off,
-        // another one chosen, or it is the RFed node now), and the change is
-        // kept (RnsClient._backupSettingsChanged).
+        // So is a backup node the change gives up (backup switched off, the
+        // automatic choice switched, another one chosen, or another RFed
+        // node), and the change is kept (RnsClient._backupSettingsChanged).
         const backupGivenUp = backupSaved
-            ? RnsClient._backupSettingsChanged({ home, on: backupOn, chosen: nodeHash(backupText) })
+            ? RnsClient._backupSettingsChanged({ home, on: backupOn, automatic: backupAutomatic, chosen: nodeHash(backupText) })
             : Promise.resolve();
         this.state.showSettings = false;
         this.render();
