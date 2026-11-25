@@ -40,7 +40,7 @@ import Link from "./lib/rns/link.js";
 import LXMF from "./lib/rns/lxmf/lxmf.js";
 import { channelIdentity } from "./lib/rns/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, constValue, install, methodBody, memoryStorage } from "./test_app_source.mjs";
+import { app, constValue, install, methodBody, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 
 const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
 const RFED_HELLO_PULL_PAGES = constValue("RFED_HELLO_PULL_PAGES");
@@ -151,6 +151,7 @@ function page({
     };
     const link = { name: "rfed.link 1", status: Link.ACTIVE, close() { this.status = Link.CLOSED; closes.push(this.name); } };
     const self = {
+        ...withoutBackup(),
         _rns: { name: "connection 1" },
         _stopReasons: new WeakMap(),
         _cfg: { rfedNodeHash: NODE, propagationNodeHash: "cd".repeat(16), propagationNodePubKey: "ef".repeat(64) },
@@ -232,7 +233,8 @@ function page({
         "async pullChannel(channelName)",
         "async _pullListedChannel(ch)",
         "_redrivePropagationLink(trigger)",
-        "async _forgetAtNode(why)",
+        "async _forgetAtNode(why, pull = true)",
+        "async _pullListedHere(hello)",
         "_rfedCarrier()",
         "_rfedLinkAvailable()",
     ]);
@@ -687,24 +689,46 @@ test("the registration and the announce, closed under by a stop, say cancelled; 
 
 // ── Forget me, and the stop's reason ────────────────────────────────────────
 
-test("/forget (the user chose another node): sent on the link, the run in progress stops, and a hello accepted meanwhile is followed by nothing", async () => {
+test("/forget (the user chose another node): a hello on the link, what it lists as waiting pulled, then /forget; the run in progress stops, and the hello is followed by nothing", async () => {
+    // RFed.md §7.3, app-links APPS-NEW-PROTOCOL-PLAN.md §7: a node given up
+    // is linked with a hello, what waits there is pulled, then /forget
+    // ("Today's change of home sends /forget without the pull: the pull is
+    // added"). Until stage 7 /forget went at once.
     const held = gate();
     const p = page({ onRequest: (path) => (path === "/distro/pull" ? held.wait() : null) });
     p.pages.distro.push([true, [p.message("one")], false]);
+    p.pages.channels.a = [[true, [Buffer.from("waited")], false]];
     const run = p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }));
     await tick();
+    // The hello said again on the link that is up (the shipped one runs in
+    // rfed_link_recovery.test.mjs): its answer is taken, and lists what waits.
+    p.self._rfedHelloAgain = async (link, trigger) => {
+        p.wire.push(`hello again (${trigger})`);
+        const answer = hello({ channels: [["a", false], ["b", false]], distros: [[p.D, true]], waiting: [[p.D, 1], ["a", 1]] });
+        p.self._takeHello(link, answer, false);
+        return answer;
+    };
     const forgotten = p.self._forgetAtNode("the user chose another RFed node");
     await tick();
-    assert.equal(p.requests.at(-1).path, "/forget");
-    assert.equal(p.requests.at(-1).value, null, "`/forget nil` (RFed.md §3.6)");
-    p.accept(hello({}), false);
     assert.ok(p.logged.log.includes("[retichat] RFed hello accepted while this device tells the node to forget it (the user chose another RFed node): nothing follows it"));
+    assert.ok(!p.requests.some((r) => r.path === "/forget"), "not before what waits is pulled");
     held.open();
     await run;
     assert.equal(await forgotten, true);
-    assert.deepEqual(p.wire, [AT_NODE, "/distro/pull", "/forget"], "nothing registered again at a node told to forget this device");
+    assert.equal(p.requests.at(-1).path, "/forget");
+    assert.equal(p.requests.at(-1).value, null, "`/forget nil` (RFed.md §3.6)");
+    assert.deepEqual(p.wire, [AT_NODE, "/distro/pull", "hello again (the user chose another RFed node)", "/channel/pull #a", "/forget"],
+        "the Distros' queue the run was pulling is that pull; then the channel the hello lists as waiting; nothing registered again at a node told to forget this device");
+    assert.deepEqual([p.handled, p.posts], [["one"], ["#a waited"]], "what waited is handed on before the node is told to forget");
     assert.ok(p.logged.log.includes(`[retichat] /forget at the RFed node ${NODE.slice(0, 8)} (the user chose another RFed node): forgotten`));
     assert.deepEqual(p.runFailures(), []);
+});
+
+test("/forget when the identity is removed: nothing pulled first, no hello said", async () => {
+    const p = page({});
+    p.self._rfedHelloAgain = async () => assert.fail("the identity removed pulls nothing (RFed.md §7.3)");
+    assert.equal(await p.self._forgetAtNode("the identity is removed", false), true);
+    assert.deepEqual(p.wire, ["/forget"]);
 });
 
 test("the Settings change tells the node it gives up to forget it before it changes the node, then reconnects", () => {

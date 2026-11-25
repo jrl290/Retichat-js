@@ -61,7 +61,7 @@ import {
     syncTransientId,
 } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage } from "./test_app_source.mjs";
+import { install, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 
 
 const COPY = new URL("./distro_sync_vectors.json", import.meta.url);
@@ -307,6 +307,7 @@ function device({ distro = Identity.create(), override = "", rfed = Cryptography
     };
     let n = 0;
     const self = {
+        ...withoutBackup(),
         ownHash: lxmfHash(me).toString("hex"),
         _cfg: { rfedNodeHash: rfed, lxmfPropagationOverride: override, propagationNodeHash: override || derived },
         _rns: { transport: { requestPath: (hash) => pathRequests.push(String(hash)) } },
@@ -604,6 +605,7 @@ test("a Distro Sync the node does not take is a loss, still owed for the next co
 test("the page's builder makes the Distro Sync data byte for byte from the stored sealed bytes: the mark, the golden vector's sealed message, the stamp over both, packed as one bin", async () => {
     const made = [];
     const self = {
+        ...withoutBackup(),
         _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: TERMS, _rns: null,
         _computePropagationStamp: async (material, target) => { made.push([Buffer.from(material).toString("hex"), target]); return STAMP; },
     };
@@ -647,7 +649,7 @@ function stampValue(workblock, stamp) {
 }
 
 test("the page's Distro Sync stamp is LXMF's propagation stamp over the mark and the message, worth what the RFed node asks: what a node of the standard validates (LXStamper.validate_pn_stamp)", async () => {
-    const self = { _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 6, flexibility: 2, limit: null }, _rns: null };
+    const self = { ...withoutBackup(), _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 6, flexibility: 2, limit: null }, _rns: null };
     install(self, { Buffer, Identity, Rfed, sGet: () => null, crypto: globalThis.crypto, Harness: { error() {} }, console: { log() {}, warn() {}, error() {} } },
         ["async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
             "async _computePropagationStamp(lxmfData, target = null)"]);

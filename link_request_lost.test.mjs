@@ -42,7 +42,7 @@ import PostInterface from "./lib/rns/interfaces/post_interface.js";
 import Interface from "./lib/rns/interfaces/interface.js";
 import MsgPack from "./lib/rns/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
-import { compile, constValue, fn, methodName } from "./test_app_source.mjs";
+import { compile, constValue, fn, methodName, withoutBackup } from "./test_app_source.mjs";
 import { DistroUploads } from "./lib/distro_upload.js";
 
 // ── Harness (as exchange_truth.test.mjs) ───────────────────────────────────
@@ -331,6 +331,7 @@ test("the exchange's return is not swallowed by an attempt whose LINKREQUEST the
     };
     const calls = [];
     const self = {
+        ...withoutBackup(),
         // rfed.link is held while a node is configured (_rfedPersistentBound).
         _cfg: { rfedNodeHash: "c".repeat(32) },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),

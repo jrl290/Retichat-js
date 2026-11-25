@@ -63,7 +63,7 @@ import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } fr
 import { sealForSync } from "./lib/distro_sync.js";
 import { KnownSiblings } from "./lib/group_distro.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, build, compile, install, methodBody, memoryStorage } from "./test_app_source.mjs";
+import { app, build, compile, install, methodBody, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 
 const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -318,6 +318,7 @@ function device(distro, { label = "device", ownName = null, holdUnsubscribe = fa
         return !!request && answer(request, [true]);
     };
     const self = {
+        ...withoutBackup(),
         ownHash: lxmfHash(me),
         _cfg: { rfedNodeHash: RFED },
         _rfedLinks: new Map(), _rfedReopenArmed: new Set(["link"]), _rfedHello: null, _rfedNode: null, _rfedLxmfTerms: { ...TERMS },

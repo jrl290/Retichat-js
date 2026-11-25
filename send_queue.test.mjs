@@ -43,6 +43,7 @@ import Link from "./lib/rns/link.js";
 import Packet from "./lib/rns/packet.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import { linkPair } from "./test_link_pair.mjs";
+import { withoutBackup } from "./test_app_source.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 const css = await readFile(new URL("./style.css", import.meta.url), "utf8");
@@ -135,6 +136,7 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], metho
         ...extra,
     };
     const self = {
+        ...withoutBackup(),
         _initialized: false,
         _onMsg: [],
         _pendingTimeouts: new Map(),

@@ -44,7 +44,7 @@ import Link from "./lib/rns/link.js";
 import MsgPack from "./lib/rns/msgpack.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { linkPair } from "./test_link_pair.mjs";
-import { app, constValue, fn, install, methodBody } from "./test_app_source.mjs";
+import { app, constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
 
 const HELLO_HASH = Cryptography.truncatedHash(Buffer.from(Rfed.PATH.HELLO, "utf8"));
 const DISTRO = "d1".repeat(16);
@@ -105,6 +105,7 @@ function client(keep = {}) {
         RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"), RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
     };
     const self = {
+        ...withoutBackup(),
         _cfg: { rfedNodeHash: "c".repeat(32) },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(),
         _rfedServiceReady: new Set(["link"]), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,

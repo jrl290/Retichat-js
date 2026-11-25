@@ -214,7 +214,7 @@ import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
 import * as Rfed from "./lib/rfed.js";
 import { Buffer } from "node:buffer";
 import { linkPair } from "./test_link_pair.mjs";
-import { fn as appFunction } from "./test_app_source.mjs";
+import { fn as appFunction, withoutBackup } from "./test_app_source.mjs";
 
 /** `const NAME = <expr>;` from app.js, evaluated over `env`. */
 function extractConst(name, env = {}) {
@@ -382,6 +382,7 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
     // The connection's one exchange interface; a test takes it down.
     const exchange = { isDown: false };
     const self = {
+        ...withoutBackup(),
         _rns: { interfaces: [exchange] },
         _cfg: { rfedNodeHash: "c".repeat(32) },
         _rfedLinks: new Map(),

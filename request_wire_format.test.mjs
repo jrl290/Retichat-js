@@ -87,7 +87,7 @@ test("the requests with no data, /distro/pull and /forget, send nil, not an empt
         "the distro pull must send msgpack nil (0xc0) as its data (RFed.md §5.4)",
     );
     assert.match(
-        methodBody("async _forgetAtNode(why)"),
+        methodBody("async _forgetAtNode(why, pull = true)"),
         /this\._rfedAsk\(Rfed\.PATH\.FORGET, Rfed\.nothing\(\)\)/,
         "and so must /forget (RFed.md §3.6)",
     );

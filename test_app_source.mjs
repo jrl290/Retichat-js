@@ -110,6 +110,28 @@ export function messageHandler(env) {
     return (self) => (lxmfMsg) => f(...names.map((n) => env[n]), self, lxmfMsg);
 }
 
+/**
+ * What RnsClient holds of the backup (RFed.md §7; app.js "Backup") in a page
+ * that has none in use: home is the node in use (as _rfedNodeInUse reads it
+ * with no backup in use), no link of its own is open, no node has been
+ * heard, the held link's opening says [true, nil] and means nothing for a
+ * backup, and nothing runs before or after a hello's run. Spread into the
+ * stub of a test of the held link's methods that has no backup.
+ */
+export function withoutBackup() {
+    return {
+        _rfedUsing: null,
+        _rfedOpenings: new WeakMap(),
+        _rfedVisits: new Set(),
+        _backupRefused: new Set(),
+        _nodesHeard: { get: () => null, clear() {} },
+        _rfedNodeInUse() { return this._cfg?.rfedNodeHash ?? ""; },
+        _rfedOpening() { return { accepted() {}, failed() {} }; },
+        async _backupBeforeRun() {},
+        _backupInStep() {},
+    };
+}
+
 /** localStorage as sGet/sSet see it. */
 export function memoryStorage() {
     const data = new Map();

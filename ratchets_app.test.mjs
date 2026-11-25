@@ -321,7 +321,7 @@ test("the distro announce carries no ratchet: `/distro/announce [announce, false
     install(self, {
         DistroManager: { has: true, identity: distro, hash: hex(distro.hash), lxmfDeliveryHash: hex(distroHash) },
         Rfed, MsgPack, Buffer, LXMF, OwnNames: { announce: null }, sSet: page.sSet, Date, console: quiet,
-    }, ['async _publishDistroAnnounce(why = "")', "_distroAppData()"]);
+    }, ['async _publishDistroAnnounce(why = "")', "_distroAppData()", "_rfedNodeInUse()"]);
     assert.equal(await self._publishDistroAnnounce("a test"), true);
     assert.equal(asked.length, 1);
     const [path, [announceData, ratchet]] = asked[0];

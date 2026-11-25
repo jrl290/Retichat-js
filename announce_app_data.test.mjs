@@ -125,7 +125,7 @@ async function distroAppData(announceName) {
     };
     install(self, env, [
         'async _publishDistroAnnounce(why = "")', "_distroAppData()",
-        "async _rfedAsk(path, packedValue)", "_rfedRefusalClosesLink(read, what)",
+        "async _rfedAsk(path, packedValue)", "_rfedRefusalClosesLink(read, what)", "_rfedNodeInUse()",
     ]);
     assert.equal(await self._publishDistroAnnounce("a test"), true);
     assert.equal(asked.length, 1, "one request");

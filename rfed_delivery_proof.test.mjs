@@ -18,7 +18,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { app, compile, methodBody } from "./test_app_source.mjs";
+import { app, compile, install, methodBody } from "./test_app_source.mjs";
+import * as Rfed from "./lib/rfed.js";
 
 /** app.js without its comment lines and its comment blocks that open a
  *  line, so what the comments say of the old protocol is not read as code. */
@@ -71,9 +72,23 @@ test("the one RFed destination the client makes is the node's rfed.link, outboun
         _cfg: { rfedNodeHash: node.hash.toString("hex"), rfedNodePubKey: "5b".repeat(64) },
         _rns: { registerDestination: (...args) => { registered.push(args); return { args }; } },
     };
-    const getRfedDest = compile("_getRfedDest(aspects)", { Destination, Identity, Buffer })(self);
+    // The held link's is the node in use's (home, with no backup in use):
+    // _rfedDestOf makes it from the key its announce gave (_rfedKeyOf).
+    const env = { Destination, Identity, Buffer, Rfed };
+    install(self, env, ["_rfedNodeInUse()", "_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])", "_rfedKeyOf(node)"]);
+    const getRfedDest = compile("_getRfedDest(aspects)", env)(self);
     getRfedDest(["link"]);
     assert.deepEqual(registered, [[node, "OUT", "SINGLE", "rfed", "link"]]);
+    // A node beside it (the backup, RFed.md §7.3) gets its own, under its own identity.
+    registered.length = 0;
+    self._nodesHeard = { get: (n) => (n === "77".repeat(16) ? { key: "77".repeat(64) } : null) };
+    self._backup = { publicKey: () => null };
+    const other = { hash: Buffer.alloc(16, 0x77), getPublicKey: () => Buffer.alloc(64, 0x77) };
+    const fromKey = (key) => (key.equals(Buffer.alloc(64, 0x77)) ? other : node);
+    install(self, { ...env, Identity: { fromPublicKey: fromKey } }, ["_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])"]);
+    self._rfedDestOf("77".repeat(16));
+    assert.deepEqual(registered, [[other, "OUT", "SINGLE", "rfed", "link"]]);
+    assert.throws(() => self._rfedDestOf("88".repeat(16)), /RFed node identity is not known yet/, "no key heard or kept: no link");
 });
 
 test("app.js announces only lxmf.delivery, hears only rfed.link of RFed's addresses, and proves no RFed packet", () => {

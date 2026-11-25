@@ -30,7 +30,7 @@ import Link from "./lib/rns/link.js";
 import MsgPack from "./lib/rns/msgpack.js";
 import Packet from "./lib/rns/packet.js";
 import { linkPair } from "./test_link_pair.mjs";
-import { constValue, fn, install, methodBody } from "./test_app_source.mjs";
+import { constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
 
 const NODE = "5b".repeat(16);
 const quiet = { log() {}, warn() {}, error() {} };
@@ -88,6 +88,7 @@ function client() {
         RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
     };
     const self = {
+        ...withoutBackup(),
         _rns: { interfaces: [{ isDown: false }] },
         _cfg: { rfedNodeHash: NODE },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),

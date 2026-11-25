@@ -504,7 +504,7 @@ async function runConnect({ held, takenOverWhileLoading = false }) {
         OwnRatchets: { store: () => null },
         ownLxmfDestinationHash: () => null,
     };
-    const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {} };
+    const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => null };
     let outcome;
     try {
         outcome = await compile("async connect()", env)(self)();

@@ -62,6 +62,7 @@ import { AttachmentStore, attachmentKey, keysOf } from "./lib/attachment_store.j
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import * as Rfed from "./lib/rfed.js";
+import { BackupState, NodesHeard, OneRunAtATime, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
 import { groupSyncFields, groupSyncDisposition, inviteMembers } from "./lib/group_sync.js";
@@ -210,6 +211,26 @@ const RESPONSE_MAX_GRACE_MS = 10_000;
 // `[value, public key, signature]`, the pushes /delivery and /notify, the
 // bare true/false and byte-code answers, and the Distro Sync proof inside
 // an LXMF upload (Distro Sync goes by /distro/sync, §5.5).
+//
+// ── Backup (RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7, stage 7) ──
+//
+// Besides its home node (Settings' RFed node) the device registers at a
+// backup node: the user's choice, or else the nearest other node heard
+// whose announce says it takes backups (lib/rfed_backup.js NodesHeard). It
+// is kept in step there with a silent hello, which queues and sends the
+// device nothing (_backupInStep). When the link to home cannot be made the
+// held link goes to the backup with an active hello and `since`, and the
+// backup is the node in use (_rfedNodeInUse: posts, Distro Sync,
+// registrations, LXMF) until home answers a hello again: home is linked
+// again at each start, page resume, exchange return and announce of home
+// (_probeHome), and then the backup is made silent and what waits there is
+// pulled (_backupBack). A node given up is told to forget the device, after
+// a pull of what waits there (_giveUpNode). What is kept across restarts is
+// lib/rfed_backup.js BackupState's. A browser is never woken (§6: no bridge,
+// no wake address), so no wake names either node: a start, the page coming
+// back and the exchange's return are the web's events. No timer drives any
+// of it, and nothing is tried again on its own failure (DESIGN_PRINCIPLES
+// §3): each step follows an event.
 
 // How old the held link's last accepted hello may grow before the next
 // request on it goes after a new hello (§10: a hello renews everything the
@@ -2553,6 +2574,39 @@ const RnsClient = {
     // what the user is told about it (App._applyStatusDot shows it).
     _rfedOldNodes: new Set(),
     rfedNotice: null,
+    // The backup (RFed.md §7, "Backup" above). What is kept of it across
+    // restarts (lib/rfed_backup.js BackupState, in localStorage).
+    _backup: new BackupState({ get: sGet, set: sSet }),
+    // The backup node while the held rfed.link goes there, the backup
+    // activated (_rfedNodeInUse); null while it goes to the home node.
+    _rfedUsing: null,
+    // The nodes whose rfed.link announce this connection heard
+    // (NodesHeard): the automatic choice of a backup, and the key of a node
+    // a link of its own goes to (_rfedVisit).
+    _nodesHeard: new NodesHeard(),
+    // The hello each rfed.link says (_rfedOpening, _sayHello): link →
+    // { node, active, sinceFrom }: `since` with the hello that activates the
+    // backup, counted from the last answer of home `sinceFrom`. A link not in
+    // it says [true, nil].
+    _rfedOpenings: new WeakMap(),
+    // The links of their own open now (_rfedVisit), closed by disconnect().
+    _rfedVisits: new Set(),
+    // The nodes that refused a silent hello `no_backup` in this connection
+    // (§7.1): not chosen again, nor linked as backup, until one says in its
+    // announce that it takes backups.
+    _backupRefused: new Set(),
+    // Why a backup was wanted while none was known and none heard: the
+    // first announce of a node that takes backups makes the choice and
+    // goes on with it (_onNodeHeard). Null otherwise.
+    _backupWanted: null,
+    // The link to home made while the backup is in use (_probeHome), and
+    // the switch back (_backupBack), each while it runs.
+    _rfedProbe: null,
+    _backupBackRun: null,
+    // The backup brought in step, one run at a time (_backupInStep), and
+    // why a run waits for the backup's announce, the event it goes on.
+    _backupInStepRuns: null,
+    _backupInStepWaits: null,
     _propReopenArmed: false,
     _distroPullInFlight: null,
     // Why each stopped connection (its Reticulum instance, `_rns`) was
@@ -3339,12 +3393,29 @@ const RnsClient = {
         this.exchangeBlocked = null;
         this.exchangeStopped = null;
 
-        // Resolve propagation node hash: explicit override, or derive from RFed.
+        // The RFed node in use at this start: home, or the backup while it is
+        // activated (RFed.md §7.3).
+        this._rfedUsing = this._backupInUseAtStart();
+
+        // Resolve propagation node hash: explicit override, or derive from
+        // the RFed node in use (while the backup is activated, LXMF goes to
+        // its lxmf.propagation: the plan's §7).
         if (this._cfg.lxmfPropagationOverride) {
             this._cfg.propagationNodeHash = this._cfg.lxmfPropagationOverride;
-        } else if (this._cfg.rfedNodeHash) {
-            const rfedIdBytes = Buffer.from(this._cfg.rfedNodeHash, "hex");
+        } else if (this._rfedNodeInUse()) {
+            const rfedIdBytes = Buffer.from(this._rfedNodeInUse(), "hex");
             this._cfg.propagationNodeHash = Destination.hash({hash: rfedIdBytes}, "lxmf", "propagation").toString("hex");
+        }
+        // A key kept for another propagation node (the node in use changed
+        // since it was learned) is not this one's: a link built from it
+        // would go to the other. This one's announce brings its own.
+        const keptKey = this._cfg.propagationNodePubKey;
+        if (keptKey && this._cfg.propagationNodeHash) {
+            let ours = false;
+            try {
+                ours = Destination.hash(Identity.fromPublicKey(Buffer.from(keptKey, "hex")), "lxmf", "propagation").toString("hex") === this._cfg.propagationNodeHash;
+            } catch (e) {}
+            if (!ours) this._cfg.propagationNodePubKey = "";
         }
         console.log(`[retichat] Propagation node: ${this._cfg.propagationNodeHash.slice(0,12)}...`);
 
@@ -3586,12 +3657,14 @@ const RnsClient = {
             const hash = event.announce.destinationHash.toString("hex");
             // The RFed node's own lxmf.propagation: LXMF's terms there, which
             // Distro Sync is stamped at (RFed.md §5.5, §8), whatever node an
-            // override makes this device's propagation node.
-            if (this._cfg.rfedNodeHash && hash === Rfed.propagationAddress(this._cfg.rfedNodeHash)) {
+            // override makes this device's propagation node. The node in use:
+            // the backup while it is activated (§7.3).
+            const rfedNode = this._rfedNodeInUse();
+            if (rfedNode && hash === Rfed.propagationAddress(rfedNode)) {
                 const terms = Rfed.readPropagationTerms(event.announce.appData);
                 if (terms) {
                     this._rfedLxmfTerms = terms;
-                    sSet("rfedLxmfTerms", { node: this._cfg.rfedNodeHash, ...terms });
+                    sSet("rfedLxmfTerms", { node: rfedNode, ...terms });
                     console.log(`[retichat] 📡 LXMF at the RFed node: cost ${terms.cost}, flexibility ${terms.flexibility}, so Distro Sync is stamped at ${Rfed.propagationAsks(terms)}`);
                 }
             }
@@ -3748,6 +3821,9 @@ const RnsClient = {
         } else {
             this._redriveRfedLink("link", trigger);
         }
+        // While the backup is in use, home is linked again at each page
+        // resume and exchange return, the web's wakes (the plan's §7).
+        if (this._rfedUsing) this._probeHome(trigger);
 
         // The propagation link: fetch what is stored for us (iOS
         // pollPropagationNode(force: true) on .active), or bring it back.
@@ -5825,7 +5901,7 @@ const RnsClient = {
     async _buildDistroSync(entry, distroKey) {
         const stored = sGet("rfedLxmfTerms");
         const terms = this._rfedLxmfTerms
-            ?? (stored?.node === this._cfg.rfedNodeHash && Number.isInteger(stored.cost) && Number.isInteger(stored.flexibility) ? stored : null);
+            ?? (stored?.node === this._rfedNodeInUse() && Number.isInteger(stored.cost) && Number.isInteger(stored.flexibility) ? stored : null);
         if (!terms) {
             this._askRfedPropagationAnnounce("Distro Sync");
             throw new Error("LXMF's terms at the RFed node are not heard yet (its lxmf.propagation announce): the network is asked for it");
@@ -5863,7 +5939,7 @@ const RnsClient = {
      *  may have changed. */
     _askRfedPropagationAnnounce(why) {
         if (!this._rns || !this._cfg?.rfedNodeHash) return;
-        const hash = Rfed.propagationAddress(this._cfg.rfedNodeHash);
+        const hash = Rfed.propagationAddress(this._rfedNodeInUse());
         try {
             this._rns.transport.requestPath(hash);
             console.log(`[retichat] Path request sent for the RFed node's lxmf.propagation ${hash.slice(0,12)}... (${why})`);
@@ -7969,19 +8045,41 @@ const RnsClient = {
     //  CHANNEL PROTOCOL — RFed channel join/leave/send/receive
     // =========================================================================
 
+    /** The held link's destination: the node in use's (_rfedNodeInUse). */
     _getRfedDest(aspects) {
-        const pubKeyHex = this._cfg.rfedNodePubKey;
+        return this._rfedDestOf(this._rfedNodeInUse(), aspects);
+    },
+
+    /**
+     * The rfed destination of the node `node` (its identity hash, hex),
+     * outbound, under the node's identity: the held link's at the node in
+     * use (_getRfedDest), and a link of its own's at another (_rfedVisit).
+     * The key is the node's announce's (_rfedKeyOf). Throws when none is
+     * known, or when it is not the node's.
+     */
+    _rfedDestOf(node, aspects = [Rfed.LINK_ASPECT]) {
+        const pubKeyHex = this._rfedKeyOf(node);
         if (!pubKeyHex || pubKeyHex.length !== 128) {
             throw new Error("RFed node identity is not known yet");
         }
         const identity = Identity.fromPublicKey(Buffer.from(pubKeyHex, "hex"));
-        if (identity.hash.toString("hex") !== this._cfg.rfedNodeHash) {
+        if (identity.hash.toString("hex") !== node) {
             throw new Error("RFed node public key does not match configured identity hash");
         }
         return this._rns.registerDestination(
             identity, Destination.OUT, Destination.SINGLE,
             "rfed", ...aspects
         );
+    },
+
+    /** The public key (hex) of the RFed node `node`, from its announce
+     *  (RFed.md §2): the home node's as kept since it was last heard
+     *  (_catchRfedNodeAnnounce); another node's as this connection heard it
+     *  (NodesHeard), or, for the backup, as kept since it was last heard
+     *  (BackupState.publicKey). Null when none is known. */
+    _rfedKeyOf(node) {
+        if (node && node === this._cfg?.rfedNodeHash) return this._cfg.rfedNodePubKey || null;
+        return this._nodesHeard.get(node)?.key ?? this._backup.publicKey(node);
     },
 
     _onExchangeRegistered() {
@@ -8030,7 +8128,17 @@ const RnsClient = {
         const link = Rfed.linkAddress(this._cfg.rfedNodeHash);
         this._rns.transport.requestPath(link);
         console.log(`[retichat] Path request sent for rfed.link ${link.slice(0,12)}...`);
-        const propagation = Rfed.propagationAddress(this._cfg.rfedNodeHash);
+        // The backup node's rfed.link too (§7.3): its announce brings its key
+        // and says it is of version 3 and takes backups, for the links to it
+        // (_backupInStep, the switch over) and, while it is the node in use,
+        // for the held link, which opens on it.
+        const backup = this._backupNode();
+        if (backup) {
+            const backupLink = Rfed.linkAddress(backup);
+            this._rns.transport.requestPath(backupLink);
+            console.log(`[retichat] Path request sent for the backup node's rfed.link ${backupLink.slice(0,12)}...`);
+        }
+        const propagation = Rfed.propagationAddress(this._rfedNodeInUse());
         if (propagation !== this._cfg.propagationNodeHash) this._askRfedPropagationAnnounce("its terms for Distro Sync");
     },
 
@@ -8065,24 +8173,36 @@ const RnsClient = {
     },
 
     /**
-     * The `rfed.link` announce of a node (RFed.md §2). Only the configured
-     * node's is read: its app_data says its version and the cost of a post
-     * (lib/rfed.js readNodeAnnounce). A node of version 3 is used: its key
-     * is taken, and the announce is the event its link opens on
-     * (_markRfedServiceReady). A node that announces another version is not
-     * used (§11.1, _rfedOldVersion), and nothing is sent to it; one whose
-     * announce cannot be read is not used either, and the log says so.
+     * The `rfed.link` announce of a node (RFed.md §2): its app_data says its
+     * version, the cost of a post and whether it takes backups (lib/rfed.js
+     * readNodeAnnounce). Every node's is kept for the backup (_onNodeHeard:
+     * the automatic choice, the key of a node linked beside the held link,
+     * home heard again while the backup is in use). The node in use's
+     * (_rfedNodeInUse: home, or the backup while activated) is the held
+     * link's: of version 3 it is used, its key is taken, and the announce is
+     * the event its link opens on (_markRfedServiceReady). A home node that
+     * announces another version is not used (§11.1, _rfedOldVersion), and
+     * nothing is sent to it; a backup node of another version is left for
+     * home (_rfedRetarget). One whose announce cannot be read is not used
+     * either, and the log says so.
      */
     _onRfedLinkAnnounce(event) {
         const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
-        if (!this._cfg.rfedNodeHash || identityHash !== this._cfg.rfedNodeHash) return;
+        if (!this._cfg.rfedNodeHash || !identityHash) return;
         const announce = Rfed.readNodeAnnounce(event.announce.appData);
+        if (announce) this._onNodeHeard(identityHash, announce, event);
+        if (identityHash !== this._rfedNodeInUse()) return;
         if (!announce) {
             console.warn(`[retichat] 📡 The RFed node ${identityHash.slice(0,8)} announced rfed.link with app_data that is not RFed's form: not used`);
             return;
         }
         if (!Rfed.nodeUsable(announce)) {
-            this._rfedOldVersion(announce);
+            if (identityHash === this._cfg.rfedNodeHash) {
+                this._rfedOldVersion(announce);
+                return;
+            }
+            console.warn(`[retichat] 🛟 The backup node ${identityHash.slice(0,8)} announces version ${announce.version}: not used (RFed.md §11.1); the held link goes back to the home node`);
+            this._rfedRetarget(null, "the backup node is of another version", { redrive: false })?.close();
             return;
         }
         const first = !this._rfedNode;
@@ -8139,7 +8259,7 @@ const RnsClient = {
 
     _markRfedServiceReady(aspects, event) {
         const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
-        if (identityHash !== this._cfg.rfedNodeHash) return;
+        if (identityHash !== this._rfedNodeInUse()) return;
         // Harvest the RFed public key from the announce.
         //
         // NEVER REMOVE. The identityHash check above has already proven it is
@@ -8228,18 +8348,21 @@ const RnsClient = {
     },
 
     /**
-     * The device's link to its node's `rfed.link` (RFed.md §3.1): on each
-     * new link, Reticulum's identify as this device, then `/hello [true,
-     * nil]`, and nothing else until it is answered. The link counts as up —
-     * in _rfedLinks, ESTABLISHED, its promise resolved — only once the node
-     * answers `[true, ...]`; so no request can go before the hello, by
-     * construction. A refused hello (`no_identity`, `is_distro`, `invalid`,
-     * ...), an answer of no form the standard gives, or none closes the
-     * link (ours, INITIATOR_CLOSED: it does not re-open) and rejects, saying
-     * why: that attempt has failed (§3.1 item 3). The accepted hello's
-     * answer goes to _onRfedLinkEstablished. The node's pushes come on the
-     * same link (_onRfedLinkPush). Only "link" is such a link now; `aspects`
-     * is kept for its callers.
+     * The device's link to its node's `rfed.link` (RFed.md §3.1), the node in
+     * use (_rfedNodeInUse: home, or the backup while it is activated): on
+     * each new link, Reticulum's identify as this device, then `/hello
+     * [true, since]`, `since` only with the hello that activates the backup
+     * (_rfedOpening), and nothing else until it is answered. The link counts
+     * as up — in _rfedLinks, ESTABLISHED, its promise resolved — only once
+     * the node answers `[true, ...]`; so no request can go before the hello,
+     * by construction. A refused hello (`no_identity`, `is_distro`,
+     * `invalid`, ...), an answer of no form the standard gives, or none
+     * closes the link (ours, INITIATOR_CLOSED: it does not re-open) and
+     * rejects, saying why: that attempt has failed (§3.1 item 3), and its
+     * opening says what that means for the backup (home down, §7.3). The
+     * accepted hello's answer goes to _onRfedLinkEstablished. The node's
+     * pushes come on the same link (_onRfedLinkPush). Only "link" is such a
+     * link now; `aspects` is kept for its callers.
      */
     _ensureRfedLink(aspects) {
         const key = aspects.join(".");
@@ -8253,10 +8376,14 @@ const RnsClient = {
 
         const destination = this._getRfedDest(aspects);
         const link = new Link();
+        // Its hello, and what its outcome means for the backup (RFed.md §7.3).
+        const opening = this._rfedOpening(link);
         const startedAt = Date.now();
         let established = false;
         // The node accepted this link's hello: the link is up for requests.
         let ready = false;
+        // The hello's answer when it was not accepted (an answer, or none).
+        let said = null;
         this._rfedLinkState.set(key, RFED_LINK_ESTABLISHING);
         const promise = new Promise((resolve, reject) => {
             link.on("established", () => {
@@ -8275,6 +8402,7 @@ const RnsClient = {
                     if (link.status !== Link.ACTIVE) return;
                     if (!hello.ok) {
                         console.warn(`[retichat] RFed ${key} link: the hello was not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
+                        said = hello;
                         this._rfedReopenArmed.delete(key);
                         link.close();
                         return;
@@ -8284,6 +8412,7 @@ const RnsClient = {
                     this._rfedLinkState.set(key, RFED_LINK_ESTABLISHED);
                     console.log(`[retichat] RFed ${key} link active: hello accepted after ${Date.now() - startedAt}ms`);
                     resolve(link);
+                    opening.accepted();
                     this._onRfedLinkEstablished(key, link, hello);
                 });
             });
@@ -8336,9 +8465,15 @@ const RnsClient = {
                     this._rfedLinkPromises.delete(key);
                     this._rfedLinkState.set(key, ready ? RFED_LINK_IDLE : RFED_LINK_FAILED);
                 }
-                if (!ready) reject(new Error(established
-                    ? `RFed ${key} link closed before the node accepted its hello`
-                    : `RFed ${key} link closed before establishment`));
+                if (!ready) {
+                    reject(new Error(established
+                        ? `RFed ${key} link closed before the node accepted its hello`
+                        : `RFed ${key} link closed before establishment`));
+                    // This connection's own attempt: what its failure means
+                    // for the backup (at home, home down unless the hello
+                    // was answered: RFed.md §7.3, _rfedOpening).
+                    if (own) opening.failed({ established, hello: said });
+                }
                 // A persistent link that was up and closed under us is
                 // re-opened once (RFED_PERSISTENT_KEYS). Not one that
                 // disconnect() already dropped from _rfedLinks.
@@ -8346,21 +8481,33 @@ const RnsClient = {
             });
         });
         this._rfedLinkPromises.set(key, promise);
+        // The attempt's link, for a switch of the node in use while it is
+        // still coming up (_rfedRetarget).
+        promise.link = link;
         link.establish(destination);
         return promise;
     },
 
     /**
-     * `/hello [true, nil]` on `link` (RFed.md §3.2): this device asks the
-     * node to serve it (`active`; a backup's silent registration and `since`
-     * come with stage 7 of the move). Resolves, never rejects, with the
-     * answer read (lib/rfed.js readHello), or unanswered when the request
-     * failed by its own events or the link closed first.
+     * `/hello [active, since]` on `link` (RFed.md §3.2), as its opening says
+     * (_rfedOpenings; app-links set_hello): `[true, nil]`, this device asks
+     * the node to serve it; `[false, nil]`, its registration there is kept
+     * silent, the backup registration (§7.1); `[true, since]`, the hello
+     * that activates the backup registration (`sinceFrom`: the home node),
+     * with the seconds since this device last heard from home (§7.3,
+     * BackupState.since). Resolves, never rejects, with the answer read
+     * (lib/rfed.js readHello), or unanswered when the request failed by its
+     * own events or the link closed first.
      */
     async _sayHello(link) {
+        const opening = this._rfedOpenings.get(link);
+        const active = opening?.active ?? true;
+        // Counted now, as the hello goes: the backup queues what arrived no
+        // earlier than `since` seconds before it (§7.2).
+        const since = opening?.sinceFrom ? this._backup.since(opening.sinceFrom) : null;
         let requestId;
         try {
-            requestId = link.sendRequestPacked(Rfed.PATH.HELLO, Rfed.hello(true, null), { timeoutMs: rfedRequestTimeoutMs(link) });
+            requestId = link.sendRequestPacked(Rfed.PATH.HELLO, Rfed.hello(active, since), { timeoutMs: rfedRequestTimeoutMs(link) });
         } catch (e) {
             return Rfed.unanswered(e.message);
         }
@@ -8449,6 +8596,11 @@ const RnsClient = {
             let next = { link, hello, comingUp };
             while (next) {
                 try {
+                    // A hello home accepted while the backup is activated:
+                    // the switch back goes first, so what waits at the
+                    // backup is in before home's differences are reckoned
+                    // (RFed.md §7.3; DESIGN_PRINCIPLES §5).
+                    await this._backupBeforeRun(next.link);
                     await this._runAfterHello(next.link, next.hello, next.comingUp);
                 } catch (e) {
                     console.error(`[retichat] The run after RFed's hello failed: ${e?.message ?? e}`);
@@ -8456,6 +8608,10 @@ const RnsClient = {
                 next = this._rfedHelloParked;
                 this._rfedHelloParked = null;
             }
+            // The backup in step after the run that follows a hello at
+            // home (the plan's §7): when what it holds differs, or the hello
+            // that brought it in step is a day old.
+            this._backupInStep("after the run that follows a hello at home");
         })();
         this._rfedHelloRun = run;
         run.finally(() => { if (this._rfedHelloRun === run) this._rfedHelloRun = null; });
@@ -8793,7 +8949,7 @@ const RnsClient = {
      *  (_onRfedLinkAnnounce). */
     _askRfedAnnounce(why) {
         if (!this._rns || !this._cfg?.rfedNodeHash) return;
-        const hash = Rfed.linkAddress(this._cfg.rfedNodeHash);
+        const hash = Rfed.linkAddress(this._rfedNodeInUse());
         try {
             this._rns.transport.requestPath(hash);
             console.log(`[retichat] Path request sent for rfed.link ${hash.slice(0,12)}... (${why})`);
@@ -8835,27 +8991,856 @@ const RnsClient = {
     },
 
     /**
-     * Tell the node this device gives up to forget it (RFed.md §3.6): the
-     * user changed node in Settings, or removes the identity (`why`). It
-     * ends everything this device has registered there at once. Sent on the
-     * link that is up, or on one opened for it when the node's announce is
+     * Tell the home node this device gives up to forget it (RFed.md §3.6,
+     * §7.3): the user chose another node in Settings, or the identity is
+     * removed (`why`). Given up for another node (`pull`), what waits there
+     * is pulled first (the plan's §7: "Today's change of home sends /forget
+     * without the pull: the pull is added"): a hello, active as it is
+     * there, and the pulls of what its answer lists (_pullListedHere); then
+     * `/forget`, which ends everything this device has registered there at
+     * once. The identity removed pulls nothing. Sent on the held link at
+     * home: the one that is up, or one opened for it when home's announce is
      * heard in this connection; with neither, nothing waits for one: the
-     * node is not told, and the log says so. Resolves, never rejects, with
-     * whether the node answered `[true]`. It takes the place of today's
-     * /notify/clear (the plan's §3.6), which this client never sent.
+     * node is not told, and the log says so. While the backup is the node in
+     * use, home gets a link of its own (_giveUpNode). Resolves, never
+     * rejects, with whether the node answered `[true]`. It takes the place
+     * of today's /notify/clear (the plan's §3.6), which this client never
+     * sent.
      */
-    async _forgetAtNode(why) {
+    async _forgetAtNode(why, pull = true) {
         if (!this._rns || !this._cfg?.rfedNodeHash || !IdMgr.has) return false;
+        const home = this._cfg.rfedNodeHash;
+        if (this._rfedNodeInUse() !== home) return this._giveUpNode(home, why, { active: true, pull });
         if (!this._rfedCarrier() && !this._rfedLinkAvailable()) {
-            console.warn(`[retichat] /forget (${why}): no link to the RFed node ${this._cfg.rfedNodeHash.slice(0,8)} and its announce not heard: not told`);
+            console.warn(`[retichat] /forget (${why}): no link to the RFed node ${home.slice(0,8)} and its announce not heard: not told`);
             return false;
         }
         // From now on no hello's run registers anything again there
         // (_takeHello, _runAfterHello): the connection is about to stop.
         this._rfedForgetting = why;
+        if (pull) {
+            // The hello whose answer lists what waits: said again on the link
+            // that is up; a link opened for this said its own as it came up.
+            let hello = null;
+            const up = this._rfedCarrier();
+            if (up) {
+                hello = await this._rfedHelloAgain(up, why);
+            } else {
+                try {
+                    const link = await this._rfedLinkFor(Rfed.PATH.FORGET);
+                    hello = this._rfedHello?.link === link ? this._rfedHello.answer : await this._rfedHelloAgain(link, why);
+                } catch (e) {
+                    console.warn(`[retichat] /forget (${why}): nothing pulled first, no link to the RFed node (${e.message})`);
+                }
+            }
+            if (hello?.ok) await this._pullListedHere(hello);
+        }
         const read = await this._rfedAsk(Rfed.PATH.FORGET, Rfed.nothing());
-        console.log(`[retichat] /forget at the RFed node ${this._cfg.rfedNodeHash.slice(0,8)} (${why}): ${read.ok ? "forgotten" : `not answered true (${Rfed.describe(read)})`}`);
+        console.log(`[retichat] /forget at the RFed node ${home.slice(0,8)} (${why}): ${read.ok ? "forgotten" : `not answered true (${Rfed.describe(read)})`}`);
         return read.ok;
+    },
+
+    /**
+     * What `hello`, said on the held link, lists as waiting at the node in
+     * use (RFed.md §3.2), pulled on that link as the run after a hello
+     * pulls it, in its order: the Distros' queue (_pullDistroMessages), LXMF
+     * when this device's propagation link is up (_fetchPropagatedMessages),
+     * then each listed channel this device holds (_pullListedChannel). For
+     * a node given up (_forgetAtNode), whose hello no run follows. Never
+     * rejects: each pull says its own failure.
+     */
+    async _pullListedHere(hello) {
+        const after = Rfed.afterHello(this._rfedOwn(), hello);
+        if (after.pullDistros) await this._pullDistroMessages();
+        if (after.fetchLxmf && this._propLink?.status === Link.ACTIVE) await this._fetchPropagatedMessages();
+        for (const channel of after.pullChannels) {
+            const ch = ChannelStore.getByHash(channel);
+            if (ch) await this._pullListedChannel(ch);
+        }
+    },
+
+    // ── Backup (RFed.md §7; the plan's §7; "Backup" at the top) ────────────
+
+    /** The node the device's held rfed.link goes to (RFed.md §7.3): its
+     *  home node (Settings' RFed node), or its backup node while the backup
+     *  is activated and home cannot be linked (_rfedUsing). */
+    _rfedNodeInUse() {
+        return this._rfedUsing ?? this._cfg?.rfedNodeHash ?? "";
+    },
+
+    /**
+     * This device's backup node (the plan's §7): the user's choice, else the
+     * automatic one; never home; none (null) while backup is off. With
+     * `choose`, a backup is wanted now: with neither choice made, the
+     * automatic one is made among the nodes heard in this connection
+     * (NodesHeard.choose: version 3, takes backups, not home, the fewest
+     * hops, then the first heard) and kept (BackupState.setAuto) until the
+     * user changes it or it answers `no_backup`. With none heard, null: the
+     * first such announce makes it (_onNodeHeard).
+     */
+    _backupNode(choose = false) {
+        const home = this._cfg?.rfedNodeHash ?? "";
+        const node = this._backup.node(home);
+        if (node || !choose || !this._backup.on || this._backup.chosen) return node;
+        const picked = this._nodesHeard.choose(home, [...this._backupRefused]);
+        if (!picked) return null;
+        this._backup.setAuto(picked.node);
+        if (picked.key) this._backup.setPublicKey(picked.node, picked.key);
+        console.log(`[retichat] 🛟 Backup node chosen: "${picked.name}" ${picked.node.slice(0,8)}, ${picked.hops ?? "?"} hop(s) away, the nearest other node heard that takes backups (RFed.md §7.3)`);
+        Harness.event("rfed-backup-chosen", { node: picked.node.slice(0, 8), hops: picked.hops });
+        this._tellBackupState();
+        return picked.node;
+    },
+
+    /** The backup node in use at a start (connect; RFed.md §7.3, the plan's
+     *  §7): the backup while its registration is activated, so that a device
+     *  whose home stays down keeps the backup it was using, and home is
+     *  linked again once its announce is heard (_probeHome); null, home,
+     *  otherwise. */
+    _backupInUseAtStart() {
+        const activated = this._backup.activated;
+        if (!activated || activated !== this._backupNode()) return null;
+        console.log(`[retichat] 🛟 The backup ${activated.slice(0,8)} is activated: it is the node in use until the home node answers again`);
+        return activated;
+    },
+
+    /** What the page shows of the backup (App's Settings): backup on, the
+     *  user's backup node or the automatic one, and the node in use when it
+     *  is the backup. */
+    backupState() {
+        const home = this._cfg?.rfedNodeHash ?? "";
+        return {
+            on: this._backup.on,
+            chosen: this._backup.chosen,
+            auto: this._backup.auto,
+            node: this._backup.node(home),
+            using: this._rfedUsing,
+        };
+    },
+
+    /** The page's listeners are told the backup changed (the Settings line:
+     *  which node is in use), as they are of a notice (_tellUser). */
+    _tellBackupState() {
+        this._onStatus.forEach(fn => fn(this._status));
+    },
+
+    /**
+     * An RFed node's rfed.link announce, any node's (RFed.md §2, §7.3): kept
+     * (NodesHeard) with its hops and key, for the automatic choice of a
+     * backup and for the links to a node beside the held link. The home
+     * node's key is kept as always (_catchRfedNodeAnnounce), and while the
+     * backup is in use its announce links home again (_probeHome). The
+     * backup node's key is kept across restarts (BackupState.publicKey), and
+     * what waited for its announce goes on: the backup brought in step. A
+     * node's announce that says it takes backups is, when a backup was
+     * wanted and none was known, the event that makes the automatic choice
+     * and goes on with what wanted it (the plan's §7).
+     */
+    _onNodeHeard(node, announce, event) {
+        const usable = Rfed.nodeUsable(announce);
+        const key = event.announce.identity?.getPublicKey?.()?.toString("hex") ?? null;
+        const known = this._nodesHeard.get(node);
+        this._nodesHeard.hear(node, { announce, usable, hops: Number.isInteger(event.hops) ? event.hops : null, key, event });
+        if (announce.backup) this._backupRefused.delete(node);
+        if (node === this._cfg.rfedNodeHash) {
+            if (!usable) return;
+            if (this._rfedNodeInUse() !== node) this._catchRfedNodeAnnounce(event);
+            // The plan's §7: home is linked again each time its announce is heard.
+            if (this._rfedUsing) this._probeHome("the home node announced");
+            return;
+        }
+        if (!usable) return;
+        if (!known) console.log(`[retichat] 🛟 RFed node "${announce.name}" ${node.slice(0,8)} heard, ${event.hops ?? "?"} hop(s) away${announce.backup ? ", takes backups" : ""}`);
+        const backup = this._backupNode();
+        if (node === backup) {
+            if (key) this._backup.setPublicKey(node, key);
+            const waits = this._backupInStepWaits;
+            this._backupInStepWaits = null;
+            if (waits) this._backupInStep(`${waits}; its announce heard`);
+            return;
+        }
+        if (!backup && this._backupWanted && announce.backup && this._backupNode(true)) {
+            const wanted = this._backupWanted;
+            this._backupWanted = null;
+            // Home down meanwhile: the switch over; in step otherwise (it
+            // looks for itself whether the backup is in use by then).
+            if (wanted.over) this._backupOver(wanted.why);
+            this._backupInStep(wanted.why);
+        }
+    },
+
+    /**
+     * The opening of the held link `link` at the node in use (RFed.md §3.1,
+     * §7.3; app-links set_hello, LinkOpening): the hello it says, kept in
+     * _rfedOpenings for _sayHello — active, with `since` only when it
+     * activates the backup registration (`sinceFrom` home: the seconds
+     * since this device last heard from home, counted as the hello goes) —
+     * and what its outcome means for the backup. At home every answer and
+     * push on it is this device hearing from home (_heardHomeOn). At the
+     * backup, its hello accepted activates the backup (_backupActivated),
+     * and said again there it says nil. An attempt that ends with no hello
+     * accepted is, at home, home down when nothing answered
+     * (lib/rfed_backup.js homeIsDown: a refused hello is an answer, and a
+     * link request this device's own exchange lost says nothing of home),
+     * which switches over (_backupOver); at the backup, the held link goes
+     * back to home, which the next event links (nothing is tried again on
+     * its own failure: DESIGN_PRINCIPLES §3).
+     */
+    _rfedOpening(link) {
+        const home = this._cfg?.rfedNodeHash ?? "";
+        const node = this._rfedNodeInUse();
+        const atHome = node === home;
+        const hello = { node, active: true, sinceFrom: atHome || this._backup.activated === node ? null : home };
+        this._rfedOpenings.set(link, hello);
+        if (atHome) this._heardHomeOn(link);
+        return {
+            accepted: () => {
+                if (atHome) return;
+                hello.sinceFrom = null;
+                this._backupActivated(node);
+            },
+            failed: ({ established, hello: said }) => {
+                const why = !established ? "its link never came up"
+                    : said ? `its hello was not accepted (${Rfed.describe(said)})` : "its link closed before its hello was answered";
+                if (!atHome) {
+                    console.warn(`[retichat] 🛟 The backup node ${node.slice(0,8)} could not be linked either (${why}): the held link goes back to the home node, which the next event links`);
+                    this._rfedRetarget(null, `the backup could not be linked: ${why}`, { redrive: false });
+                    return;
+                }
+                const answered = !!said && said.kind !== "unanswered";
+                if (!homeIsDown({ answered, lostByExchange: !!link.requestLostReason, exchangeDown: this._exchangeIsDown() })) return;
+                // After the close's own task: the switch over opens the next link.
+                Promise.resolve().then(() => this._backupOver(why));
+            },
+        };
+    },
+
+    /** Every answer and every push on `link`, a link to the home node, is
+     *  this device hearing from home (the plan's §7): the time the `since`
+     *  of a switch over counts from (BackupState.heardHome). */
+    _heardHomeOn(link) {
+        const home = this._cfg.rfedNodeHash;
+        const heard = () => this._backup.heardHome(home);
+        link.on("response", heard);
+        link.on("request", heard);
+    },
+
+    /** The backup `node` accepted the held link's active hello (RFed.md
+     *  §7.3): its registration is activated, kept so across restarts, and
+     *  it is the node in use until home answers again. */
+    _backupActivated(node) {
+        if (this._backup.activated === node) return;
+        this._backup.setActivated(node);
+        console.warn(`[retichat] 🛟 The backup registration at ${node.slice(0,8)} is activated: that node serves this device until the home node answers again`);
+        Harness.event("rfed-backup-activated", { node: node.slice(0, 8) });
+        this._tellBackupState();
+    },
+
+    /**
+     * Over (the plan's §7, RFed.md §7.3): the link to home could not be made
+     * (`why`: it never came up, or closed before its hello was answered:
+     * _rfedOpening), and a backup is known: home is down as the app sees
+     * it. The held link goes to the backup (_rfedRetarget), with an active
+     * hello and `since`, the seconds since this device last heard from home
+     * (nil when the backup is activated already); once the backup accepts
+     * it, it is recorded activated, and the whole run after a hello follows
+     * there. With no backup known while backup is on, the first node heard
+     * that takes backups is chosen and the switch made then (_onNodeHeard).
+     * Nothing while home came back meanwhile, or another attempt at it runs.
+     */
+    _backupOver(why) {
+        if (!this._rns || !ActiveTab.held || this._rfedForgetting || this._rfedUsing) return;
+        if (this._rfedCarrier() || this._rfedLinkPromises.has("link")) return;
+        const home = this._cfg.rfedNodeHash;
+        const backup = this._backupNode(true);
+        if (!backup) {
+            const choosing = this._backup.on && !this._backup.chosen;
+            if (choosing) this._backupWanted = { why: `home is down: ${why}`, over: true };
+            console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}), and no backup node is known${choosing ? ": the first node heard that takes backups is chosen" : this._backup.on ? "" : " (backup is off)"}`);
+            return;
+        }
+        const heard = this._nodesHeard.get(backup);
+        if (this._backupRefused.has(backup) || (heard && !heard.usable)) {
+            console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}), and the backup node ${backup.slice(0,8)} ${heard && !heard.usable ? `is of version ${heard.announce?.version}` : "takes no backups"}: not used`);
+            return;
+        }
+        const since = this._backup.activated === backup ? null : this._backup.since(home);
+        console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}): the backup node ${backup.slice(0,8)} is used, with an active hello (since ${since ?? "nil"})`);
+        Harness.event("rfed-backup-over", { home: home.slice(0, 8), backup: backup.slice(0, 8), since });
+        this._rfedRetarget(backup, `home is down: ${why}`);
+    },
+
+    /**
+     * The held link goes to `node` from now on (null: the home node), the
+     * node in use (RFed.md §7.3): the switch over (to the backup), the
+     * switch back, a backup that could not be linked, is of another version
+     * or is given up (to home). What this connection held of the node it
+     * leaves goes with it: its announce's reading, its hello, the
+     * subscriptions its hello listed, LXMF's terms there; with
+     * `propagation`, LXMF follows the node in use (_usePropagationOf). The
+     * held link at the node left, up or coming up, is the held link no
+     * more: it is handed back to the caller, who says the rest to it and
+     * closes it (null when there was none). With `redrive`, the held link
+     * opens at `node` once its announce is heard in this connection, as on
+     * any announce of the node in use (_markRfedServiceReady), or else its
+     * path is asked for and its announce is the event; without, nothing
+     * opens it now: the next event, or the next request that needs it.
+     */
+    _rfedRetarget(node, why, how = null) {
+        const { redrive = true, propagation = true } = how ?? {};
+        const leaving = this._rfedNodeInUse();
+        const left = this._rfedLinks.get("link") ?? this._rfedLinkPromises.get("link")?.link ?? null;
+        if (left) {
+            this._rfedLinks.delete("link");
+            this._rfedLinkPromises.delete("link");
+            this._rfedLinkState.set("link", RFED_LINK_IDLE);
+        }
+        this._rfedUsing = node;
+        const now = this._rfedNodeInUse();
+        console.log(`[retichat] 🛟 The node in use is now ${node ? "the backup" : "home"} ${now.slice(0,8)}, no longer ${leaving.slice(0,8)} (${why})`);
+        // One link to a node at a time: a hello on a second link there closes
+        // the first, and a silent one after the held link's would make the
+        // registration silent (RFed.md §3.2). A link of its own still open to
+        // the node the held link goes to now is let go.
+        for (const visit of this._rfedVisits) {
+            if (this._rfedOpenings.get(visit)?.node === now) visit.close();
+        }
+        this._rfedServiceReady.delete("link");
+        this._rfedNode = null;
+        this._rfedHello = null;
+        this._rfedHelloAgainInFlight = null;
+        this._rfedLxmfTerms = null;
+        this._rfedSubscriptionPromises.clear();
+        if (propagation) this._usePropagationOf(now, why);
+        const heard = this._nodesHeard.get(now);
+        if (heard?.usable && heard.event) {
+            this._rfedNode = heard.announce;
+            if (redrive) {
+                this._markRfedServiceReady(["link"], heard.event);
+            } else {
+                // Ready, and the requests that waited for it go now; no
+                // attempt is started here.
+                this._rfedServiceReady.add("link");
+                const waiters = this._rfedServiceWaiters.get("link") || [];
+                this._rfedServiceWaiters.delete("link");
+                waiters.forEach(waiter => waiter.resolve());
+            }
+        } else if (redrive) {
+            this._askRfedAnnounce(`the held link goes there: ${why}`);
+        }
+        this._tellBackupState();
+        return left;
+    },
+
+    /**
+     * LXMF follows the RFed node in use (the plan's §7: while the backup is
+     * activated, its lxmf.propagation is this device's propagation node),
+     * unless the user set an override. When it changes, the propagation link
+     * to the one left is closed (superseded, so nothing re-opens it), its
+     * key is let go, and the new one's path is asked for: its announce
+     * brings its key and terms, and opens its link (_initPropagation), on
+     * which what is parked for propagation goes (_flushPropagation).
+     */
+    _usePropagationOf(rfedNode, why) {
+        if (!this._cfg || this._cfg.lxmfPropagationOverride || !rfedNode) return;
+        const hash = Rfed.propagationAddress(rfedNode);
+        if (hash === this._cfg.propagationNodeHash) return;
+        console.log(`[retichat] 🛟 LXMF propagation node: ${hash.slice(0,12)}..., the RFed node in use's (${why})`);
+        this._cfg.propagationNodeHash = hash;
+        this._cfg.propagationNodePubKey = "";
+        this._propLinkReject?.(new Error("the propagation node changed"));
+        this._propLinkPromise = null;
+        this._propLinkResolve = null;
+        this._propLinkReject = null;
+        // Nulled before close() so its "close" is a superseded one.
+        const propLink = this._propLink;
+        this._propLink = null;
+        try { propLink?.close(); } catch (e) {}
+        this._propagationPathRequested = false;
+        if (this._rns) this._requestPropagationPath();
+    },
+
+    /**
+     * Before the run after a hello on the held link `link` (its _takeHello
+     * loop): when it is home's hello while the backup is activated, or while
+     * the switch back runs, the switch back goes first (RFed.md §7.3), so
+     * what waits at the backup is in before home's run reckons its
+     * differences (DESIGN_PRINCIPLES §5).
+     */
+    async _backupBeforeRun(link) {
+        if (this._rfedOpenings.get(link)?.node !== this._cfg?.rfedNodeHash) return;
+        if (this._backupBackRun || this._backup.activated) await this._backupBack("the home node accepted the held link's hello");
+    },
+
+    /**
+     * Back (the plan's §7, RFed.md §7.3): home accepted a hello while the
+     * backup is activated (`why`). Home is the node in use again
+     * (_rfedRetarget). At the backup, a silent hello, which queues and wakes
+     * nothing more for the device there (§7.2), then a pull of what that
+     * answer lists as waiting (_pullWaitingOn), and the link is closed:
+     * saying the silent hello first leaves nothing queued at the backup.
+     * On the link that was held there when it is up (app-links: set_hello
+     * false, nil, then the hello again), on a link of its own otherwise
+     * (_rfedVisit). The backup is recorded silent once it accepted that
+     * hello; one not accepted leaves it activated, and the next hello home
+     * accepts makes it silent. LXMF follows home once that is done. Then
+     * the backup is brought in step (_backupInStep). One at a time:
+     * resolves, never rejects, with whether the backup is silent now.
+     */
+    _backupBack(why) {
+        if (this._backupBackRun) return this._backupBackRun;
+        const run = (async () => {
+            const backup = this._backup.activated;
+            const left = this._rfedUsing ? this._rfedRetarget(null, `home answered: ${why}`, { propagation: false }) : null;
+            if (!backup) {
+                // The backup never accepted the hello that activates it:
+                // nothing to make silent there.
+                left?.close();
+                this._usePropagationOf(this._rfedNodeInUse(), "home answered");
+                return false;
+            }
+            console.log(`[retichat] 🛟 Home answered (${why}): the backup ${backup.slice(0,8)} is made silent, and what waits there is pulled`);
+            let silent;
+            if (left?.status === Link.ACTIVE && this._rfedOpenings.get(left)?.node === backup) {
+                this._rfedOpenings.set(left, { node: backup, active: false, sinceFrom: null });
+                silent = await this._sayHello(left);
+                if (silent.ok) await this._pullWaitingOn(left, silent, backup);
+                left.close();
+            } else {
+                left?.close();
+                const visit = await this._rfedVisit(backup, { active: false, why: "the switch back" }, (link, hello) =>
+                    (hello.ok ? this._pullWaitingOn(link, hello, backup) : null));
+                silent = visit.hello;
+            }
+            this._usePropagationOf(this._rfedNodeInUse(), "home answered");
+            if (silent.ok) {
+                this._backup.setActivated(null);
+                console.log(`[retichat] 🛟 The backup ${backup.slice(0,8)} is silent again: the home node ${this._cfg.rfedNodeHash.slice(0,8)} serves this device`);
+                Harness.event("rfed-backup-back", { home: this._cfg.rfedNodeHash.slice(0, 8), backup: backup.slice(0, 8) });
+            } else {
+                console.warn(`[retichat] 🛟 The backup ${backup.slice(0,8)} was not made silent (${Rfed.describe(silent)}): the next hello home accepts makes it silent`);
+            }
+            this._tellBackupState();
+            return silent.ok;
+        })().catch((e) => {
+            console.error(`[retichat] 🛟 The switch back failed: ${e?.message ?? e}`);
+            return false;
+        });
+        this._backupBackRun = run;
+        run.finally(() => {
+            if (this._backupBackRun === run) this._backupBackRun = null;
+            this._backupInStep("after the switch back");
+        });
+        return run;
+    },
+
+    /**
+     * While the backup is in use (_rfedUsing), home is linked again at each
+     * start, each page resume or exchange return, and each announce of home
+     * (the plan's §7; a browser is never woken, so these are the web's
+     * wakes): a link of its own beside the held link at the backup, with an
+     * active hello, once home's announce is heard in this connection (its
+     * key, its version 3) and while the exchange is up (its return is the
+     * event otherwise). The first hello home accepts is the switch back
+     * (_backupBack); a refusal or none leaves the backup in use until the
+     * next event. One at a time.
+     */
+    _probeHome(trigger) {
+        if (!this._rns || !ActiveTab.held || !this._rfedUsing || this._rfedProbe || this._rfedForgetting) return;
+        const home = this._cfg.rfedNodeHash;
+        if (!this._nodesHeard.get(home)?.usable || this._exchangeIsDown()) return;
+        console.log(`[retichat] 🛟 The backup is in use: linking the home node ${home.slice(0,8)} again (${trigger})`);
+        const probe = this._rfedVisit(home, { active: true, why: `home again: ${trigger}` }, async (link, hello) => {
+            if (!hello.ok) {
+                console.log(`[retichat] 🛟 The home node ${home.slice(0,8)} refused the hello (${Rfed.describe(hello)}): the backup stays in use`);
+                return false;
+            }
+            await this._backupBack(`home answered (${trigger})`);
+            return true;
+        }).then((visit) => {
+            if (!visit.up || visit.hello?.kind === "unanswered") console.log(`[retichat] 🛟 The home node ${home.slice(0,8)} could not be linked (${trigger}): the backup stays in use`);
+        }).finally(() => {
+            if (this._rfedProbe === probe) this._rfedProbe = null;
+        });
+        this._rfedProbe = probe;
+    },
+
+    /**
+     * The backup brought in step (the plan's §7; RFed.md §7.3: "when its
+     * registrations change, and before they expire"): after the run that
+     * follows a hello at home, after the switch back, and after any change
+     * to this device's own registrations (a channel joined or left, the
+     * Distro made, adopted or forgotten; a browser has no relays). One run at
+     * a time; a change during a run asks for one more after it
+     * (lib/rfed_backup.js OneRunAtATime). Resolves when the run that covers
+     * this ask has ended.
+     */
+    _backupInStep(why) {
+        this._backupInStepRuns ??= new OneRunAtATime((reason) => this._runBackupInStep(reason), { what: "Bringing the backup in step" });
+        return this._backupInStepRuns.ask(why);
+    },
+
+    /**
+     * One run of _backupInStep: when this device's lists differ from what
+     * was last brought to the backup, or the hello that brought them is a
+     * day old or more (BackupState.inStepDue), a link of its own to the
+     * backup (_rfedVisit), a silent hello there, the differences
+     * (_bringBackupInStep), nothing pulled, and the link closed; what was
+     * brought is kept, with that hello's time. Not while the backup is the
+     * node in use or activated: what changes goes to it then as to any node
+     * in use, and the switch back asks again. A backup not known yet is
+     * chosen when one is heard (_backupNode); one whose announce is not
+     * heard yet is brought in step on it (_onNodeHeard); while the exchange
+     * is down nothing goes (its return brings a hello at home, whose run
+     * asks again). A silent hello refused `no_backup` gives the node up
+     * (_backupRefusedAt).
+     */
+    async _runBackupInStep(why) {
+        if (!this._rns || !ActiveTab.held || this._rfedForgetting || !this._cfg?.rfedNodeHash) return;
+        if (this._rfedUsing || this._backup.activated) return;
+        const backup = this._backupNode(true);
+        if (!backup) {
+            if (this._backup.on && !this._backup.chosen && !this._backupWanted) {
+                console.log(`[retichat] 🛟 A backup node is wanted (${why}), and none that takes backups is heard yet: the first one heard is chosen`);
+                this._backupWanted = { why, over: false };
+            }
+            return;
+        }
+        if (this._backupRefused.has(backup)) return;
+        const own = this._rfedOwn();
+        const due = this._backup.inStepDue(backup, own);
+        if (!due) return;
+        if (!this._nodesHeard.get(backup)?.usable) {
+            if (!this._backupInStepWaits) {
+                const address = Rfed.linkAddress(backup);
+                try {
+                    this._rns.transport.requestPath(address);
+                    console.log(`[retichat] 🛟 The backup node ${backup.slice(0,8)} is to be brought in step (${due}): its announce is asked for (rfed.link ${address.slice(0,12)}...)`);
+                } catch (e) {
+                    console.warn(`[retichat] Path request for the backup node's rfed.link failed: ${e.message}`);
+                }
+            }
+            this._backupInStepWaits = why;
+            return;
+        }
+        if (this._exchangeIsDown()) return;
+        console.log(`[retichat] 🛟 The backup node ${backup.slice(0,8)} is brought in step (${why}: ${due})`);
+        let saidAt = null;
+        const visit = await this._rfedVisit(backup, { active: false, why: "the backup brought in step" }, async (link, hello) => {
+            saidAt = Date.now();
+            if (!hello.ok) {
+                if (Rfed.isRefused(hello, Rfed.REASON.NO_BACKUP)) await this._backupRefusedAt(link, backup);
+                else console.warn(`[retichat] 🛟 The backup node ${backup.slice(0,8)} did not accept the silent hello (${Rfed.describe(hello)}): the next chance brings it in step`);
+                return false;
+            }
+            return this._bringBackupInStep(link, hello, own, backup);
+        });
+        if (visit.result === true) {
+            this._backup.setBrought(backup, own, saidAt);
+            console.log(`[retichat] 🛟 The backup node ${backup.slice(0,8)} is in step: the link to it is closed`);
+            Harness.event("rfed-backup-in-step", { node: backup.slice(0, 8) });
+        } else if (!visit.up || visit.hello?.kind === "unanswered") {
+            console.log(`[retichat] 🛟 The backup node ${backup.slice(0,8)} could not be linked: the next chance brings it in step`);
+        }
+    },
+
+    /**
+     * The backup `backup` brought in step on `link`, its silent hello
+     * answered `hello` (the plan's §7): the same differences as after a
+     * hello at home (lib/rfed.js afterHello against this device's own lists
+     * `own`, _rfedOwn), in the same order, and nothing pulled. The Distro: a
+     * registration under one this device no longer holds removed; its own
+     * registered when the node lists none, and its announce handed in by
+     * §5.2's rules there (BackupState.distroAnnounceDue); the relays: a
+     * browser has none, so one the node lists is removed; then the
+     * channels, each with its wake flag (false: a browser is never woken).
+     * Resolves to whether the node took every one.
+     */
+    async _bringBackupInStep(link, hello, own, backup) {
+        const after = Rfed.afterHello(own, hello);
+        const at = backup.slice(0, 8);
+        console.log(`[retichat] 🛟 Backup ${at}: subscribe ${after.subscribe.length}, unsubscribe ${after.unsubscribe.length}, `
+            + `Distro register ${after.registerDistros.length}/unregister ${after.unregisterDistros.length}/announce ${after.announceDistros.length}, `
+            + `relays -${after.unregisterRelays.length}; nothing pulled`);
+        let all = true;
+        const ask = async (path, data, what) => {
+            const read = await this._rfedOn(link, path, data);
+            if (!read.ok) {
+                all = false;
+                console.warn(`[retichat] 🛟 Backup ${at}: ${what}: not taken (${Rfed.describe(read)})`);
+            }
+            return read.ok;
+        };
+        for (const distro of after.unregisterDistros) {
+            await ask(Rfed.PATH.DISTRO_UNREGISTER, Rfed.distroUnregister(distro), `the registration under ${distro.slice(0,8)} removed`);
+        }
+        if (DistroManager.has) {
+            const mine = DistroManager.lxmfDeliveryHash;
+            const appData = this._distroAppData();
+            let due = null;
+            if (after.registerDistros.includes(mine)) {
+                const signature = Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.getPublicKey());
+                if (await ask(Rfed.PATH.DISTRO_REGISTER, Rfed.distroRegister(DistroManager.identity.getPublicKey(), signature), "the Distro registered")) {
+                    due = "registered: the node holds none";
+                }
+            } else if (after.announceDistros.includes(mine)) {
+                due = "the node holds none";
+            } else {
+                due = this._backup.distroAnnounceDue(backup, mine, appData.toString("hex"), RFED_DISTRO_ANNOUNCE_AGAIN_MS);
+            }
+            if (due) {
+                const announce = Rfed.distroAnnounceData(DistroManager.identity, { appData });
+                if (await ask(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false), `the Distro's announce (${due})`)) {
+                    this._backup.setDistroAnnounced(backup, mine, appData.toString("hex"));
+                }
+            }
+        }
+        for (const [wake, bridge] of after.unregisterRelays) {
+            await ask(Rfed.PATH.NOTIFY_UNREGISTER, Rfed.notifyUnregister(wake, bridge), `a relay listed (${wake.slice(0,8)}), which a browser does not have, removed`);
+        }
+        for (const channel of after.unsubscribe) {
+            await ask(Rfed.PATH.CHANNEL_UNSUBSCRIBE, Rfed.channelUnsubscribe(channel), `#${channel.slice(0,8)} unsubscribed`);
+        }
+        for (const [channel, wake] of after.subscribe) {
+            await ask(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(channel, wake), `#${channel.slice(0,8)} subscribed`);
+        }
+        return all;
+    },
+
+    /**
+     * The backup `backup` refused the silent hello on `link` with
+     * `no_backup` (RFed.md §7.1: its settings say backup = no). It is given
+     * up (the plan's §7): `/forget` on the same link, which a node takes
+     * before any hello is accepted (§3.1 item 5); the automatic choice is
+     * let go, and the node is not chosen again in this connection unless
+     * its announce says it takes backups; a node the user chose stays
+     * theirs, unused. Another one is chosen at the next chance (asked now:
+     * the refusal is the event).
+     */
+    async _backupRefusedAt(link, backup) {
+        console.warn(`[retichat] 🛟 The backup node ${backup.slice(0,8)} takes no backups (no_backup): it is given up`);
+        this._backupRefused.add(backup);
+        if (this._backup.auto === backup) this._backup.setAuto(null);
+        const read = await this._rfedOn(link, Rfed.PATH.FORGET, Rfed.nothing());
+        console.log(`[retichat] /forget at the RFed node ${backup.slice(0,8)} (it takes no backups): ${read.ok ? "forgotten" : `not answered true (${Rfed.describe(read)})`}`);
+        Harness.event("rfed-backup-refused", { node: backup.slice(0, 8) });
+        this._tellBackupState();
+        this._backupInStep("the backup node takes no backups");
+    },
+
+    /**
+     * Giving up the node `node` beside the held link (the plan's §7, RFed.md
+     * §7.3): another home or backup chosen, backup switched off, or the
+     * identity removed (`pull` false). A hello there, active or silent as it
+     * was (`active`), a pull of what its answer lists as waiting
+     * (_pullWaitingOn), then `/forget` (§3.6), also when the hello was
+     * refused (§3.1 item 5 takes /forget before a hello is accepted); with
+     * `pull` false, `/forget` in place of the hello (§3.1 item 1). The node
+     * in use given up (the backup while activated) gives the held link to
+     * home first (_rfedRetarget: nothing opens it now; the next connection
+     * does), and all of it goes on the link that was held there; any other
+     * node gets a link of its own (_rfedVisit). A node that cannot be linked
+     * is not told: what is registered there ends by itself (§10). Resolves,
+     * never rejects, with whether the node answered `/forget` with `[true]`.
+     */
+    async _giveUpNode(node, why, { active, pull = true }) {
+        if (!this._rns || !node || !IdMgr.has) return false;
+        const forget = async (link, hello) => {
+            if (hello && !hello.ok) console.log(`[retichat] 🛟 ${node.slice(0,8)} did not accept the hello (${Rfed.describe(hello)}): /forget all the same`);
+            if (hello?.ok) await this._pullWaitingOn(link, hello, node);
+            const read = await this._rfedOn(link, Rfed.PATH.FORGET, Rfed.nothing());
+            console.log(`[retichat] /forget at the RFed node ${node.slice(0,8)} (${why}): ${read.ok ? "forgotten" : `not answered true (${Rfed.describe(read)})`}`);
+            Harness.event("rfed-forget", { node: node.slice(0, 8), why, ok: read.ok });
+            return read.ok;
+        };
+        if (this._rfedUsing === node) {
+            // LXMF follows home once what waits there is pulled (LXMF's
+            // own among it, on the propagation link that is still that
+            // node's).
+            const left = this._rfedRetarget(null, why, { redrive: false, propagation: false });
+            let forgotten = null;
+            if (left?.status === Link.ACTIVE) {
+                let hello = null;
+                if (pull) {
+                    this._rfedOpenings.set(left, { node, active, sinceFrom: null });
+                    hello = await this._sayHello(left);
+                }
+                forgotten = await forget(left, hello);
+            }
+            left?.close();
+            this._usePropagationOf(this._rfedNodeInUse(), why);
+            if (forgotten !== null) return forgotten;
+        }
+        const visit = await this._rfedVisit(node, { active, hello: pull, why }, forget);
+        if (visit.result === null) console.warn(`[retichat] /forget (${why}): the RFed node ${node.slice(0,8)} could not be linked: not told, what is registered there ends by itself`);
+        return visit.result === true;
+    },
+
+    /**
+     * The identity is removed from the app (RFed.md §7.3, `why`): /forget at
+     * each of its nodes, home and the backup, nothing pulled; a browser has
+     * no bridge to tell (§6.4). Resolves, never rejects, once both are done.
+     */
+    async _forgetEverywhere(why) {
+        const backup = this._backupNode();
+        const atBackup = this._backup.activated === backup;
+        const forgotten = await this._forgetAtNode(why, false);
+        if (!backup) return forgotten;
+        return (await this._giveUpNode(backup, why, { active: atBackup, pull: false })) && forgotten;
+    },
+
+    /**
+     * Settings saved with backup `on` and the user's backup node `chosen`
+     * (null: automatic) beside the home node `home` (the plan's §7). The
+     * backup node this gives up (backup switched off, another one chosen,
+     * or it is home now) is given up on this connection, before the change
+     * (_giveUpNode: a hello as it was there, a pull, /forget); then the
+     * change is kept (BackupState), the automatic choice let go when it is
+     * home now, and the activation when it was at a node no longer the
+     * backup. Resolves, never rejects.
+     */
+    async _backupSettingsChanged({ home, on, chosen }) {
+        const before = this._backup.node(this._cfg?.rfedNodeHash ?? "");
+        const auto = this._backup.auto === home ? null : this._backup.auto;
+        const wanted = chosen ?? auto;
+        const after = on && wanted && wanted !== home ? wanted : null;
+        if (before && before !== after && before !== home) {
+            const why = !on ? "backup is switched off" : "the user chose another backup node";
+            await this._giveUpNode(before, why, { active: this._backup.activated === before });
+        }
+        this._backup.setOn(on);
+        this._backup.setChosen(chosen);
+        if (auto !== this._backup.auto) this._backup.setAuto(auto);
+        if (this._backup.activated && this._backup.activated !== after) this._backup.setActivated(null);
+    },
+
+    /**
+     * A link of its own to the RFed node `node` (RFed.md §3.1), beside the
+     * held link: the backup brought in step, the switch back, a node given
+     * up, and home linked again while the backup is in use (the plan's §7).
+     * On it, Reticulum's identify, then `/hello [active, nil]` (`hello`
+     * false: none, for a `/forget` said in its place, §3.1 item 1), and
+     * nothing else until it is answered; then `body(link, answer)` runs
+     * with that answer read (lib/rfed.js readHello: accepted or refused;
+     * null with no hello), and the link is closed when it ends (ours,
+     * INITIATOR_CLOSED: nothing re-opens it). The node's pushes on it are
+     * answered as on the held link (_onRfedLinkPush): an active hello makes
+     * it the device's link there (§3.2). On a link to home every answer and
+     * push is this device hearing from home. The node's key is its
+     * announce's (_rfedKeyOf); with none known, nothing is sent. Resolves,
+     * never rejects, with { up, hello, result }: `up` false when the link
+     * never came up; `hello` unanswered when no answer came, and then the
+     * body is not run; `result` the body's, null when it did not run.
+     */
+    async _rfedVisit(node, { active, hello: sayHello = true, why }, body) {
+        let destination;
+        try {
+            destination = this._rfedDestOf(node);
+        } catch (e) {
+            console.warn(`[retichat] 🛟 No link to the RFed node ${node.slice(0,8)} (${why}): ${e.message}`);
+            return { up: false, hello: Rfed.unanswered(e.message), result: null };
+        }
+        const link = new Link();
+        link.setResourceStrategy(Link.ACCEPT_ALL);
+        link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
+        link.on("request", ({ requestId, path, data }) => this._onRfedLinkPush(link, requestId, path, data));
+        this._rfedOpenings.set(link, { node, active, sinceFrom: null });
+        if (node === this._cfg?.rfedNodeHash) this._heardHomeOn(link);
+        this._rfedVisits.add(link);
+        const startedAt = Date.now();
+        const came = new Promise((resolve) => {
+            link.on("established", () => resolve(true));
+            link.on("close", () => resolve(false));
+        });
+        link.establish(destination);
+        if (!(await came)) {
+            this._rfedVisits.delete(link);
+            console.log(`[retichat] 🛟 The link to the RFed node ${node.slice(0,8)} (${why}) did not come up`);
+            return { up: false, hello: Rfed.unanswered("the link did not come up"), result: null };
+        }
+        console.log(`[retichat] 🛟 Linked to the RFed node ${node.slice(0,8)} after ${Date.now() - startedAt}ms (${why}): identify, then ${sayHello ? `a ${active ? "active" : "silent"} hello` : "/forget in place of a hello"}`);
+        link.identify(IdMgr.id);
+        let answer = null;
+        let result = null;
+        try {
+            if (sayHello) answer = await this._sayHello(link);
+            if (!answer || answer.kind !== "unanswered") result = await body(link, answer);
+        } catch (e) {
+            console.error(`[retichat] 🛟 At the RFed node ${node.slice(0,8)} (${why}): ${e?.message ?? e}`);
+        } finally {
+            this._rfedVisits.delete(link);
+            link.close();
+        }
+        return { up: true, hello: answer, result };
+    },
+
+    /** A request `path` with `packedValue` on `link`, a link beside the held
+     *  one (_rfedVisit) or one it let go (RFed.md §3.3), its answer read
+     *  with `read` (lib/rfed.js readAccepted, or readPage for a pull).
+     *  Never rejects: no answer reads as unanswered. */
+    async _rfedOn(link, path, packedValue, read = Rfed.readAccepted) {
+        try {
+            const requestId = link.sendRequestPacked(path, packedValue, { timeoutMs: rfedRequestTimeoutMs(link) });
+            return read(await link.responseFor(requestId));
+        } catch (e) {
+            return Rfed.unanswered(e.message);
+        }
+    },
+
+    /**
+     * What `hello`'s answer at the node `node` lists as waiting (RFed.md
+     * §3.2, list 4), pulled on `link`: the switch back at the backup, a node
+     * given up. The Distros' queue with `/distro/pull`, page after page
+     * while the node says more, then each listed channel this device holds
+     * with `/channel/pull`, up to RFED_HELLO_PULL_PAGES pages (§3.5); each
+     * item is handed on as the held link's pulls hand theirs
+     * (_handleDistroBlob, _handleChannelPacket). An item can come from both
+     * nodes (§7.2): it is known by its hash. LXMF held there (position 5)
+     * is fetched with LXMF's own /get when this device's propagation link
+     * is that node's (the backup while activated); otherwise LXMF keeps it
+     * there. Never rejects: a page not answered ends that pull, said.
+     * Resolves with how many items came.
+     */
+    async _pullWaitingOn(link, hello, node) {
+        const after = Rfed.afterHello(this._rfedOwn(), hello);
+        const at = node.slice(0, 8);
+        let items = 0;
+        if (after.pullDistros) {
+            for (let more = true; more && link.status === Link.ACTIVE;) {
+                const page = await this._rfedOn(link, Rfed.PATH.DISTRO_PULL, Rfed.nothing(), Rfed.readPage);
+                if (!page.ok) {
+                    console.warn(`[distro] 📬 PULL at ${at} not answered with a page (${Rfed.describe(page)})`);
+                    break;
+                }
+                for (const message of page.items) this._handleDistroBlob(message.subarray(0, 16), message);
+                items += page.items.length;
+                more = page.more && page.items.length > 0;
+            }
+        }
+        for (const channel of after.pullChannels) {
+            const ch = ChannelStore.getByHash(channel);
+            if (!ch) continue;
+            const channelBytes = Buffer.from(channel, "hex");
+            for (let pages = 0, more = true; more && pages < RFED_HELLO_PULL_PAGES && link.status === Link.ACTIVE; pages++) {
+                const page = await this._rfedOn(link, Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(channelBytes), Rfed.readPage);
+                if (!page.ok) {
+                    console.warn(`[retichat] 📡 channel PULL of #${ch.channelName} at ${at} not answered with a page (${Rfed.describe(page)})`);
+                    break;
+                }
+                for (const post of page.items) this._handleChannelPacket(Buffer.concat([channelBytes, post]));
+                items += page.items.length;
+                more = page.more && page.items.length > 0;
+            }
+        }
+        if (after.fetchLxmf) {
+            if (this._cfg.propagationNodeHash === Rfed.propagationAddress(node) && this._propLink?.status === Link.ACTIVE) {
+                await this._fetchPropagatedMessages();
+            } else {
+                console.log(`[retichat] 🛟 ${hello.lxmfHeld} LXMF message(s) held at ${at}: not this device's propagation node, so LXMF keeps them there`);
+            }
+        }
+        console.log(`[retichat] 🛟 ${items} item(s) that waited at ${at} pulled`);
+        return items;
     },
 
     /**
@@ -9204,7 +10189,7 @@ const RnsClient = {
      *  (or never). */
     _distroAnnounceDue(distro) {
         const last = sGet("rfedDistroAnnounced");
-        if (!last || last.node !== this._cfg.rfedNodeHash || last.distro !== distro || !Number.isFinite(last.at)) {
+        if (!last || last.node !== this._rfedNodeInUse() || last.distro !== distro || !Number.isFinite(last.at)) {
             return "this device has handed none in at this node";
         }
         if (last.appData !== this._distroAppData().toString("hex")) return "what it says has changed";
@@ -9238,7 +10223,7 @@ const RnsClient = {
                 return false;
             }
             if (read.ok) {
-                sSet("rfedDistroAnnounced", { node: this._cfg.rfedNodeHash, distro: DistroManager.lxmfDeliveryHash, at: Date.now(), appData: appData.toString("hex") });
+                sSet("rfedDistroAnnounced", { node: this._rfedNodeInUse(), distro: DistroManager.lxmfDeliveryHash, at: Date.now(), appData: appData.toString("hex") });
                 console.log(`[distro] 📡 RFed is now announcing the distro address (${DistroManager.hash.slice(0,12)}...)${why ? ` — ${why}` : ""}`);
                 return true;
             }
@@ -10174,6 +11159,21 @@ const RnsClient = {
         this._rfedHelloParked = null;
         this._rfedHelloAgainInFlight = null;
         this._rfedForgetting = null;
+        // The backup, as this connection held it (RFed.md §7.3): the node in
+        // use is decided again at the next start (connect), the nodes heard
+        // and the refusals are this connection's, and its links beside the
+        // held one close (what they carried is decided by their close).
+        this._rfedUsing = null;
+        this._nodesHeard.clear();
+        this._backupRefused.clear();
+        this._backupWanted = null;
+        this._backupInStepWaits = null;
+        this._rfedProbe = null;
+        this._backupBackRun = null;
+        for (const link of this._rfedVisits) {
+            try { link.close(); } catch(e) {}
+        }
+        this._rfedVisits.clear();
         this._pendingTickets.clear();
         // The uploads made for the distro that still wait for their proof:
         // none can come now (the proof's entry goes just below, and the
@@ -10265,6 +11265,13 @@ DistroManager.onChange(() => RnsClient._dropMembershipOwedToOtherDistros());
 // replaced goes, and so do the known siblings of a distro no group here uses.
 // Its owed group syncs stay owed (§10.5, kept by the line above).
 DistroManager.onChange(() => RnsClient._onDistroChangedForGroups());
+// The backup is brought in step after any change to this device's own
+// registrations (app-links APPS-NEW-PROTOCOL-PLAN.md §7): a channel joined
+// or left, the Distro made, adopted or forgotten; a browser has no relays.
+// Each runs once now too (onChange), before any connection: nothing goes
+// then (_runBackupInStep).
+ChannelStore.onChange(() => RnsClient._backupInStep("this device's channels changed"));
+DistroManager.onChange(() => RnsClient._backupInStep("this device's Distro changed"));
 
 // =========================================================================
 //  UI HELPERS
@@ -12643,6 +13650,12 @@ const App = {
                 return Destination.hash({hash: rfedBytes}, "lxmf", "propagation").toString("hex");
             } catch(e) { return ""; }
         })();
+        // The backup (RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7):
+        // under the RFed node, the switch (on by default), the backup node
+        // (empty: chosen automatically, and the one chosen shown), and while
+        // the backup is in use, a line that says so.
+        const backup = RnsClient.backupState();
+        const clearBackupRefusal = () => { const el = document.getElementById("cfg-backup-refusal"); if (el) el.textContent = ""; };
         body.appendChild(
             h("div", { className: "settings-section compact" },
                 h("h3", {}, "RFed & Propagation"),
@@ -12654,6 +13667,33 @@ const App = {
                     h("div", { className: "field-hint" },
                         "Root identity for propagation, notify and channel addresses."),
                 ),
+                h("div", { className: "settings-row" },
+                    h("span", { className: "row-label" }, "Backup node"),
+                    h("label", { className: "toggle" },
+                        h("input", { id: "cfg-backup-on", type: "checkbox", checked: backup.on }),
+                        h("span", { className: "slider" }),
+                    ),
+                ),
+                h("div", { className: "field-hint" },
+                    "A second RFed node keeps your channels and Distro too, and serves you while your RFed node cannot be reached."),
+                h("div", { className: "settings-field" },
+                    h("label", { htmlFor: "cfg-backup-node" }, "Backup RFed node"),
+                    h("input", { id: "cfg-backup-node", type: "text",
+                        value: backup.chosen || "",
+                        placeholder: backup.auto ? `${backup.auto} (chosen automatically)` : "Chosen automatically",
+                        onInput: clearBackupRefusal }),
+                    h("div", { className: "field-hint" },
+                        backup.chosen ? "Leave empty to have the nearest node that takes backups chosen automatically."
+                            : backup.auto ? `Empty: chosen automatically. Now ${backup.auto.slice(0,16)}…, the nearest node heard that takes backups.`
+                            : "Empty: the nearest node that takes backups is chosen automatically, once one is heard."),
+                    // Why Save refused the field (lib/rfed_backup.js
+                    // backupFieldRefusal), until it is edited.
+                    h("div", { className: "field-error", id: "cfg-backup-refusal", role: "alert" }),
+                ),
+                backup.using
+                    ? h("div", { className: "field-hint", id: "cfg-backup-in-use" },
+                        `Your RFed node cannot be reached right now, so Retichat is using your backup node ${backup.using.slice(0,16)}… It goes back to your RFed node once it answers again.`)
+                    : null,
                 h("div", { className: "settings-field" },
                     h("label", { htmlFor: "cfg-prop-override" }, "LXMF propagation override"),
                     h("input", { id: "cfg-prop-override", type: "text",
@@ -12892,15 +13932,37 @@ const App = {
         }
         const rfedHash = document.getElementById("cfg-rfed")?.value?.trim();
         const propOverride = document.getElementById("cfg-prop-override")?.value?.trim();
+        // The backup (app-links APPS-NEW-PROTOCOL-PLAN.md §7): its switch, and
+        // its node, empty for the automatic choice. A node that is no node's
+        // identity hash, or is the RFed node itself, is refused, and nothing
+        // is saved; the reason shows under the field until it is edited.
+        const backupOn = document.getElementById("cfg-backup-on")?.checked;
+        const backupText = document.getElementById("cfg-backup-node")?.value?.trim();
+        const backupSaved = backupOn !== undefined && backupText !== undefined;
+        const home = backupSaved ? ((rfedHash !== undefined ? rfedHash : RnsClient._cfg?.rfedNodeHash) || DEFAULT_CONFIG.rfedNodeHash).toLowerCase() : null;
+        const backupRefusal = backupSaved ? backupFieldRefusal(backupText, home) : null;
+        if (backupRefusal) {
+            console.warn(`[settings] backup RFed node ${backupText} refused: ${backupRefusal}`);
+            const el = document.getElementById("cfg-backup-refusal");
+            if (el) el.textContent = backupRefusal;
+            return;
+        }
         // RFed.md §3.6: the node this device gives up is told to forget it,
         // on this connection, before the change; the next connection's hello
         // registers it at the new one (the plan's §3.6, iOS RfedNotifyRegistrar
         // deregisterFrom). Its answer, or its failure, is the event the
         // change waits for; the Settings sheet closes at once.
         const givenUp = rfedHash !== undefined && rfedHash !== (RnsClient._cfg?.rfedNodeHash ?? "") ? RnsClient._forgetAtNode("the user chose another RFed node") : Promise.resolve(false);
+        // So is a backup node the change gives up (backup switched off,
+        // another one chosen, or it is the RFed node now), and the change is
+        // kept (RnsClient._backupSettingsChanged).
+        const backupGivenUp = backupSaved
+            ? RnsClient._backupSettingsChanged({ home, on: backupOn, chosen: nodeHash(backupText) })
+            : Promise.resolve();
         this.state.showSettings = false;
         this.render();
         await givenUp;
+        await backupGivenUp;
         if (exchangeUrl !== undefined) { RnsClient._cfg.exchangeUrl = exchangeUrl; sSet("exchangeUrl", exchangeUrl); }
         // rfedNodePubKey is deliberately not editable: it is learned from the
         // node's own announce (_catchRfedNodeAnnounce), and a hand-entered value
@@ -12915,10 +13977,11 @@ const App = {
         if (confirm("Delete your identity and ALL messages? This cannot be undone.")) {
             // The attachment bytes (IndexedDB) go with the messages.
             const done = () => { IdMgr.forget(); localStorage.clear(); location.reload(); };
-            // RFed.md §3.6: the node is told to forget this device before
-            // its identity goes (the plan's §3.6). Its answer, or its
-            // failure, is the event the deletion waits for.
-            RnsClient._forgetAtNode("the identity is removed").finally(() => {
+            // RFed.md §3.6, §7.3: each of its nodes, home and the backup, is
+            // told to forget this device before its identity goes (the
+            // plan's §3.6, §7). Their answers, or failures, are the event the
+            // deletion waits for.
+            RnsClient._forgetEverywhere("the identity is removed").finally(() => {
                 Attachments.clear().then(done, (e) => {
                     console.error("[attachments] could not delete the stored attachments:", e?.message || e);
                     done();

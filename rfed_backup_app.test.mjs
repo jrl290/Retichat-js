@@ -1,0 +1,813 @@
+// Backup in the web client (RFed-spec-next RFed.md §7; app-links
+// APPS-NEW-PROTOCOL-PLAN.md §7, "How each client does it (stage 7)"): the
+// shipped methods of app.js run here over scripted RFed nodes of the
+// standard, on links that stand in for Reticulum's (test_app_source.mjs
+// compiles each method out of app.js). What they do on the wire, node by
+// node:
+//   - the choice of the backup: the nearest other node heard whose announce
+//     says backup, never home, kept, let go at `no_backup`;
+//   - in step: a link of its own to the backup, a silent hello, the same
+//     differences as after a hello at home, nothing pulled, the link closed;
+//     one run at a time, a change during a run asking one more;
+//   - over: home's link cannot be made, so the held link goes to the backup
+//     with an active hello and `since`, the seconds since home was last
+//     heard; a refused hello at home is an answer, not a home that is down;
+//   - back: home answers again, so the backup gets a silent hello, what it
+//     lists as waiting is pulled, the link is closed, and home's run follows;
+//   - giving up a node: a hello as it was there, a pull, then /forget, also
+//     after a refused hello; the identity removed: /forget at each node;
+//   - the Settings: the switch, the field, and what Save does with them.
+// A browser is never woken (RFed.md §6: no bridge, no wake address), so no
+// wake names either node: the web's events are a start, the page coming
+// back and the exchange's return, and an announce of home.
+//
+// What the run after a hello does at a node is distro_first.test.mjs's;
+// here it is recorded ("run at <node>"). lib/rfed_backup.js's own rules are
+// rfed_backup.test.mjs's.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Buffer } from "node:buffer";
+
+import MsgPack from "./lib/rns/msgpack.js";
+import Identity from "./lib/rns/identity.js";
+import LXMF from "./lib/rns/lxmf/lxmf.js";
+import * as Rfed from "./lib/rfed.js";
+import { BackupState, NodesHeard, OneRunAtATime, KEY, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
+import Destination from "./lib/rns/destination.js";
+import { compile, constValue, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+
+const hex = (b) => Buffer.from(b).toString("hex");
+/** A value as the link hands it over: packed by the node, decoded by msgpackr. */
+const asSent = (value) => MsgPack.unpack(MsgPack.pack(value));
+const HOUR = 3600 * 1000;
+
+/** Let the links' events, the nodes' answers and the promise chains run. */
+async function settle(rounds = 60) {
+    for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+}
+
+/** A gate a node's answer waits on until the test opens it. */
+function gate() {
+    let open;
+    const opened = new Promise((resolve) => { open = resolve; });
+    return { wait: () => opened, open };
+}
+
+const CONSTS = Object.fromEntries([
+    "RFED_LINK_IDLE", "RFED_LINK_ESTABLISHING", "RFED_LINK_ESTABLISHED", "RFED_LINK_FAILED",
+    "RFED_PERSISTENT_KEYS", "RFED_PENDING_TIMEOUT_MS", "RFED_HELLO_RENEW_MS", "RFED_HELLO_PULL_PAGES",
+    "RFED_DISTRO_ANNOUNCE_AGAIN_MS",
+].map((name) => [name, constValue(name)]));
+
+/** The shipped methods this file runs. */
+const METHODS = [
+    // the held link at the node in use
+    "_ensureRfedLink(aspects)", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
+    "_onRfedLinkEstablished(key, link, hello)", "_takeHello(link, hello, comingUp)",
+    "_onRfedLinkClosed(key, link)", "_redriveRfedLink(key, trigger)", "_rfedPersistentBound(key)",
+    "_rfedDeferUntilAnnounce(key, label, run)", "_rfedRunPending(key)", "_waitForRfedService(aspects)",
+    "_markRfedServiceReady(aspects, event)", "_catchRfedNodeAnnounce(event)", "_onRfedLinkAnnounce(event)",
+    "_getRfedDest(aspects)", "_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])", "_rfedKeyOf(node)",
+    "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "async _rfedAsk(path, packedValue)",
+    "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)", "_rfedCarrier()", "_exchangeIsDown()",
+    "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", "_distroAppData()",
+    "async _forgetAtNode(why, pull = true)", "async _pullListedHere(hello)",
+    // the backup
+    "_rfedNodeInUse()", "_backupNode(choose = false)", "_backupInUseAtStart()", "backupState()", "_tellBackupState()",
+    "_onNodeHeard(node, announce, event)", "_rfedOpening(link)", "_heardHomeOn(link)", "_backupActivated(node)",
+    "_backupOver(why)", "_rfedRetarget(node, why, how = null)", "_usePropagationOf(rfedNode, why)",
+    "async _backupBeforeRun(link)", "_backupBack(why)", "_probeHome(trigger)", "_backupInStep(why)",
+    "async _runBackupInStep(why)", "async _bringBackupInStep(link, hello, own, backup)", "async _backupRefusedAt(link, backup)",
+    "async _giveUpNode(node, why, { active, pull = true })", "async _forgetEverywhere(why)",
+    "async _backupSettingsChanged({ home, on, chosen })",
+    "async _rfedVisit(node, { active, hello: sayHello = true, why }, body)",
+    "async _rfedOn(link, path, packedValue, read = Rfed.readAccepted)", "async _pullWaitingOn(link, hello, node)",
+];
+
+/**
+ * A scripted network: RFed nodes of the standard (`names`: the first is
+ * home), the device's page over them, and links between the two. A node
+ * that is down (`node.up = false`) never answers a link request: the link
+ * closes on its establishment timeout (TIMEOUT), at once here. A node that is
+ * up answers each request on a link from the device as the standard says,
+ * keeping the device's registration there (active or silent, its channels
+ * with their wake flags, its Distros and whether it holds their announce,
+ * its relays) and what waits for it (channel posts, Distro messages, LXMF
+ * held). `node.gate[path]` holds a request until the test opens it;
+ * `node.refuse[path]` refuses it with a reason.
+ *
+ * `wire` is what happened, in order: "<node> link" (a link made to it),
+ * "<node> /path [value]" (each request it took), "<node> closed" (a link to
+ * it closed by the device), "run at <node>" (the run after a hello).
+ */
+function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro = true, held = true } = {}) {
+    const wire = [];
+    const storage = memoryStorage();
+    const clock = { now: 1_800_000_000_000 };
+    const logged = { log: [], warn: [], error: [] };
+    const say = (level) => (...args) => logged[level].push(args.map(String).join(" "));
+    const console_ = { log: say("log"), warn: say("warn"), error: say("error") };
+    const events = [];
+    const Harness = { event: (kind, detail) => events.push([kind, detail]), error() {} };
+
+    const nodes = new Map();
+    for (const name of names) {
+        const identity = Identity.create();
+        nodes.set(name, {
+            name, identity, hash: hex(identity.hash), up: true, takesBackups: true,
+            registration: null, waiting: { channels: new Map(), distro: [] }, lxmfHeld: 0,
+            gate: {}, refuse: {},
+        });
+    }
+    const byHash = (h) => [...nodes.values()].find((n) => n.hash === h);
+    const nameOf = (h) => byHash(h)?.name ?? String(h).slice(0, 8);
+
+    // The device: its identity, its Distro, its channels (hashes of 16 bytes).
+    const me = Identity.create();
+    const distroIdentity = Identity.create();
+    const D = Rfed.distroAddress(distroIdentity.hash);
+    const channelHash = (name) => name.repeat(16);
+    const channelRows = channels.map((name) => ({ channelName: `#${name}`, channelHash: channelHash(name), isSubscribed: true }));
+    const ChannelStore = {
+        getAll: () => channelRows.slice(),
+        getByHash: (h) => channelRows.find((c) => c.channelHash === h) ?? null,
+        moveToNode: () => 0,
+    };
+    const DistroManager = distro
+        ? { has: true, identity: distroIdentity, hash: hex(distroIdentity.hash), lxmfDeliveryHash: D }
+        : { has: false, identity: null, hash: null, lxmfDeliveryHash: null };
+
+    /** What the node says to each request (RFed.md §3.2, §3.3). */
+    const answer = (node, path, value) => {
+        if (node.refuse[path]) return [false, node.refuse[path]];
+        const reg = node.registration;
+        switch (path) {
+            case "/hello": {
+                const [active] = value;
+                if (!active && !node.takesBackups) return [false, "no_backup"];
+                node.registration ??= { channels: new Map(), distros: new Map(), relays: [] };
+                node.registration.active = active;
+                const r = node.registration;
+                const waiting = [...node.waiting.channels].filter(([, posts]) => posts.length).map(([c, posts]) => [Buffer.from(c, "hex"), posts.length]);
+                if (node.waiting.distro.length) waiting.push([Buffer.from(D, "hex"), node.waiting.distro.length]);
+                return [true,
+                    [...r.channels].map(([c, w]) => [Buffer.from(c, "hex"), w]),
+                    [...r.distros].map(([d, holds]) => [Buffer.from(d, "hex"), holds]),
+                    r.relays.map(([w, b]) => [Buffer.from(w, "hex"), b === null ? null : Buffer.from(b, "hex")]),
+                    waiting, node.lxmfHeld, null];
+            }
+            case "/forget":
+                node.registration = null;
+                return [true];
+            case "/channel/pull": {
+                const posts = node.waiting.channels.get(hex(value)) ?? [];
+                node.waiting.channels.set(hex(value), []);
+                return [true, posts.map((p) => Buffer.from(p)), false];
+            }
+            case "/distro/pull": {
+                const messages = node.waiting.distro.splice(0);
+                return [true, messages.map((m) => Buffer.concat([Buffer.from(D, "hex"), Buffer.from(m)])), false];
+            }
+        }
+        if (!reg) return [false, "no_hello"];
+        switch (path) {
+            case "/channel/subscribe": reg.channels.set(hex(value[0]), value[1]); return [true];
+            case "/channel/unsubscribe": reg.channels.delete(hex(value)); return [true];
+            case "/distro/register": reg.distros.set(Rfed.distroAddress(Identity.fromPublicKey(Buffer.from(value[0])).hash), false); return [true];
+            case "/distro/announce": reg.distros.set(D, true); return [true];
+            case "/distro/unregister": reg.distros.delete(hex(value)); return [true];
+            case "/notify/unregister": reg.relays = reg.relays.filter(([w]) => w !== hex(value[0])); return [true];
+        }
+        return [false, "invalid"];
+    };
+    /** How a request reads on the wire. */
+    const label = (path, value) => {
+        if (path === "/hello") return `/hello [${value[0]}, ${value[1] === null ? "nil" : value[1]}]`;
+        if (path === "/channel/subscribe") return `/channel/subscribe ${hex(value[0]).slice(0, 2)}${value[1] ? " wake" : ""}`;
+        if (path === "/channel/unsubscribe" || path === "/channel/pull") return `${path} ${hex(value).slice(0, 2)}`;
+        return path;
+    };
+
+    let requestIds = 0;
+    const links = [];
+    class FakeLink {
+        static PENDING = 0x00; static ACTIVE = 0x02; static STALE = 0x03; static CLOSED = 0x04;
+        static TIMEOUT = 0x01; static INITIATOR_CLOSED = 0x02; static DESTINATION_CLOSED = 0x03; static ACCEPT_ALL = 0x02;
+        constructor() {
+            this.status = FakeLink.PENDING;
+            this.rtt = 5;
+            this._listeners = new Map();
+            this._pending = new Map();
+            links.push(this);
+        }
+        on(event, fn) { (this._listeners.get(event) ?? this._listeners.set(event, []).get(event)).push(fn); }
+        emit(event, arg) { for (const fn of this._listeners.get(event) ?? []) fn(arg); }
+        setResourceStrategy() {}
+        establish(destination) {
+            this.node = byHash(destination.node);
+            wire.push(`${this.node.name} link`);
+            setImmediate(() => {
+                if (this.status !== FakeLink.PENDING) return;
+                if (!this.node.up) return this._closed(FakeLink.TIMEOUT);
+                this.status = FakeLink.ACTIVE;
+                this.emit("established");
+            });
+        }
+        identify(identity) { this.identified = identity; }
+        sendRequestPacked(path, packed) {
+            if (this.status !== FakeLink.ACTIVE) throw new Error("the link is not active");
+            const id = Buffer.from(String(++requestIds));
+            const value = Rfed.decode(packed);
+            const node = this.node;
+            wire.push(`${node.name} ${label(path, value)}`);
+            let resolve, reject;
+            const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+            promise.catch(() => {});
+            this._pending.set(id.toString(), { resolve, reject });
+            (async () => {
+                await (node.gate[path]?.wait() ?? null);
+                await new Promise((r) => setImmediate(r));
+                if (this.status !== FakeLink.ACTIVE || !node.up) return;
+                const given = answer(node, path, value);
+                this._pending.delete(id.toString());
+                resolve(asSent(given));
+                this.emit("response", { requestId: id });
+            })();
+            this._promises ??= new Map();
+            this._promises.set(id.toString(), promise);
+            return id;
+        }
+        responseFor(id) { return this._promises.get(id.toString()); }
+        close() {
+            if (this.status === FakeLink.CLOSED) return;
+            wire.push(`${this.node?.name ?? "?"} closed`);
+            this._closed(FakeLink.INITIATOR_CLOSED);
+        }
+        /** The node is gone: the link closes under the device. */
+        _closed(reason) {
+            this.status = FakeLink.CLOSED;
+            this.closeReason = reason;
+            for (const { reject } of this._pending.values()) reject(new Error("the link closed before a response"));
+            this._pending.clear();
+            this.emit("close");
+        }
+    }
+
+    const pathRequests = [];
+    const exchange = { isDown: false };
+    const self = {
+        _rns: {
+            interfaces: [exchange],
+            transport: { requestPath: (h) => pathRequests.push(nameOf(byHashOfLink(typeof h === "string" ? h : hex(h)))) },
+            registerDestination: (identity) => ({ node: hex(identity.hash) }),
+        },
+        _cfg: {
+            rfedNodeHash: nodes.get(names[0]).hash, rfedNodePubKey: "", lxmfPropagationOverride: "",
+            propagationNodeHash: Rfed.propagationAddress(nodes.get(names[0]).hash), propagationNodePubKey: "",
+        },
+        _backup: new BackupState({ get: storage.sGet, set: storage.sSet, now: () => clock.now }),
+        _nodesHeard: new NodesHeard(),
+        _rfedOpenings: new WeakMap(), _rfedVisits: new Set(), _backupRefused: new Set(),
+        _rfedUsing: null, _backupWanted: null, _rfedProbe: null, _backupBackRun: null,
+        _backupInStepRuns: null, _backupInStepWaits: null,
+        _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
+        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
+        _rfedSubscriptionPromises: new Map(), _rfedHello: null, _rfedHelloRun: null, _rfedHelloParked: null,
+        _rfedHelloAgainInFlight: null, _rfedForgetting: null, _rfedNode: null, _rfedLxmfTerms: null,
+        _distroUploads: { cut() {} }, _propLink: null, _propLinkPromise: null, _propLinkResolve: null, _propLinkReject: null,
+        _propagationPathRequested: true, _propReopenArmed: false, _onStatus: [], _status: "online",
+        // What the run after a hello does is distro_first.test.mjs's: recorded here.
+        _runAfterHello: async (link) => { wire.push(`run at ${link.node.name}`); },
+        _onRfedLinkPush() {},
+        _sendDistroOutbox() {},
+        _requestRfedServicePaths() {},
+        _requestPropagationPath() { wire.push("the propagation node's path asked for"); },
+        _redrivePropagationLink() {},
+        _fetchPropagatedMessages: async () => { wire.push("lxmf /get"); },
+        _handleDistroBlob: (h, blob) => { handled.push(Buffer.from(blob).subarray(16).toString()); return true; },
+        _handleChannelPacket: (data) => { posts.push(Buffer.from(data).subarray(16).toString()); return true; },
+    };
+    // An rfed.link address back to its node, for the path requests said.
+    const byHashOfLink = (address) => [...nodes.values()].find((n) => Rfed.linkAddress(n.hash) === address)?.hash ?? address;
+    const handled = [];
+    const posts = [];
+    const env = {
+        ...CONSTS, Rfed, Link: FakeLink, Identity, Destination: { OUT: "OUT", SINGLE: "SINGLE" }, Buffer, MsgPack, LXMF,
+        IdMgr: { has: true, id: me }, ActiveTab: { held }, DistroManager, ChannelStore, OwnNames: { announce: null },
+        sGet: storage.sGet, sSet: storage.sSet, Harness, console: console_, Date: { now: () => clock.now },
+        OneRunAtATime, homeIsDown, rfedRequestTimeoutMs: () => 10_000, RFED_LINK_MAX_REQUEST_SIZE: 1_000_129,
+    };
+    install(self, env, METHODS);
+
+    /** `name`'s rfed.link announce heard, `hops` away (null: no path held). */
+    const hear = (name, hops = 1, { backup = true, version = 3 } = {}) => {
+        const node = nodes.get(name);
+        const appData = version === 3
+            ? MsgPack.pack([Buffer.from(name), null, 3, backup])
+            : MsgPack.pack([Buffer.from(name), null, version, 16, 256]);
+        self._onRfedLinkAnnounce({ announce: { identity: node.identity, appData }, hops });
+    };
+    /** The node's queue for this device. */
+    const queue = (name, { channel, posts: given = [], distro: messages = [], lxmf = 0 } = {}) => {
+        const node = nodes.get(name);
+        if (channel) node.waiting.channels.set(channelHash(channel), [...(node.waiting.channels.get(channelHash(channel)) ?? []), ...given]);
+        node.waiting.distro.push(...messages);
+        node.lxmfHeld += lxmf;
+    };
+    /** At node `name`: what the wire took there, in order. */
+    const at = (name) => wire.filter((w) => w.startsWith(`${name} `)).map((w) => w.slice(name.length + 1));
+    return {
+        self, env, wire, nodes, node: (name) => nodes.get(name), hear, queue, at, links, storage, clock, logged, events,
+        pathRequests, exchange, handled, posts, D, channelHash, channelRows, ChannelStore, DistroManager, me,
+        home: () => nodes.get(names[0]),
+    };
+}
+
+/** A page whose held link is up at home, its hello accepted and its run done. */
+async function upAtHome(n, { hops = 0 } = {}) {
+    n.hear(n.home().name, hops);
+    await settle();
+    assert.equal(n.self._rfedCarrier()?.node, n.home(), "the held link is up at home");
+}
+
+// ── The choice of the backup ────────────────────────────────────────────────
+
+test("the backup is chosen when first wanted: the nearest other node heard whose announce says backup, never home, and it is kept", async () => {
+    const n = network({ names: ["home", "b", "c", "d", "e"] });
+    n.hear("b", 3);
+    n.hear("d", 1, { backup: false });
+    n.hear("e", 1, { version: 2 });
+    n.hear("c", 2);
+    assert.equal(n.self._backup.auto, null, "heard, but not chosen until a backup is wanted");
+    await upAtHome(n);
+    assert.equal(n.self._backup.auto, n.node("c").hash,
+        "after the run that follows home's hello: c, the fewest hops among the other nodes of version 3 that take backups");
+    assert.deepEqual(n.at("c").slice(0, 2), ["link", "/hello [false, nil]"], "and brought in step with a silent hello");
+    assert.deepEqual(n.at("b"), [], "nothing at the others");
+    n.hear("b", 0);
+    n.clock.now += 25 * HOUR;
+    await n.self._backupInStep("a day later");
+    assert.equal(n.self._backup.auto, n.node("c").hash, "kept, though a nearer one is heard since");
+    assert.ok(n.events.some(([kind, d]) => kind === "rfed-backup-chosen" && d.node === n.node("c").hash.slice(0, 8)));
+});
+
+test("never home: when home is the only node heard that takes backups, none is chosen, and the first other one heard is", async () => {
+    const n = network({ names: ["home", "b"] });
+    await upAtHome(n);
+    assert.equal(n.self._backup.auto, null, "home is never the backup");
+    assert.deepEqual(n.self._backupWanted, { why: "after the run that follows a hello at home", over: false }, "a backup is wanted");
+    n.hear("b", 4);
+    await settle();
+    assert.equal(n.self._backup.auto, n.node("b").hash, "the first announce of a node that takes backups makes the choice");
+    assert.deepEqual(n.at("b").slice(0, 2), ["link", "/hello [false, nil]"], "and what wanted it goes on: the backup brought in step");
+});
+
+test("no_backup: the node is given up (/forget on the same link), the automatic choice let go, and another chosen; not that one again in this connection", async () => {
+    const n = network({ names: ["home", "b", "c"] });
+    n.hear("b", 1);
+    n.hear("c", 2);
+    n.node("b").takesBackups = false;
+    await upAtHome(n);
+    assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]", "/forget", "closed"],
+        "its silent hello refused no_backup (RFed.md §7.1): /forget, which a node takes before any hello is accepted (§3.1), then the link closed");
+    assert.equal(n.self._backup.auto, n.node("c").hash, "let go, and the next one chosen at once");
+    assert.deepEqual(n.at("c").slice(0, 2), ["link", "/hello [false, nil]"]);
+    assert.ok(n.self._backupRefused.has(n.node("b").hash), "not chosen again in this connection");
+    assert.ok(n.events.some(([kind]) => kind === "rfed-backup-refused"));
+    // Its announce saying it takes backups again lets it be chosen again.
+    n.hear("b", 1, { backup: true });
+    assert.equal(n.self._backupRefused.has(n.node("b").hash), false);
+});
+
+// ── In step ─────────────────────────────────────────────────────────────────
+
+test("in step: a link of its own to the backup, a silent hello, the same differences as at home, nothing pulled, the link closed", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa", "ab"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    // What the backup holds: a channel this device left, and what waits there.
+    n.node("b").registration = { channels: new Map([["cc".repeat(16), false]]), distros: new Map(), relays: [["77".repeat(16), null]] };
+    n.queue("b", { channel: "aa", posts: ["waits at the backup"], distro: ["for the Distro"], lxmf: 2 });
+    await upAtHome(n);
+    assert.deepEqual(n.at("b"), [
+        "link",
+        "/hello [false, nil]",
+        "/distro/register",
+        "/distro/announce",
+        "/notify/unregister",
+        "/channel/unsubscribe cc",
+        "/channel/subscribe aa",
+        "/channel/subscribe ab",
+        "closed",
+    ], "the Distro, the relays, then the channels, each with its wake flag (false: a browser is never woken); no pull, though the answer lists what waits");
+    assert.equal(n.node("b").registration.active, false, "the registration there is silent (RFed.md §7.1)");
+    assert.equal(n.links.find((l) => l.node === n.node("b")).identified, n.me, "Reticulum's identify as this device before the hello (§3.1)");
+    assert.deepEqual([n.handled, n.posts], [[], []], "nothing pulled at the backup");
+    const brought = n.storage.sGet(KEY.BROUGHT);
+    assert.equal(brought.node, n.node("b").hash);
+    assert.deepEqual(brought.channels, [["aa".repeat(16), false], ["ab".repeat(16), false]]);
+    assert.deepEqual(brought.distros, [n.D]);
+    assert.equal(brought.at, n.clock.now, "with that hello's time");
+    assert.ok(n.events.some(([kind]) => kind === "rfed-backup-in-step"));
+
+    // Nothing differs and that hello is not a day old: no link.
+    const before = n.wire.length;
+    await n.self._backupInStep("a hello at home");
+    assert.equal(n.wire.length, before, "nothing to bring");
+    // A day on: brought in step again, which renews what is registered there (§10).
+    n.clock.now += 24 * HOUR;
+    await n.self._backupInStep("a hello at home");
+    assert.deepEqual(n.at("b").slice(9), ["link", "/hello [false, nil]", "/distro/announce", "closed"],
+        "the hello, and the Distro's announce a day after the last one there (RFed.md §5.2); nothing else differs");
+});
+
+test("in step, one run at a time: a change during a run asks one more after it, and the asks meanwhile are that one", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    const held = gate();
+    n.node("b").gate["/hello"] = held;
+    await upAtHome(n);
+    assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]"], "the first run waits on the backup's answer");
+    // Two channels joined while it runs (ChannelStore's change listeners ask).
+    n.channelRows.push({ channelName: "#ba", channelHash: "ba".repeat(16), isSubscribed: true });
+    n.self._backupInStep("this device's channels changed");
+    n.channelRows.push({ channelName: "#bb", channelHash: "bb".repeat(16), isSubscribed: true });
+    n.self._backupInStep("this device's channels changed");
+    await settle();
+    assert.equal(n.at("b").filter((w) => w === "link").length, 1, "never two runs at once");
+    delete n.node("b").gate["/hello"];
+    held.open();
+    await settle();
+    assert.deepEqual(n.at("b"), [
+        "link", "/hello [false, nil]", "/channel/subscribe aa", "closed",
+        "link", "/hello [false, nil]", "/channel/subscribe ba", "/channel/subscribe bb", "closed",
+    ], "the first run brought what it read when it began; one more run brought both changes");
+});
+
+test("in step waits for the backup's announce when it is not heard yet: its announce is the event, and the network is asked for it", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    await upAtHome(n);
+    assert.deepEqual(n.at("b"), [], "no key, no version 3 heard: no link");
+    assert.ok(n.pathRequests.includes("b"), "its rfed.link announce is asked for");
+    n.hear("b", 2);
+    await settle();
+    assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]", "/channel/subscribe aa", "closed"]);
+    assert.equal(n.self._backup.publicKey(n.node("b").hash), hex(n.node("b").identity.getPublicKey()), "its key kept across restarts");
+});
+
+test("no in step while the backup is the node in use: what changes goes to it then as to home", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.self._backup.setActivated(n.node("b").hash);
+    n.self._rfedUsing = n.node("b").hash;
+    n.hear("b", 1);
+    await settle();
+    const linksToB = () => n.at("b").filter((w) => w === "link").length;
+    assert.equal(linksToB(), 1, "the held link at the backup");
+    await n.self._backupInStep("this device's channels changed");
+    assert.equal(linksToB(), 1, "no link of its own beside it: a second hello there would close the held link (RFed.md §3.2)");
+});
+
+// ── Over ────────────────────────────────────────────────────────────────────
+
+test("over: home's link cannot be made, so the held link goes to the backup with an active hello and since, the seconds since home was last heard", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    await upAtHome(n);
+    const lastHeard = n.storage.sGet(KEY.HOME_HEARD);
+    assert.equal(lastHeard.node, n.home().hash, "every answer and push on the link at home is this device hearing from home");
+    // Home goes down: its link closes under the device, and the one re-open
+    // never comes up (the node's LINKCLOSE, then no link proof).
+    n.clock.now += 90_400;
+    n.home().up = false;
+    n.self._rfedCarrier()._closed(0x03);
+    await settle();
+    const atB = n.at("b");
+    const activation = atB.lastIndexOf("/hello [true, 91]");
+    assert.notEqual(activation, -1, `the backup's hello: active, since = 90.4 s rounded up (the wire at b: ${atB.join(", ")})`);
+    assert.equal(atB[activation - 1], "link", "on the held link, now at the backup");
+    assert.equal(n.self._rfedNodeInUse(), n.node("b").hash, "the backup is the node in use");
+    assert.equal(n.self._backup.activated, n.node("b").hash, "recorded activated, across restarts");
+    assert.equal(n.node("b").registration.active, true);
+    assert.equal(n.wire.at(-1), "run at b", "the whole run after a hello there");
+    assert.equal(n.self._cfg.propagationNodeHash, Rfed.propagationAddress(n.node("b").hash), "LXMF goes to the backup's lxmf.propagation");
+    assert.ok(n.events.some(([kind, d]) => kind === "rfed-backup-over" && d.since === 91));
+    // Said again on that link, the hello says nil: since goes only with the hello that activates (§3.2).
+    await n.self._rfedHelloAgain(n.self._rfedCarrier(), "page resume");
+    assert.equal(n.at("b").at(-1), "/hello [true, nil]");
+});
+
+test("over while a link of its own to the backup is open (in step): it is let go first, so the held link is the device's one link there", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    const held = gate();
+    n.node("b").gate["/channel/subscribe"] = held;
+    await upAtHome(n);
+    assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]", "/channel/subscribe aa"], "in step, waiting on the backup's answer");
+    delete n.node("b").gate["/channel/subscribe"];
+    n.home().up = false;
+    n.self._rfedCarrier()._closed(0x03);
+    await settle();
+    held.open();
+    await settle();
+    assert.deepEqual(n.at("b"), ["link", "/hello [false, nil]", "/channel/subscribe aa", "closed", "link", "/hello [true, 0]"],
+        "the link of its own closed as the held link goes there, before the held link's active hello (home heard just now: since 0)");
+    assert.equal(n.node("b").registration.active, true, "and the registration there is active: no silent hello came after it");
+    assert.equal(n.storage.sGet(KEY.BROUGHT), null, "the run cut short records nothing brought");
+});
+
+test("over: since is nil when home was never heard, and a backup activated already says nil again", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    n.home().up = false;
+    n.hear("home", 0);
+    await settle();
+    assert.ok(n.at("b").includes("/hello [true, nil]"), `nothing to catch up on: nil (the wire at b: ${n.at("b").join(", ")})`);
+    assert.equal(n.self._backup.activated, n.node("b").hash);
+});
+
+test("a refused hello at home is an answer, not a home that is down: no switch over", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    n.home().refuse["/hello"] = "invalid";
+    n.hear("home", 0);
+    await settle();
+    assert.deepEqual(n.at("home"), ["link", "/hello [true, nil]", "closed"], "the refused hello closes the link (§3.1)");
+    assert.deepEqual(n.at("b"), [], "the backup is not linked");
+    assert.equal(n.self._rfedUsing, null);
+    assert.equal(n.self._backup.activated, null);
+});
+
+test("an attempt this device's own exchange lost says nothing of home: no switch over", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    n.home().up = false;
+    // The exchange that carried the link request failed (Link.requestLost):
+    // the attempt closes at once, its request named lost.
+    const establish = n.env.Link.prototype.establish;
+    n.env.Link.prototype.establish = function (destination) {
+        establish.call(this, destination);
+        this.requestLostReason = "the exchange failed (HTTP 503)";
+    };
+    n.hear("home", 0);
+    await settle();
+    n.env.Link.prototype.establish = establish;
+    assert.deepEqual(n.at("b"), [], "the exchange's return re-drives home's link: it is not home that is down");
+    assert.equal(n.self._rfedUsing, null);
+});
+
+test("home and the backup both down: one attempt at each, then nothing until the next event (no attempt follows a failure)", async () => {
+    const n = network({ names: ["home", "b"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    n.home().up = false;
+    n.node("b").up = false;
+    n.hear("home", 0);
+    await settle();
+    assert.deepEqual([n.at("home"), n.at("b")], [["link"], ["link"]], "home, then the backup: each never came up");
+    assert.equal(n.self._rfedUsing, null, "the held link goes back to home, for the next event");
+    assert.equal(n.self._backup.activated, null);
+    await settle();
+    assert.deepEqual([n.at("home"), n.at("b")], [["link"], ["link"]], "and nothing more on its own");
+});
+
+// ── Back ────────────────────────────────────────────────────────────────────
+
+/** A page whose held link is up at the backup b, activated there. */
+async function upAtBackup(n) {
+    n.self._backup.setChosen(n.node("b").hash);
+    n.self._backup.setActivated(n.node("b").hash);
+    n.self._rfedUsing = n.self._backupInUseAtStart();
+    assert.equal(n.self._rfedUsing, n.node("b").hash, "at a start while the backup is activated, it is the node in use");
+    n.hear("b", 1);
+    await settle();
+    assert.equal(n.self._rfedCarrier()?.node, n.node("b"));
+    assert.deepEqual(n.at("b"), ["link", "/hello [true, nil]"], "an active hello: the backup activated already says nil");
+    assert.ok(n.wire.includes("run at b"), "and the run after it there");
+}
+
+test("back: at the first hello home accepts, the backup gets a silent hello on its link, what it lists as waiting is pulled, the link is closed and the backup recorded silent; then home's run", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"] });
+    await upAtBackup(n);
+    n.queue("b", { channel: "aa", posts: ["arrived at the backup"], distro: ["a sibling's message"] });
+    // Each announce of home links home again (the plan's §7).
+    n.hear("home", 0);
+    await settle();
+    assert.deepEqual(n.at("b").slice(2, 6), ["/hello [false, nil]", "/distro/pull", "/channel/pull aa", "closed"],
+        "on the link held there: silent first, so nothing more is queued at the backup; then what waits; then closed");
+    assert.deepEqual(n.at("b").slice(6, 8), ["link", "/hello [false, nil]"], "then the backup brought in step, silent");
+    assert.deepEqual([n.handled, n.posts], [["a sibling's message"], ["arrived at the backup"]]);
+    assert.equal(n.node("b").registration.active, false, "silent again at the backup (RFed.md §7.2)");
+    assert.equal(n.self._backup.activated, null, "recorded silent");
+    assert.equal(n.self._rfedNodeInUse(), n.home().hash, "home is the node in use again");
+    assert.equal(n.self._rfedCarrier()?.node, n.home(), "the held link is up at home");
+    const home = n.at("home");
+    assert.deepEqual(home.slice(0, 2), ["link", "/hello [true, nil]"], "home linked again, with an active hello");
+    assert.deepEqual([home.filter((w) => w === "link").length, home.filter((w) => w === "/hello [true, nil]").length, home.filter((w) => w === "closed").length],
+        [2, 2, 1], "then the held link there, with its own hello; the link of its own closed once the switch back is done");
+    const order = (w) => n.wire.indexOf(w);
+    assert.ok(order("b closed") < order("run at home"), "the switch back goes before home's run: what waited at the backup is in first");
+    assert.equal(n.self._cfg.propagationNodeHash, Rfed.propagationAddress(n.home().hash), "LXMF follows home again");
+    assert.ok(n.events.some(([kind]) => kind === "rfed-backup-back"));
+});
+
+test("back with the held link at the backup down: a link of its own to the backup for the silent hello and the pull", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.self._backup.setActivated(n.node("b").hash);
+    n.hear("b", 1);
+    n.queue("b", { channel: "aa", posts: ["waited"] });
+    // The held link at home (the backup's attempt had failed, so home is the
+    // node in use) accepts its hello while the backup is still activated.
+    await upAtHome(n);
+    assert.deepEqual(n.at("b").slice(0, 4), ["link", "/hello [false, nil]", "/channel/pull aa", "closed"]);
+    assert.equal(n.self._backup.activated, null);
+    assert.ok(n.wire.indexOf("b closed") < n.wire.indexOf("run at home"), "before home's run");
+});
+
+test("a page resume while the backup is in use links home again; home still down leaves the backup in use", async () => {
+    const n = network({ names: ["home", "b"] });
+    await upAtBackup(n);
+    n.home().up = false;
+    n.hear("home", 0);
+    await settle();
+    assert.deepEqual(n.at("home"), ["link"], "home linked again on its announce, and the link never came up");
+    n.self._onPageResume("visible");
+    await settle();
+    assert.deepEqual(n.at("home"), ["link", "link"], "and again at the page's resume");
+    assert.equal(n.self._rfedNodeInUse(), n.node("b").hash, "the backup stays in use");
+    assert.equal(n.self._backup.activated, n.node("b").hash);
+    assert.ok(n.logged.log.some((l) => l.includes("could not be linked (visible): the backup stays in use")));
+});
+
+// ── Giving up a node ────────────────────────────────────────────────────────
+
+test("giving up the backup (switched off): a hello there as it was, what waits pulled, then /forget; also when the hello is refused", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    await upAtHome(n);
+    n.queue("b", { channel: "aa", posts: ["left at the backup"] });
+    const start = n.at("b").length;
+    await n.self._backupSettingsChanged({ home: n.home().hash, on: false, chosen: n.node("b").hash });
+    assert.deepEqual(n.at("b").slice(start), ["link", "/hello [false, nil]", "/channel/pull aa", "/forget", "closed"],
+        "silent, as it was there; what waited pulled; then forgotten (RFed.md §3.6)");
+    assert.deepEqual(n.posts, ["left at the backup"]);
+    assert.equal(n.node("b").registration, null);
+    assert.equal(n.self._backup.on, false, "the change is kept once the node was told");
+
+    // A node that refuses the hello is told to forget all the same.
+    const m = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    m.self._backup.setChosen(m.node("b").hash);
+    m.hear("b", 1);
+    await upAtHome(m);
+    m.node("b").refuse["/hello"] = "invalid";
+    const from = m.at("b").length;
+    await m.self._backupSettingsChanged({ home: m.home().hash, on: true, chosen: null });
+    assert.deepEqual(m.at("b").slice(from), ["link", "/hello [false, nil]", "/forget", "closed"], "another one chosen (automatic): the user's is given up");
+});
+
+test("giving up the backup while it is the node in use: the held link goes home, and the hello there is active, as it was", async () => {
+    const n = network({ names: ["home", "b"], distro: false, channels: [] });
+    await upAtBackup(n);
+    await n.self._backupSettingsChanged({ home: n.home().hash, on: false, chosen: n.node("b").hash });
+    assert.deepEqual(n.at("b").slice(2), ["/hello [true, nil]", "/forget", "closed"], "on the link held there");
+    assert.equal(n.self._rfedUsing, null, "home is the node in use");
+    assert.equal(n.self._backup.activated, null, "and nothing is activated any more");
+});
+
+test("the identity removed: /forget at home and at the backup, in place of a hello there, nothing pulled", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"] });
+    n.self._backup.setChosen(n.node("b").hash);
+    n.hear("b", 1);
+    await upAtHome(n);
+    n.queue("b", { channel: "aa", posts: ["not pulled"] });
+    const fromHome = n.at("home").length;
+    const fromB = n.at("b").length;
+    assert.equal(await n.self._forgetEverywhere("the identity is removed"), true);
+    assert.deepEqual(n.at("home").slice(fromHome), ["/forget"], "on the held link at home");
+    assert.deepEqual(n.at("b").slice(fromB), ["link", "/forget", "closed"], "/forget in place of the hello (RFed.md §3.1 item 1)");
+    assert.deepEqual(n.posts, []);
+});
+
+test("home given up while the backup is in use: home gets a link of its own, an active hello, a pull, then /forget", async () => {
+    const n = network({ names: ["home", "b"], channels: ["aa"], distro: false });
+    await upAtBackup(n);
+    n.hear("home", 0);
+    n.home().refuse["/hello"] = "invalid";       // home up but not serving: the backup stays in use
+    await settle();
+    delete n.home().refuse["/hello"];
+    n.queue("home", { channel: "aa", posts: ["at the old home"] });
+    const from = n.at("home").length;
+    assert.equal(await n.self._forgetAtNode("the user chose another RFed node"), true);
+    assert.deepEqual(n.at("home").slice(from), ["link", "/hello [true, nil]", "/channel/pull aa", "/forget", "closed"]);
+    assert.deepEqual(n.posts, ["at the old home"]);
+});
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+test("Settings: the backup's switch and node; a field that is no node's hash, or is the RFed node, is refused and nothing is saved; a change is kept after the node given up is told", async () => {
+    const make = (fields) => {
+        const n = network({ names: ["home", "b"], distro: false, channels: [] });
+        const elements = {
+            "cfg-backup-on": { checked: fields.on },
+            "cfg-backup-node": { value: fields.node },
+            "cfg-backup-refusal": { textContent: "" },
+        };
+        const calls = [];
+        const RnsClient = {
+            _cfg: n.self._cfg,
+            _forgetAtNode: async () => { calls.push("forget home"); return true; },
+            _backupSettingsChanged: async (change) => { calls.push(["backup", change]); },
+            reconnect: async (why) => { calls.push(why); },
+        };
+        const app = { state: { showSettings: true }, render() {} };
+        const save = install(app, {
+            document: { getElementById: (id) => elements[id] ?? null },
+            RnsClient, PagePolicy: {}, OwnNames: {}, sSet: n.storage.sSet, DEFAULT_CONFIG: { rfedNodeHash: n.home().hash },
+            backupFieldRefusal, nodeHash, console: { warn() {}, error() {}, log() {} },
+        }, ["async _saveSettings()"]);
+        return { n, elements, calls, save: () => save._saveSettings() };
+    };
+    for (const [node, why] of [["bb".repeat(15), /32 hexadecimal characters/], [null, /another node than your RFed node/]]) {
+        const s = make({ on: true, node: node ?? "HOME" });
+        if (node === null) s.elements["cfg-backup-node"].value = s.n.home().hash.toUpperCase();
+        await s.save();
+        assert.match(s.elements["cfg-backup-refusal"].textContent, why, "the reason shows under the field");
+        assert.deepEqual(s.calls, [], "nothing saved, no node told, no reconnect");
+    }
+    const s = make({ on: false, node: ` ${"cc".repeat(16).toUpperCase()} ` });
+    await s.save();
+    assert.deepEqual(s.calls, [["backup", { home: s.n.home().hash, on: false, chosen: "cc".repeat(16) }], "reconnect() for the saved settings"],
+        "the backup's change goes first (its node given up is told), then the reconnect");
+    const automatic = make({ on: true, node: "" });
+    await automatic.save();
+    assert.deepEqual(automatic.calls[0], ["backup", { home: automatic.n.home().hash, on: true, chosen: null }], "empty: automatic");
+});
+
+test("Settings shows the switch, the field with the automatic choice, and while the backup is in use, which node serves the device", () => {
+    const modal = methodBody("_renderSettingsModal()");
+    assert.match(modal, /h\("span", \{ className: "row-label" \}, "Backup node"\)/);
+    assert.match(modal, /h\("input", \{ id: "cfg-backup-on", type: "checkbox", checked: backup\.on \}\)/, "on by default (BackupState)");
+    assert.match(modal, /h\("label", \{ htmlFor: "cfg-backup-node" \}, "Backup RFed node"\)/);
+    assert.match(modal, /placeholder: backup\.auto \? `\$\{backup\.auto\} \(chosen automatically\)` : "Chosen automatically"/, "empty: automatic, shown with the node chosen");
+    assert.match(modal, /backup\.using\s*\? h\("div", \{ className: "field-hint", id: "cfg-backup-in-use" \}/, "a line while the backup is in use");
+    const n = network({ names: ["home", "b"] });
+    assert.deepEqual(n.self.backupState(), { on: true, chosen: null, auto: null, node: null, using: null });
+    n.self._backup.setAuto(n.node("b").hash);
+    n.self._rfedUsing = n.node("b").hash;
+    assert.deepEqual(n.self.backupState(), { on: true, chosen: null, auto: n.node("b").hash, node: n.node("b").hash, using: n.node("b").hash });
+});
+
+test("a start keeps the backup in use while it is activated, and only when it is still this device's backup", () => {
+    const n = network({ names: ["home", "b", "c"] });
+    assert.equal(n.self._backupInUseAtStart(), null, "nothing activated: home");
+    n.self._backup.setChosen(n.node("b").hash);
+    n.self._backup.setActivated(n.node("b").hash);
+    assert.equal(n.self._backupInUseAtStart(), n.node("b").hash);
+    n.self._backup.setChosen(n.node("c").hash);
+    assert.equal(n.self._backupInUseAtStart(), null, "activated at a node that is no longer the backup: home");
+    n.self._backup.setChosen(n.node("b").hash);
+    n.self._backup.setOn(false);
+    assert.equal(n.self._backupInUseAtStart(), null, "backup off: home");
+});
+
+test("a start: LXMF goes to the lxmf.propagation of the node in use, and a key kept for another propagation node is let go", async () => {
+    const home = Identity.create();
+    const backup = Identity.create();
+    const quiet = { log() {}, warn() {}, error() {} };
+    const run = async ({ using, keptKey }) => {
+        const STOP = new Error("the LXMF router is being built (the test stops here)");
+        const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => using };
+        install(self, {}, ["_rfedNodeInUse()"]);
+        const env = {
+            IdMgr: { has: true, hash: "ab".repeat(16) }, ActiveTab: { held: true }, console: quiet, Destination, Identity, Buffer,
+            loadConfig: async () => ({ rfedNodeHash: hex(home.hash), lxmfPropagationOverride: "", propagationNodePubKey: keptKey,
+                exchangeUrl: "https://node.example/reticulum", interfaceName: "Retichat Web" }),
+            ContactStore: { resetPropagationTimers() {} },
+            Reticulum: class { constructor() { this.interfaces = []; } addInterface(i) { this.interfaces.push(i); } },
+            PostInterface: class { on() {} },
+            LXMRouter: class { constructor() { throw STOP; } },
+            PrivacyFilter: {}, OutboundTickets: {}, OwnRatchets: { store: () => null }, ownLxmfDestinationHash: () => null,
+        };
+        await compile("async connect()", env)(self)().catch((e) => { if (e !== STOP) throw e; });
+        return self;
+    };
+    const homeKey = hex(home.getPublicKey());
+    const atHome = await run({ using: null, keptKey: homeKey });
+    assert.equal(atHome._rfedUsing, null);
+    assert.equal(atHome._cfg.propagationNodeHash, Rfed.propagationAddress(hex(home.hash)));
+    assert.equal(atHome._cfg.propagationNodePubKey, homeKey, "the key kept is this node's");
+    const atBackup = await run({ using: hex(backup.hash), keptKey: homeKey });
+    assert.equal(atBackup._rfedUsing, hex(backup.hash), "the backup activated: the node in use from the start");
+    assert.equal(atBackup._cfg.propagationNodeHash, Rfed.propagationAddress(hex(backup.hash)), "LXMF at the backup's lxmf.propagation (the plan's §7)");
+    assert.equal(atBackup._cfg.propagationNodePubKey, "", "home's key would build a link to home: the backup's announce brings its own");
+});

@@ -216,7 +216,8 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
         OwnRatchets: { store: () => null },
         ownLxmfDestinationHash: () => null,
     };
-    self = { exchangeBlocked: "stale", _setStatus(s) { statuses.push(s); }, _followExchange() {} };
+    // No backup activated: home is the node in use (RnsClient._backupInUseAtStart).
+    self = { exchangeBlocked: "stale", _setStatus(s) { statuses.push(s); }, _followExchange() {}, _backupInUseAtStart: () => null };
     self._checkSavedExchange = compile("async _checkSavedExchange(iface, exchangeUrl)", { PagePolicy: p.PagePolicy })(self);
     self._watchExchangeRefusal = compile("_watchExchangeRefusal(iface, exchangeUrl)", { document: doc, location: { href: PAGE }, exchangeRefusalFromViolation })(self);
     self._exchangeIsBlocked = compile("_exchangeIsBlocked(iface, exchangeUrl, reason, found)", { Harness, console })(self);

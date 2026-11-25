@@ -42,7 +42,7 @@ import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage } from "./test_app_source.mjs";
+import { install, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -218,6 +218,7 @@ function makeSend({ distro, deviceHash, answers = "auto", linkUp = true }) {
     const storage = memoryStorage();
     const link = rfedLink(sent, { answers });
     const self = {
+        ...withoutBackup(),
         ownHash: deviceHash,
         _cfg: { rfedNodeHash: "ab".repeat(16) },
         _rfedLinks: new Map(linkUp ? [["link", link]] : []),
@@ -801,9 +802,12 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
 
     // Nothing else closes an rfed.link, or fires a link's close or a loss report.
     assert.deepEqual([...code.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\?\.|\.)\s*close\s*\(/g)].map((m) => m[1]),
-        ["GroupStore", "existing.link", "link", "link", "link", "link", "link", "entry.link", "propLink", "GroupStore", "GroupStore"],
+        ["GroupStore", "existing.link", "link", "link", "link", "link", "visit", "propLink", "left", "left", "left", "left",
+            "link", "link", "link", "entry.link", "propLink", "GroupStore", "GroupStore"],
         "today's closes: a group left on another device of the distro (GROUPS-DISTRO-DESIGN.md §11.2), a group link, an old-version node's rfed.link, "
-        + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello, disconnect()'s rfed.links, group links and the "
+        + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello; the backup's (RFed.md §7.3): a link of its "
+        + "own to the node the held link goes to now, the propagation link of the node in use left, the link held at a node left once the switch back "
+        + "or the giving up has said the rest on it, a link of its own once its run ends; disconnect()'s rfed.links, links of their own, group links and the "
         + "propagation link it let go of, a group deleted from this device only (§8.7), and a group. "
         + "A close of rfed.link decides the Distro Syncs on it, and a newer link up sends them at once (the third ruling): only its own close may");
     assert.doesNotMatch(code, /_linkClosed/, "the page never runs a link's close for it");
@@ -813,13 +817,18 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     // says "emit" or "closed" is not one.
     const shape = withoutComments(code, true);
     assert.deepEqual(sites(shape, "close", spans), ["GroupStore.close", "RnsClient._closeGroupFromSync", "RnsClient._markGroupPeerReady",
-        "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain", "RnsClient._closeRefusedRfedLink",
-        "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "App._deleteGroupFromDevice", "App._quitGroup",
+        "RnsClient._onRfedLinkAnnounce", "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain", "RnsClient._closeRefusedRfedLink",
+        "RnsClient._rfedRetarget", "RnsClient._usePropagationOf", "RnsClient._backupBack", "RnsClient._backupBack", "RnsClient._backupBack",
+        "RnsClient._giveUpNode", "RnsClient._rfedVisit",
+        "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "App._deleteGroupFromDevice", "App._quitGroup",
         "App._renderSettingsModal", "App._renderSettingsModal", "App._renderIdentityModal", "App._renderIdentityModal"],
-        "close in the page's code: the closes above, a group's two closes, and two dialogs' own close");
+        "close in the page's code: the closes above (the backup's among them: a backup node of another version left, the propagation link "
+        + "of the node in use left, the link held at a node left, a link of its own, RFed.md §7.3), a group's two closes, and two dialogs' own close");
     assert.deepEqual(sites(code, /(["'`])(?:close|lost)\1/g, spans), ["RnsClient._followExchange", "RnsClient._establishPropagationLink",
-        "RnsClient._onPropagationLinkClosed", "RnsClient._uploadOwed", "RnsClient._ensureGroupLink", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed"],
-        "\"close\" and \"lost\": the links' close listeners, the loss report's listener, two re-drives' reasons and an upload's state");
+        "RnsClient._onPropagationLinkClosed", "RnsClient._uploadOwed", "RnsClient._ensureGroupLink", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed",
+        "RnsClient._rfedVisit"],
+        "\"close\" and \"lost\": the links' close listeners (a link of its own beside rfed.link's among them: RFed.md §7.3, it carries no Distro Sync), "
+        + "the loss report's listener, two re-drives' reasons and an upload's state");
     assert.deepEqual([...sites(shape, "emit", spans), ...sites(code, /(["'`])emit\1/g, spans)], ["RnsClient._ingestPropagatedBlob"],
         "the page fires one event of its own, so no link's coming-up, close or loss report, however it is written (link[\"emit\"](…) too)");
     const fired = [...code.matchAll(/\.\s*emit\s*(\?\.)?\s*\(\s*([^,)]*)/g)].map((m) => m[2].trim());
@@ -949,8 +958,8 @@ test("Distro Sync (RFed.md §5.5): both kinds are sealed where they are packed, 
     assert.deepEqual(sites(code, "_buildDistroSync", spans), ["RnsClient._uploadOwed", "RnsClient._buildDistroSync"], "built where the upload is made");
     assert.match(method("async _uploadOwed(link, entry, comingUp = null)"), /const syncData = await this\._buildDistroSync\(entry, distroKey\);/);
     const build = method("async _buildDistroSync(entry, distroKey)");
-    assert.match(build, /const stored = sGet\("rfedLxmfTerms"\);\s*const terms = this\._rfedLxmfTerms\s*\?\? \(stored\?\.node === this\._cfg\.rfedNodeHash && Number\.isInteger\(stored\.cost\) && Number\.isInteger\(stored\.flexibility\) \? stored : null\);\s*if \(!terms\) \{\s*this\._askRfedPropagationAnnounce\("Distro Sync"\);\s*throw new Error\([^\n]*\);\s*\}/,
-        "at LXMF's terms at the RFed node, heard from its lxmf.propagation announce or kept for that node; with none, the announce is asked for and nothing is guessed");
+    assert.match(build, /const stored = sGet\("rfedLxmfTerms"\);\s*const terms = this\._rfedLxmfTerms\s*\?\? \(stored\?\.node === this\._rfedNodeInUse\(\) && Number\.isInteger\(stored\.cost\) && Number\.isInteger\(stored\.flexibility\) \? stored : null\);\s*if \(!terms\) \{\s*this\._askRfedPropagationAnnounce\("Distro Sync"\);\s*throw new Error\([^\n]*\);\s*\}/,
+        "at LXMF's terms at the RFed node in use (home, or the backup while it is activated: RFed.md §7.3), heard from its lxmf.propagation announce or kept for that node; with none, the announce is asked for and nothing is guessed");
     assert.match(build, /const sealed = this\._distroSealed\(entry, distroKey\);\s*const cost = Rfed\.propagationAsks\(terms\);\s*const data = await Rfed\.distroSyncMessage\(sealed, cost, \(material, target\) => this\._computePropagationStamp\(material, target\)\);/,
         "the sealed message, marked and stamped with LXMF's stamper at the cost less the flexibility");
     assert.deepEqual(sites(code, /\bdistroSyncMessage\(/g, spans), ["RnsClient._buildDistroSync"], "one place marks and stamps");
@@ -1158,6 +1167,7 @@ function makeRfedLink() {
     const comingUps = [];
     const flushes = [];
     const self = {
+        ...withoutBackup(),
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedServiceReady: new Set(["link"]), _rfedLinkState: new Map(),
         _rfedReopenArmed: new Set(), _rfedHello: null, _rfedSubscriptionPromises: new Map(),
         _distroUploads: new DistroUploads({ log: { error() {}, warn() {} } }),
@@ -1280,6 +1290,7 @@ test("an accepted hello on a new link runs the Distro's step and its queue, then
     const make = () => {
         const link = { status: Link.ACTIVE };
         const self = {
+            ...withoutBackup(),
             _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLinks: new Map([["link", link]]), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
             _rfedHello: null, _rfedForgetting: null, _rfedHelloRun: null, _rfedHelloParked: null, _rfedSubscriptionPromises: new Map(), _propLink: null,
             _unregisterDistroAt: async () => order.push("unregister"),

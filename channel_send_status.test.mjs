@@ -56,7 +56,7 @@ import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { app, build, constValue, install, methodBody, memoryStorage, compile } from "./test_app_source.mjs";
+import { app, build, constValue, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
 import { linkPair, within } from "./test_link_pair.mjs";
 import { installVirtualTime } from "./test_virtual_time.mjs";
 
@@ -143,6 +143,7 @@ function client({ subscribe = async () => null, pair = {}, cost = null, vipCost 
     const linksAsked = [];
     const pathRequests = [];
     const self = {
+        ...withoutBackup(),
         _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
         _channelPublishes: publishes, channelOnScreen: () => null,
         _rfedLinks: new Map([["link", a]]), _rfedReopenArmed: new Set(["link"]),
