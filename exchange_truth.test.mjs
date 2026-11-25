@@ -978,7 +978,7 @@ const DISTRO_METHODS = [
     "_oweDistro(entry)", "_rfedCarrier()", "async _sendDistroOutbox(link, trigger)",
     "async _sendDistroNeverLeft(trigger)", "_distroAttemptOpen(entry, link)", "_unprovedSince(entry, comingUp)",
     "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)", "_dropMembershipOwedToOtherDistros()",
-    "_distroOwedOutcome(entry, how, error, goesNow = false)", "_distroOwedNeverLeft(entry, error)",
+    "_distroOwedOutcome(entry, how, error)", "_distroOwedNeverLeft(entry, error)",
     "async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
     "_uploadForDistro(link, syncData, entry)", "_onDistroSyncRefused(entry, read)", "_rfedRefusalClosesLink(read, what)",
     "_closeRefusedRfedLink(key, what)",

@@ -154,7 +154,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
             return route.abort("blockedbyclient");
         });
         const channel = (name, lastActivity) => ({ channelName: name, channelHash: channelIdentity(name).hash.toString("hex"),
-            rfedNodeHash: "aa".repeat(16), isSubscribed: true, stampCost: null, lastActivity });
+            rfedNodeHash: "aa".repeat(16), isSubscribed: true, lastActivity });
         await context.addInitScript(([seed, distroKey]) => {
             if (sessionStorage.getItem("seeded")) return;
             for (const [k, v] of Object.entries(seed)) localStorage.setItem(`retichat_${k}`, JSON.stringify(v));
@@ -181,10 +181,8 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
             window.__uploads = [];
             window.__requests = [];
             c._ensureChannelSubscribed = async () => null;
-            c._ensureChannelStreamConfigured = async () => {};
-            c._configureChannelStream = async () => {};
             c.openChannel = async () => {};
-            c._rfedRequest = async (aspects, path) => { window.__requests.push(path); return path === "/rfed/subscribe" ? [true, null] : true; };
+            c._rfedRequest = async (path) => { window.__requests.push(path); return [true]; };
             c._rfedLinkAvailable = () => true;
             c._ensureRfedLink = async () => ({
                 rtt: 100,
@@ -253,7 +251,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         await within(page.waitForFunction(() => !document.querySelector("#composer-input"), null, { timeout: 0 }), "the open chat closed");
         assert.equal(await page.evaluate(() => window.RetichatTest.app.state.activeHash), null);
         assert.deepEqual(await sidebar(), [`#${OTHER}`, `#${ELSEWHERE}`].sort());
-        assert.ok((await page.evaluate(() => window.__requests)).includes("/rfed/unsubscribe"), "unsubscribed here, with this device's key");
+        assert.ok((await page.evaluate(() => window.__requests)).includes("/channel/unsubscribe"), "unsubscribed here (RFed.md §4.1), with this device's key");
         assert.deepEqual(await page.evaluate(() => window.__uploads.length), 0, "applying the phone's changes sent nothing back");
 
         // 5. The Leave button: the user's own leave, sent to the distro.

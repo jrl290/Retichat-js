@@ -313,7 +313,7 @@ const APP_CONSTS = Object.fromEntries([
 
 const APP_METHODS = [
     "_followExchange(iface)", "_onPageResume(trigger)", "_exchangeIsDown()", "_redriveRfedLink(key, trigger)",
-    "_ensureRfedLink(aspects)", "async _sayHello(link)", "_rfedPersistentBound(key)", "_rfedDeferUntilAnnounce(key, label, run)",
+    "_ensureRfedLink()", "async _sayHello(link)", "_rfedPersistentBound(key)", "_rfedDeferUntilAnnounce(key, label, run)",
     "_rfedRunPending(key)",
 ];
 

@@ -140,7 +140,7 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
         }, {
             identity_private_key: "11".repeat(64),
             channels_v1: [{ channelName: CH, channelHash: channelIdentity(CH).hash.toString("hex"), rfedNodeHash: "aa".repeat(16),
-                isSubscribed: true, stampCost: null, lastActivity: 3 }],
+                isSubscribed: true, lastActivity: 3 }],
             [`cmsg_${CH}`]: [{ id: "seeded", dir: "out", content: "posted earlier", status: "sending", timestamp: Date.now() - 60_000 }],
         });
         const page = await context.newPage();
@@ -158,11 +158,10 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             window.__published = [];
             window.__linksAsked = [];
             c._ensureChannelSubscribed = async () => null;
-            c._ensureChannelStreamConfigured = async () => {};
             c.openChannel = async () => {};
             c._rfedLinkAvailable = () => true;
-            c._ensureRfedLink = async (aspects) => {
-                window.__linksAsked.push(aspects.join("."));
+            c._ensureRfedLink = async () => {
+                window.__linksAsked.push("link");
                 return {
                     rtt: 100,
                     sendRequestPacked(path, packed, options) {

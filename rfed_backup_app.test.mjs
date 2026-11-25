@@ -63,12 +63,12 @@ const CONSTS = Object.fromEntries([
 /** The shipped methods this file runs. */
 const METHODS = [
     // the held link at the node in use
-    "_ensureRfedLink(aspects)", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
+    "_ensureRfedLink()", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
     "_onRfedLinkEstablished(key, link, hello)", "_takeHello(link, hello, comingUp)",
     "_onRfedLinkClosed(key, link)", "_redriveRfedLink(key, trigger)", "_rfedPersistentBound(key)",
     "_rfedDeferUntilAnnounce(key, label, run)", "_rfedRunPending(key)", "_waitForRfedService(aspects)",
     "_markRfedServiceReady(aspects, event)", "_catchRfedNodeAnnounce(event)", "_onRfedLinkAnnounce(event)",
-    "_getRfedDest(aspects)", "_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])", "_rfedKeyOf(node)",
+    "_getRfedDest()", "_rfedDestOf(node)", "_rfedKeyOf(node)",
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "async _rfedAsk(path, packedValue)",
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)", "_rfedCarrier()", "_exchangeIsDown()",
     "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", "_distroAppData()",

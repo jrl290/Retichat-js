@@ -141,7 +141,7 @@ test("an announce for an unrelated service does nothing", () => {
 // ── Structural guarantees ────────────────────────────────────────────────
 
 test("link close records a state instead of silently dropping the link", () => {
-    const ensure = extractMethod("_ensureRfedLink(aspects)");
+    const ensure = extractMethod("_ensureRfedLink()");
     assert.match(ensure, /_rfedLinkState\.set\(key, RFED_LINK_ESTABLISHING\)/,
         "establishment must be an observable state");
     assert.match(ensure, /_rfedLinkState\.set\(key, RFED_LINK_ESTABLISHED\)/,
@@ -256,7 +256,7 @@ function compileMethod(signature, env) {
 const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
 
 const PERSISTENT_METHODS = [
-    "_ensureRfedLink(aspects)", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
+    "_ensureRfedLink()", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
     "_rfedPersistentBound(key)", "_onRfedLinkEstablished(key, link, hello)", "_takeHello(link, hello, comingUp)",
     "_onRfedLinkClosed(key, link)", "_redriveRfedLink(key, trigger)",
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
@@ -407,7 +407,7 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         channelOnScreen: () => screen.name,
         _propLink: null,
         _onMsg: [],
-        _getRfedDest: (aspects) => { destinations.push(aspects.join(".")); return { aspects }; },
+        _getRfedDest: () => { destinations.push("link"); return {}; },
         _onRfedLinkPush: () => {},
         _handleChannelPacket: () => true,
         _ensureChannelSubscribed: async () => {},
@@ -451,7 +451,7 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
     };
     /** A connected client whose rfed.link is up: its hello accepted. */
     const up = async () => {
-        const pending = self._ensureRfedLink(["link"]);
+        const pending = self._ensureRfedLink();
         await establish(links.at(-1));
         return pending;
     };
@@ -556,7 +556,7 @@ test("a refusal does not loop: a hello or a request refused no_identity closes t
     // re-opens nothing.
     const c = makePersistent();
     c.node.hello = () => [false, Rfed.REASON.NO_IDENTITY];
-    c.self._ensureRfedLink(["link"]).catch(() => {});
+    c.self._ensureRfedLink().catch(() => {});
     const [first] = c.links;
     await c.establish(first);
     assert.equal(first.status, Link.CLOSED);
@@ -752,7 +752,7 @@ test("rfed.link refuses a push larger than a message at LXMF's delivery limit, a
     // and keep the reference default, no limit; in RFed version 3 there is
     // no other RFed link.
     const c = makePersistent();
-    c.self._ensureRfedLink(["link"]);
+    c.self._ensureRfedLink();
     assert.equal(c.links[0].maxRequestSize, 1_000_129);
     assert.equal(c.links[0].attempt.maxRequestSize, 1_000_129, "set before establish() sends the LINKREQUEST");
     assert.equal(new Link().maxRequestSize, null, "the reference default");
@@ -815,9 +815,9 @@ test("a late close of an attempt disconnect() dropped leaves the newer attempt, 
     };
 
     const c = makePersistent();
-    c.self._ensureRfedLink(["link"]).catch(() => {});
+    c.self._ensureRfedLink().catch(() => {});
     disconnect(c);
-    const next = c.self._ensureRfedLink(["link"]);
+    const next = c.self._ensureRfedLink();
     await c.closeUnder(c.links[0], Link.TIMEOUT); // the dropped attempt times out
     assert.equal(c.self._rfedLinkPromises.get("link"), next, "the newer attempt is still the one in flight");
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_ESTABLISHING, "and its state is its own");
@@ -828,7 +828,7 @@ test("a late close of an attempt disconnect() dropped leaves the newer attempt, 
 
     // The newer link is up, with what its hello listed, when the dropped one times out.
     const b = makePersistent();
-    b.self._ensureRfedLink(["link"]).catch(() => {});
+    b.self._ensureRfedLink().catch(() => {});
     disconnect(b);
     const live = await b.up();
     const channelHash = b.channelRows[0].channelHash;
@@ -1134,7 +1134,7 @@ test("a stopped connection's registration that ends after the reconnect touches 
     await until(() => e.links.length === 1, "the link the registration opens");
     disconnectFor(e)();
     connectAgain(e);
-    e.self._ensureRfedLink(["link"]).catch(() => {}); // the new connection's first attempt (a channel send's)
+    e.self._ensureRfedLink().catch(() => {}); // the new connection's first attempt (a channel send's)
     await e.closeUnder(e.links[1], Link.TIMEOUT);       // fails, and its caller fails in front of the user
     assert.equal(e.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_FAILED);
     await e.closeUnder(e.links[0], Link.TIMEOUT);       // the stopped connection's attempt times out
@@ -1193,7 +1193,7 @@ test("nothing else goes on the link before the hello's answer, and the link is n
     const c = makePersistent({ distro: true });
     const hold = c.holdHello();
     let settled = null;
-    const pending = c.self._ensureRfedLink(["link"]);
+    const pending = c.self._ensureRfedLink();
     pending.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
     const [link] = c.links;
     await c.establish(link);
@@ -1233,7 +1233,7 @@ test("a refused hello closes the link, ours: nothing re-opens it, nothing else i
     for (const reason of [Rfed.REASON.NO_IDENTITY, Rfed.REASON.IS_DISTRO, Rfed.REASON.INVALID]) {
         const c = makePersistent();
         c.node.hello = () => [false, reason];
-        const outcome = c.self._ensureRfedLink(["link"]).then(() => "up", (e) => e.message);
+        const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
         const pull = c.self.pullChannel("general").then(() => "pulled", (e) => e.message);
         const [link] = c.links;
         await c.establish(link);
@@ -1262,7 +1262,7 @@ test("an answer of no form the standard gives is not accepted (today's bare true
     ]) {
         const c = makePersistent();
         c.node.hello = () => answer;
-        const outcome = c.self._ensureRfedLink(["link"]).then(() => "up", (e) => e.message);
+        const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
         const [link] = c.links;
         await c.establish(link);
         assert.match(await outcome, /closed before the node accepted its hello/, why);
@@ -1277,7 +1277,7 @@ test("an answer of no form the standard gives is not accepted (today's bare true
     // its packet lost): no answer, and the link is closed all the same.
     const c = makePersistent();
     const hold = c.holdHello();
-    const outcome = c.self._ensureRfedLink(["link"]).then(() => "up", (e) => e.message);
+    const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
     const [link] = c.links;
     await c.establish(link);
     const [receipt] = link.pendingRequests;

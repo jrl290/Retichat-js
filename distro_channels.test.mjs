@@ -385,7 +385,7 @@ function device(distro, { label = "device", ownName = null, holdUnsubscribe = fa
         "async _uploadOwed(link, entry, comingUp = null)",
         "_stillOwed(entry)",
         "_dropMembershipOwedToOtherDistros()",
-        "_distroOwedOutcome(entry, how, error, goesNow = false)",
+        "_distroOwedOutcome(entry, how, error)",
         "async _sendDistroNeverLeft(trigger)",
         "_distroOwedNeverLeft(entry, error)",
         "async _buildDistroSync(entry, distroKey)",
@@ -783,7 +783,7 @@ test("subscribing and unsubscribing stay the device's: RFed keys a subscriber by
     ], "[channel, wake false] and the channel: no key, no signature, no distro in them");
     // The link's identify is the device's identity only, never the
     // distro's or the posting identity, and so are the two requests.
-    const establish = methodBody("_ensureRfedLink(aspects)");
+    const establish = methodBody("_ensureRfedLink()");
     assert.match(establish, /link\.identify\(IdMgr\.id\);/);
     assert.doesNotMatch(establish, /DistroManager\.identity|sendingIdentity/);
     for (const sig of ["async _subscribeChannel(channelName, rfedNodeHash)", "async _unsubscribeChannel(channelName, rfedNodeHash)"]) {
@@ -2168,9 +2168,9 @@ test("a sent-copy kept before entries carried the distro's key, owed to a distro
     const a = device(d1, { linkUp: false });
     await a.self._sendDistroSentCopy(R1, "", "sent as D1");
     // As Retichat-js 145ca2f stored it: no distroKey (and so, from before the distro sync proof, nothing sealed).
-    const { distroKey, sealed, syncSig, ...old } = a.env.DistroOutboxStore.list()[0];
+    const { distroKey, sealed, ...old } = a.env.DistroOutboxStore.list()[0];
     assert.equal(distroKey, keyOf(d1), "entries carry their distro's key now");
-    assert.ok(sealed && syncSig, "and its sealed message and sync proof");
+    assert.ok(sealed, "and its sealed message");
     a.env.DistroOutboxStore.put(old);
     changeDistro(a, d2);
     const keys = keysBuiltFor(a);
@@ -2221,10 +2221,10 @@ function shippedRfedLinks(d) {
     install(d.self, {
         ...d.env, Link: TestLink, RFED_LINK_IDLE: "idle", RFED_LINK_ESTABLISHING: "establishing", RFED_LINK_ESTABLISHED: "established",
         RFED_LINK_FAILED: "link_failed", RFED_PERSISTENT_KEYS: ["link"], RFED_LINK_MAX_REQUEST_SIZE: 1_000_000,
-    }, ["_ensureRfedLink(aspects)", "async _sayHello(link)"]);
+    }, ["_ensureRfedLink()", "async _sayHello(link)"]);
     return {
         attempt: () => {
-            d.self._ensureRfedLink(["link"]).catch(() => {});
+            d.self._ensureRfedLink().catch(() => {});
             return d.links.at(-1);
         },
         up: async (link) => {
@@ -2293,9 +2293,9 @@ test("what is owed goes at rfed.link's two comings-up alone: a new link's hello 
     const run = methodBody("async _runAfterHello(link, hello, comingUp)");
     assert.ok(run.indexOf('if (comingUp && !gone()) await this._sendDistroOutbox(link, "hello");') > run.indexOf("await this._pullDistroMessages();"),
         "on a new link only, after the Distro's queue");
-    assert.match(methodBody("_ensureRfedLink(aspects)"),
+    assert.match(methodBody("_ensureRfedLink()"),
         /link\.on\("recovered", \(\) => \{\s*if \(this\._rfedCarrier\(\) !== link\) return;[^]*?this\._sendDistroOutbox\(link, "recovered"\);/);
-    assert.match(methodBody("_ensureRfedLink(aspects)"), /this\._distroUploads\.cut\("rfed\.link closed before the node answered it", link\);/,
+    assert.match(methodBody("_ensureRfedLink()"), /this\._distroUploads\.cut\("rfed\.link closed before the node answered it", link\);/,
         "rfed.link's close cuts what waits on it");
     // Their code, not what their comments say of rfed.link.
     const code = (sig) => methodBody(sig).replace(/\/\*[^]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");

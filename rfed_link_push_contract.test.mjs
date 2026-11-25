@@ -119,10 +119,10 @@ function client(keep = {}) {
         _onPropagatedPush: (message) => { handed.push(["own", hex(message)]); return (keep.own ?? (() => true))(message); },
         _pullDistroMessages: async () => { pulls++; return []; },
     };
-    install(self, env, ["_ensureRfedLink(aspects)", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)",
+    install(self, env, ["_ensureRfedLink()", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)",
         "_onRfedLinkPush(link, requestId, pathHash, data)"]);
     const open = async () => {
-        const pending = self._ensureRfedLink(["link"]);
+        const pending = self._ensureRfedLink();
         const link = links.at(-1);
         link.status = Link.ACTIVE;
         link.emit("established");
@@ -308,7 +308,7 @@ test("what the link held at the node dies with it: its hello, the subscriptions 
 });
 
 test("a new rfed.link identifies, then says its hello, and is handed on only once the hello is accepted; nothing is re-bound on it", () => {
-    const ensure = methodBody("_ensureRfedLink(aspects)");
+    const ensure = methodBody("_ensureRfedLink()");
     assert.match(ensure, /link\.identify\(IdMgr\.id\);\s*(\/\/[^\n]*\n\s*)*this\._sayHello\(link\)\.then\(\(hello\) => \{/,
         "identify first, then the hello (§3.1)");
     // In the hello's answer, in this order: not accepted, closed; else up, and handed on.

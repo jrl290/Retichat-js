@@ -46,19 +46,18 @@ test("app.js registers no rfed.delivery: every destination it registers is outbo
     }
     const rfed = registrations.filter((args) => /"rfed"/.test(args));
     assert.deepEqual(rfed.map((args) => args.replace(/\s+/g, " ").trim()),
-        ['identity, Destination.OUT, Destination.SINGLE, "rfed", ...aspects'],
-        "the one RFed destination is _getRfedDest's");
+        ['identity, Destination.OUT, Destination.SINGLE, "rfed", Rfed.LINK_ASPECT'],
+        "the one RFed destination is _rfedDestOf's: rfed.link");
     assert.doesNotMatch(code, /"rfed",\s*"delivery"|_rfedDeliveryDest|deliveryDest\.(on|announce)\(/,
         "no rfed.delivery destination is registered, listened on or announced");
 
-    // _getRfedDest is reached only from _ensureRfedLink, and _ensureRfedLink
-    // only for "link": its callers pass ["link"], RFED_PERSISTENT_KEYS
-    // (["link"]) split, or its own aspects again.
-    assert.equal(calls("_getRfedDest").filter((args) => args !== "aspects").length, 0);
+    // _getRfedDest is reached only from _ensureRfedLink, which makes only
+    // rfed.link: neither takes an argument.
+    assert.equal(calls("_getRfedDest").filter((args) => args !== "").length, 0);
     assert.equal(calls("this._getRfedDest").length, 1, "one call site");
-    assert.match(methodBody("_ensureRfedLink(aspects)"), /const destination = this\._getRfedDest\(aspects\);/);
+    assert.match(methodBody("_ensureRfedLink()"), /const key = "link";[\s\S]*const destination = this\._getRfedDest\(\);/);
     for (const args of calls("this._ensureRfedLink")) {
-        assert.ok(['["link"]', 'key.split(".")', "aspects"].includes(args), `_ensureRfedLink(${args})`);
+        assert.equal(args, "", `_ensureRfedLink(${args})`);
     }
     assert.match(app, /\nconst RFED_PERSISTENT_KEYS = \["link"\];\n/);
 });
@@ -75,9 +74,9 @@ test("the one RFed destination the client makes is the node's rfed.link, outboun
     // The held link's is the node in use's (home, with no backup in use):
     // _rfedDestOf makes it from the key its announce gave (_rfedKeyOf).
     const env = { Destination, Identity, Buffer, Rfed };
-    install(self, env, ["_rfedNodeInUse()", "_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])", "_rfedKeyOf(node)"]);
-    const getRfedDest = compile("_getRfedDest(aspects)", env)(self);
-    getRfedDest(["link"]);
+    install(self, env, ["_rfedNodeInUse()", "_rfedDestOf(node)", "_rfedKeyOf(node)"]);
+    const getRfedDest = compile("_getRfedDest()", env)(self);
+    getRfedDest();
     assert.deepEqual(registered, [[node, "OUT", "SINGLE", "rfed", "link"]]);
     // A node beside it (the backup, RFed.md §7.3) gets its own, under its own identity.
     registered.length = 0;
@@ -85,7 +84,7 @@ test("the one RFed destination the client makes is the node's rfed.link, outboun
     self._backup = { publicKey: () => null };
     const other = { hash: Buffer.alloc(16, 0x77), getPublicKey: () => Buffer.alloc(64, 0x77) };
     const fromKey = (key) => (key.equals(Buffer.alloc(64, 0x77)) ? other : node);
-    install(self, { ...env, Identity: { fromPublicKey: fromKey } }, ["_rfedDestOf(node, aspects = [Rfed.LINK_ASPECT])"]);
+    install(self, { ...env, Identity: { fromPublicKey: fromKey } }, ["_rfedDestOf(node)"]);
     self._rfedDestOf("77".repeat(16));
     assert.deepEqual(registered, [[other, "OUT", "SINGLE", "rfed", "link"]]);
     assert.throws(() => self._rfedDestOf("88".repeat(16)), /RFed node identity is not known yet/, "no key heard or kept: no link");

@@ -95,7 +95,7 @@ async function renderInfo({ channelName, share = false, clipboardFails = false }
         },
     };
     if (share) navigator.share = (d) => { shared.push(d); return Promise.resolve(); };
-    const ch = { channelName, channelHash: "9f1e2d3c4b5a69788796a5b4c3d2e1f0", rfedNodeHash: "2c29f67404f1babdd0b76bb88cb05ac9", stampCost: 8 };
+    const ch = { channelName, channelHash: "9f1e2d3c4b5a69788796a5b4c3d2e1f0", rfedNodeHash: "2c29f67404f1babdd0b76bb88cb05ac9" };
     const ChannelStore = { get: (n) => (n === channelName ? ch : null) };
     const lib = await import("./lib/channel_name.js");
     const env = {

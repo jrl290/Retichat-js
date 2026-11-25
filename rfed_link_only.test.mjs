@@ -94,7 +94,7 @@ function client() {
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
         _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
         _rfedSubscriptionPromises: new Map(), _rfedHello: null, _distroUploads: { cut() {} },
-        _getRfedDest: (aspects) => { destinations.push(aspects.join(".")); return {}; },
+        _getRfedDest: () => { destinations.push("link"); return {}; },
         _catchRfedNodeAnnounce() {}, _rfedRunPending() {},
         _takeHello: (link, hello) => { self._rfedHello = { link, answer: hello, at: Date.now() }; },
         _onRfedLinkPush() {}, _onRfedLinkClosed() {}, _rfedCarrier: () => null, _sendDistroOutbox() {},
@@ -102,7 +102,7 @@ function client() {
     install(self, env, [
         "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "_waitForRfedService(aspects)",
         "_markRfedServiceReady(aspects, event)", "_redriveRfedLink(key, trigger)", "_rfedPersistentBound(key)", "_exchangeIsDown()",
-        "_ensureRfedLink(aspects)", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)",
+        "_ensureRfedLink()", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)",
     ]);
     /** The node's rfed.link announce, of `node`'s identity. */
     const announce = (node = NODE) => self._markRfedServiceReady(["link"], { announce: { identity: { hash: Buffer.from(node, "hex") } } });
@@ -145,7 +145,7 @@ test("the request path decides nothing: no aspects, no map of paths, no race aga
     const request = methodBody("async _rfedRequest(path, packedValue)");
     const linkFor = methodBody("async _rfedLinkFor(path)");
     assert.match(linkFor, /await this\._waitForRfedService\(\["link"\]\)/, "it waits for the rfed.link announce");
-    assert.match(linkFor, /await this\._ensureRfedLink\(\["link"\]\)/, "and is sent on rfed.link");
+    assert.match(linkFor, /await this\._ensureRfedLink\(\)/, "and is sent on rfed.link");
     assert.match(request, /const link = await this\._rfedLinkFor\(path\);/);
     for (const body of [request, linkFor]) {
         assert.doesNotMatch(body, /Promise\.race/, "no race against another aspect's announce");

@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId, syncProofKept } from "./lib/distro_outbox.js";
+import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
 import { memoryStorage } from "./test_app_source.mjs";
 
 const D = "d".repeat(32);
@@ -170,40 +170,32 @@ test("an entry may carry its distro's public key, 128 lowercase hex; one without
     }
 });
 
-test("an entry may carry the distro sync proof (RFed SPEC §17.13): `sealed` and `syncSig` together, as base64, with the distro's key; one without either (owed before, or not sealed) is still an entry, and so is one whose pair is broken: the proof is lost, never the message (review of Retichat-js 7b69904)", () => {
+test("an entry may carry `sealed`, its message sealed for the distro (lib/distro_sync.js), as base64; one without it (owed before, or not sealed) is still an entry, and so is one whose `sealed` is broken: those bytes are lost, never the message (review of Retichat-js 7b69904)", () => {
     const { storage, box } = outbox();
     const KEY = "ab".repeat(64);
     const SEALED = Buffer.alloc(200, 3).toString("base64");
-    const SIG = Buffer.alloc(64, 4).toString("base64");
     box.put({ ...SENT("ff", "CCCC"), distroKey: KEY });
-    box.put({ ...SENT("ee", "DDDD"), distroKey: KEY, sealed: SEALED, syncSig: SIG });
-    box.put(entry("channel:aa", "EEEE", { distroKey: KEY, sealed: SEALED, syncSig: SIG }));
-    assert.deepEqual(box.list().map((e) => [e.id, e.sealed ?? null, e.syncSig ?? null]),
-        [["sent:ff", null, null], ["sent:ee", SEALED, SIG], ["channel:aa", SEALED, SIG]], "both kinds, kept as they were written");
+    box.put({ ...SENT("ee", "DDDD"), distroKey: KEY, sealed: SEALED });
+    box.put(entry("channel:aa", "EEEE", { distroKey: KEY, sealed: SEALED }));
+    assert.deepEqual(box.list().map((e) => [e.id, e.sealed ?? null]),
+        [["sent:ff", null], ["sent:ee", SEALED], ["channel:aa", SEALED]], "both kinds, kept as they were written");
     assert.deepEqual(new DistroOutbox({ get: storage.sGet, set: storage.sSet }).list().map((e) => e.sealed ?? null), [null, SEALED, SEALED],
         "in storage, for the next page");
-    assert.deepEqual(box.list().map(syncProofKept), ["none", "whole", "whole"]);
     const broken = [
-        ["sealed alone", { distroKey: KEY, sealed: SEALED }],
-        ["syncSig alone", { distroKey: KEY, syncSig: SIG }],
-        ["without the distro's key", { sealed: SEALED, syncSig: SIG }],
-        ["sealed not base64", { distroKey: KEY, sealed: "not base64!", syncSig: SIG }],
-        ["syncSig not base64", { distroKey: KEY, sealed: SEALED, syncSig: "" }],
-        ["sealed not a string", { distroKey: KEY, sealed: 7, syncSig: SIG }],
-        ["syncSig null", { distroKey: KEY, sealed: SEALED, syncSig: null }],
+        ["sealed not base64", { distroKey: KEY, sealed: "not base64!" }],
+        ["sealed not a string", { distroKey: KEY, sealed: 7 }],
     ];
     for (const [why, bad] of broken) {
-        assert.equal(syncProofKept({ ...SENT("dd", "FFFF"), ...bad }), "broken", why);
-        // Owed all the same: app.js _uploadOwed builds it without the pair, and says so.
+        // Owed all the same: app.js _distroSealed encrypts it to the distro again, and says so.
         assert.doesNotThrow(() => box.put({ ...SENT("dd", "FFFF"), ...bad }), why);
         assert.equal(box.get("sent:dd")?.packed, "FFFF", `${why}: owed`);
     }
-    // Stored rows with a broken pair (a corrupted row) stay owed, and a
-    // later write keeps them: the message is never erased for its proof.
+    // Stored rows whose `sealed` is broken (a corrupted row) stay owed, and a
+    // later write keeps them: the message is never erased for those bytes.
     const lines = [];
     const reader = new DistroOutbox({ get: storage.sGet, set: storage.sSet }, { log: { error: (line) => lines.push(line) } });
-    storage.sSet("distro_outbox_v1", [{ ...SENT("cc", "GGGG"), distroKey: KEY, sealed: SEALED }, { ...SENT("bb", "HHHH"), distroKey: KEY, sealed: SEALED, syncSig: SIG }]);
-    assert.deepEqual(reader.list().map((e) => [e.id, syncProofKept(e)]), [["sent:cc", "broken"], ["sent:bb", "whole"]]);
+    storage.sSet("distro_outbox_v1", [{ ...SENT("cc", "GGGG"), distroKey: KEY, sealed: "not base64!" }, { ...SENT("bb", "HHHH"), distroKey: KEY, sealed: SEALED }]);
+    assert.deepEqual(reader.list().map((e) => [e.id, e.sealed]), [["sent:cc", "not base64!"], ["sent:bb", SEALED]]);
     reader.put(SENT("aa", "IIII"));
     assert.deepEqual(reader.list().map((e) => e.id), ["sent:cc", "sent:bb", "sent:aa"], "kept by the next write");
     assert.deepEqual(lines, [], "an entry, not a row dropped");

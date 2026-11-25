@@ -2353,7 +2353,7 @@ GroupMsgStore.onDiscard = discardAttachments;
 //  CHANNEL STORE — RFed channel subscriptions matching iOS ChannelEntity
 // =========================================================================
 const ChannelStore = {
-    _channels: new Map(),  // channelName → { channelName, channelHash, rfedNodeHash, isSubscribed, stampCost, lastActivity }
+    _channels: new Map(),  // channelName → { channelName, channelHash, rfedNodeHash, isSubscribed, lastActivity }
     _listeners: [],
 
     init() {
@@ -2365,7 +2365,6 @@ const ChannelStore = {
                     channelHash: ch.channelHash || "",
                     rfedNodeHash: ch.rfedNodeHash || "",
                     isSubscribed: ch.isSubscribed ?? true,
-                    stampCost: ch.stampCost ?? null,
                     lastActivity: ch.lastActivity || 0,
                 });
             }
@@ -2389,7 +2388,6 @@ const ChannelStore = {
             channelHash,
             rfedNodeHash,
             isSubscribed: true,
-            stampCost: null,
             lastActivity: Date.now(),
         };
         this._channels.set(channelName, ch);
@@ -2417,14 +2415,6 @@ const ChannelStore = {
         }
         if (moved) { this._save(); this._notify(); }
         return moved;
-    },
-
-    /** Update stamp cost from server. Today's protocol's (a subscription's
-     *  answer carried it); RFed version 3 has a post's cost from the node's
-     *  announce (RnsClient._rfedPostCost), and nothing sets this any more. */
-    setStampCost(channelName, cost) {
-        const ch = this._channels.get(channelName);
-        if (ch) { ch.stampCost = cost; this._save(); }
     },
 
     /** The channel was active: a post was sent from it, or one came in while
@@ -5340,9 +5330,7 @@ const RnsClient = {
      * encrypted to D once, here, so every Distro Sync of it carries the same
      * bytes (RFed.md §5.5: the message as LXMF would upload it, _distroSealed),
      * and the node knows a second send by its id. Returns the entry's
-     * `sealed` (base64), and `syncSig`, D's signature of today's Distro Sync
-     * proof (lib/distro_sync.js), which RFed version 3 does not read: kept
-     * in the entry until the stage that deletes today's protocol. When the
+     * `sealed` (base64, lib/distro_sync.js). When the
      * message cannot be sealed it says so, as an error and a
      * "distro-sync-proof" Harness error, and returns nothing: the message is
      * owed all the same, and encrypted to D when it goes. `label` is what
@@ -5350,8 +5338,8 @@ const RnsClient = {
      */
     _sealForDistroSync(packed, label) {
         try {
-            const { sealed, sig } = sealForSync(DistroManager.identity, packed);
-            return { sealed: sealed.toString("base64"), syncSig: sig.toString("base64") };
+            const { sealed } = sealForSync(DistroManager.identity, packed);
+            return { sealed: sealed.toString("base64") };
         } catch (error) {
             console.error(`[distro] ✗ ${label} could not be sealed for Distro Sync (${error.message}): it is owed all the same, and encrypted to the distro when it goes`);
             Harness.error("distro-sync-proof", error);
@@ -5441,8 +5429,7 @@ const RnsClient = {
      *     (_distroAttemptOpen);
      *   - one whose upload was decided not proved at this coming-up or later
      *     (the user's own upload, made while this flush ran, reported lost
-     *     while this flush built an earlier entry; an upload on a newer link
-     *     after an old one closed; a newer flush's) waits for the next
+     *     while this flush built an earlier entry; a newer flush's) waits for the next
      *     coming-up (_unprovedSince). An upload is never sent again on the
      *     strength of its own failure alone (James, 2026-10-03; DESIGN_
      *     PRINCIPLES §3, what a device owes its distro), even while a flush
@@ -5585,28 +5572,18 @@ const RnsClient = {
      * _uploadForDistro. `comingUp` is the
      * flush's coming-up when a flush uploads it (_sendDistroOutbox), null
      * for the user's own
-     * action and for a replaced link's close. Resolves once it has left, or
+     * action and for the exchange's return. Resolves once it has left, or
      * could not leave; never rejects. Its proof makes it owed no more. If it
      * is not proved, or its build fails, that is recorded with the coming-up
      * it was decided at (_distroUnproved), and it is sent again on
      * rfed.link's next coming-up, never on the failure alone:
      * DESIGN_PRINCIPLES §3's decided exception for what a device owes its
-     * distro (James, 2026-10-03; RFed SPEC §17.12). One exception, also
-     * James's: an upload on a STALE link that a newer link replaced,
-     * decided not proved by the old link's own close while the newer link
-     * is up, goes once on the newer link at once: that close is the event
-     * (James, 2026-10-03, of the propagation link that carried it then; the
-     * newer link's own coming-up passed while it was open). rfed.link is not
-     * replaced while it is open (_ensureRfedLink hands out its promise
-     * until its close), so that send has no case today. The exchange's report that its packet was lost
-     * counts the same as that close (James, 2026-10-04). A Resource's own
-     * failure is decided the same way as the code stands, and no ruling
-     * names it yet (verifier of 2683ea4). A failure of that upload is like
-     * any other. Each outcome is said (_distroOwedOutcome).
+     * distro (James, 2026-10-03; RFed SPEC §17.12). Each outcome is said
+     * (_distroOwedOutcome).
      *
-     * Its callers are today's four and no other: the coming-up pass
-     * (_sendDistroOutbox), the user's own action (_oweDistro), that send on
-     * a replaced link's decision, below, and the exchange's return, which
+     * Its callers are today's three and no other: the coming-up pass
+     * (_sendDistroOutbox), the user's own action (_oweDistro), and the
+     * exchange's return, which
      * sends what never left the device (_sendDistroNeverLeft; James,
      * 2026-10-06: nothing was sent, so no failure is retried). Called without
      * a coming-up it reads no failure record, so any other caller would send
@@ -5615,10 +5592,10 @@ const RnsClient = {
      * after a failure was made only on an event that let that failure go.
      * distro_sent_sync.test.mjs fails if anything
      * else names it or the upload it makes (_uploadForDistro), or reaches
-     * one of the four by a new path, up to where each begins: rfed.link's
+     * one of the three by a new path, up to where each begins: rfed.link's
      * coming-up; the user's own send, join or leave, and
-     * a DM the user sent before the exchange first registered; the Link's
-     * close and the exchange's loss report; and the exchange's own "up"
+     * a DM the user sent before the exchange first registered; and the
+     * exchange's own "up"
      * after a "down", the one place _sendDistroNeverLeft is called from
      * (verifier of 2683ea4, RX1: an announce that uploaded every owed entry
      * through it passed every test; verifier of b6c7f7f: that pin stopped at
@@ -5721,31 +5698,17 @@ const RnsClient = {
         flight.upload = upload;
         // Not a loss, if the exchange says nothing of it was sent: told in the
         // task of that report, as the decision below is, and it takes no part
-        // in it, so nothing goes on a newer link at once for it (goesOn).
+        // in it.
         upload.onNeverLeft = neverLeft;
         // Told in the task of the event that decides it (the exchange's
         // loss report, a link's close, a Resource's failure, disconnect()),
-        // before anything else runs: its failure is recorded then, and so is
-        // the newer propagation link that had replaced its link while STALE,
-        // if any. If that link is up and still the propagation link once the
-        // decision's task is done (disconnect() lets go of it), this
-        // decision is the event, and the entry goes once on it: the old
-        // link's close (James, 2026-10-03), and the exchange's report that
-        // its packet was lost, which counts the same as that close (James,
-        // 2026-10-04). A Resource's failure is taken the same way, which no
-        // ruling names yet. On the current link, or with no newer link up,
-        // it waits for the next coming-up.
-        let goesOn = null;
-        const decided = () => {
-            unproved();
-            const newer = this._rfedCarrier();
-            if (newer && upload.link !== newer) goesOn = newer;
-        };
-        upload.onLost = decided;
+        // before anything else runs: its failure is recorded then, and it
+        // waits for the next coming-up.
+        upload.onLost = unproved;
         // Lost before it left: _uploadForDistro checks the link in the same
         // task before it transmits, so this does not happen today; if it
         // ever does, the failure is recorded all the same.
-        if (upload.settled === "lost") decided();
+        if (upload.settled === "lost") unproved();
         upload.outcome.then(() => {
             landed();
             proved();
@@ -5755,12 +5718,6 @@ const RnsClient = {
             landed();
             if (upload.settled === "never-left") {
                 this._distroOwedNeverLeft(entry, error);
-                return;
-            }
-            if (goesOn && goesOn === this._rfedCarrier()
-                && this._stillOwed(entry) && !this._distroAttemptOpen(entry, goesOn)) {
-                this._distroOwedOutcome(entry, upload.how, error, true);
-                this._uploadOwed(goesOn, entry);
                 return;
             }
             this._distroOwedOutcome(entry, upload.how, error);
@@ -5837,9 +5794,7 @@ const RnsClient = {
      * "distro-channel-sync-sent" or "distro-sent-copy" for a proof, an error
      * of the entry's kind for one refused, lost or cut (the exchange lost
      * its packet, its link closed, the connection stopped) while the entry
-     * is still owed. It then goes on rfed.link's next coming-up, or, with
-     * `goesNow`, at once on a
-     * newer link that replaced the one it was on (_uploadOwed). One whose
+     * is still owed. It then goes on rfed.link's next coming-up. One whose
      * entry is owed no more by then (another upload of it was proved, a
      * later action replaced it, or its membership message was dropped with
      * its distro) failed no one: a log line says so, and neither "still
@@ -5847,16 +5802,14 @@ const RnsClient = {
      * "still owed" and raised the error too, false evidence for staging and
      * the log.
      */
-    _distroOwedOutcome(entry, how, error, goesNow = false) {
+    _distroOwedOutcome(entry, how, error) {
         if (error && !this._stillOwed(entry)) {
             console.log(`[distro] An upload of ${entry.label} was not proved (${error.message}), but it is owed no more (proved by another upload, replaced by a later action, or dropped with its distro): nothing goes again`);
             return;
         }
         if (error) {
             console.warn(`[distro] ⚠️ ${entry.label} was not proved by the RFed node: ${error.message} — still owed: `
-                + (goesNow
-                    ? "the rfed.link it went on was replaced, and the newer one is up, so it goes once on that one now (DESIGN_PRINCIPLES §3, the distro exception)"
-                    : "it goes when rfed.link is next up (DESIGN_PRINCIPLES §3, the distro exception)"));
+                + "it goes when rfed.link is next up (DESIGN_PRINCIPLES §3, the distro exception)");
             Harness.error(entry.kind === "channel" ? "distro-channel-sync" : entry.kind === "group" ? "distro-group-sync" : "distro-sent-copy", error);
             return;
         }
@@ -8050,18 +8003,18 @@ const RnsClient = {
     // =========================================================================
 
     /** The held link's destination: the node in use's (_rfedNodeInUse). */
-    _getRfedDest(aspects) {
-        return this._rfedDestOf(this._rfedNodeInUse(), aspects);
+    _getRfedDest() {
+        return this._rfedDestOf(this._rfedNodeInUse());
     },
 
     /**
-     * The rfed destination of the node `node` (its identity hash, hex),
+     * The rfed.link destination of the node `node` (its identity hash, hex),
      * outbound, under the node's identity: the held link's at the node in
      * use (_getRfedDest), and a link of its own's at another (_rfedVisit).
      * The key is the node's announce's (_rfedKeyOf). Throws when none is
      * known, or when it is not the node's.
      */
-    _rfedDestOf(node, aspects = [Rfed.LINK_ASPECT]) {
+    _rfedDestOf(node) {
         const pubKeyHex = this._rfedKeyOf(node);
         if (!pubKeyHex || pubKeyHex.length !== 128) {
             throw new Error("RFed node identity is not known yet");
@@ -8072,7 +8025,7 @@ const RnsClient = {
         }
         return this._rns.registerDestination(
             identity, Destination.OUT, Destination.SINGLE,
-            "rfed", ...aspects
+            "rfed", Rfed.LINK_ASPECT
         );
     },
 
@@ -8365,20 +8318,19 @@ const RnsClient = {
      * rejects, saying why: that attempt has failed (§3.1 item 3), and its
      * opening says what that means for the backup (home down, §7.3). The
      * accepted hello's answer goes to _onRfedLinkEstablished. The node's
-     * pushes come on the same link (_onRfedLinkPush). Only "link" is such a
-     * link now; `aspects` is kept for its callers.
+     * pushes come on the same link (_onRfedLinkPush).
      */
-    _ensureRfedLink(aspects) {
-        const key = aspects.join(".");
+    _ensureRfedLink() {
+        const key = "link";
         const active = this._rfedLinks.get(key);
         if (active?.status === Link.ACTIVE) return Promise.resolve(active);
         const pending = this._rfedLinkPromises.get(key);
         if (pending) return pending;
         if (!this._rfedServiceReady.has(key)) {
-            return this._waitForRfedService(aspects).then(() => this._ensureRfedLink(aspects));
+            return this._waitForRfedService([key]).then(() => this._ensureRfedLink());
         }
 
-        const destination = this._getRfedDest(aspects);
+        const destination = this._getRfedDest();
         const link = new Link();
         // Its hello, and what its outcome means for the backup (RFed.md §7.3).
         const opening = this._rfedOpening(link);
@@ -8452,8 +8404,7 @@ const RnsClient = {
                 // No answer to a Distro Sync sent on this link can come now:
                 // each one still open is decided lost, and what it carried
                 // stays owed (lib/distro_upload.js cut(); _uploadOwed). It
-                // goes once at once on a newer link that is already up,
-                // otherwise on the next coming-up.
+                // goes on the next coming-up.
                 this._distroUploads.cut("rfed.link closed before the node answered it", link);
                 // Only this link's own attempt: a late close of a link
                 // disconnect() dropped (one still establishing is not closed
@@ -8798,7 +8749,7 @@ const RnsClient = {
         }
         console.log(`[retichat] 🔗 RFed ${key} link is down — re-driving it (${trigger})`);
         Promise.resolve()
-            .then(() => this._ensureRfedLink(key.split(".")))
+            .then(() => this._ensureRfedLink())
             .catch((e) => {
                 console.warn(`[retichat] RFed ${key} link re-open failed: ${e.message}`);
                 if (this._rfedLinkState.get(key) === RFED_LINK_FAILED) {
@@ -8938,7 +8889,7 @@ const RnsClient = {
         if (!this._rfedLinkAvailable()) {
             await this._waitForRfedService(["link"]);
         }
-        const link = await this._ensureRfedLink(["link"]);
+        const link = await this._ensureRfedLink();
         if (this._rfedHello?.link === link && Date.now() - this._rfedHello.at >= RFED_HELLO_RENEW_MS) {
             const hello = await this._rfedHelloAgain(link, `the last hello is a day old, before ${path}`);
             if (!hello.ok) throw new Error(`${path}: the hello before it was not accepted (${Rfed.describe(hello)})`);
@@ -14979,11 +14930,6 @@ const App = {
                     h("span", { className: "row-value", style: { fontFamily: "var(--font-mono)", fontSize: "12px" } },
                         ch.rfedNodeHash?.slice(0,16) + "…" || "default"),
                 ),
-                h("div", { className: "settings-row" },
-                    h("span", { className: "row-label" }, "Stamp Cost"),
-                    h("span", { className: "row-value" },
-                        ch.stampCost != null ? `${ch.stampCost} bits` : "default"),
-                ),
             ),
         );
 
@@ -15321,8 +15267,7 @@ window.RetichatTest = {
     // while STALE, at its own close) or the connection stopping, is Harness
     // error "distro-channel-sync"
     // instead while what it carried is still owed, and goes again when the
-    // propagation link next comes up, or at once on a newer link that
-    // replaced the one it went on; one whose message was proved, replaced
+    // propagation link next comes up; one whose message was proved, replaced
     // or dropped meanwhile raises nothing, _distroOwedOutcome; and one never
     // proved logs a §1 line at 5 s, _uploadForDistro);
     // "distro-sent-copy" {to, how}, the same for a §17.11 sent-copy (error

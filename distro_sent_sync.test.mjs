@@ -148,7 +148,7 @@ const OUTBOX_METHODS = [
     "async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sealForDistroSync(packed, label)",
     "_oweDistro(entry)", "_rfedCarrier()", "async _sendDistroOutbox(link, trigger)",
     "_distroAttemptOpen(entry, link)", "_unprovedSince(entry, comingUp)", "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)",
-    "_dropMembershipOwedToOtherDistros()", "_distroOwedOutcome(entry, how, error, goesNow = false)", "_distroOwedNeverLeft(entry, error)",
+    "_dropMembershipOwedToOtherDistros()", "_distroOwedOutcome(entry, how, error)", "_distroOwedNeverLeft(entry, error)",
     "async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
     "_uploadForDistro(link, syncData, entry)", "_onDistroSyncRefused(entry, read)", "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
 ];
@@ -363,7 +363,7 @@ test("the copy waits for rfed.link and never starts a link: rfed.link's own comi
     assert.match(extractMethod(app, "async _runAfterHello(link, hello, comingUp)"),
         /if \(first\.pullDistros && !gone\(\)\) \{[\s\S]*?\}\s*if \(comingUp && !gone\(\)\) await this\._sendDistroOutbox\(link, "hello"\);/);
     // "recovered" (STALE -> ACTIVE), on the link that carries the outbox only: makeRfedLink below.
-    assert.match(extractMethod(app, "_ensureRfedLink(aspects)"), /link\.on\("recovered", \(\) => \{\s*if \(this\._rfedCarrier\(\) !== link\) return;[\s\S]*?this\._sendDistroOutbox\(link, "recovered"\);\s*\}\);/);
+    assert.match(extractMethod(app, "_ensureRfedLink()"), /link\.on\("recovered", \(\) => \{\s*if \(this\._rfedCarrier\(\) !== link\) return;[\s\S]*?this\._sendDistroOutbox\(link, "recovered"\);\s*\}\);/);
     // The propagation link carries none of it now (propagation_link_lifecycle.test.mjs).
     assert.doesNotMatch(withoutComments(extractMethod(app, "async _onPropagationLinkEstablished(link)")), /_sendDistroOutbox/);
 });
@@ -515,7 +515,7 @@ test("_sendDistroOutbox runs when rfed.link comes up and at no other time: the r
     assert.match(extractMethod(code, "_onRfedLinkEstablished(key, link, hello)"), /this\._takeHello\(link, hello, true\);/, "a new link's is");
     assert.equal(code.match(/_onRfedLinkEstablished/g).length, 2, "the new link's work and its one call: nothing else names it, as it runs the flush");
 
-    const ensure = extractMethod(code, "_ensureRfedLink(aspects)");
+    const ensure = extractMethod(code, "_ensureRfedLink()");
     assert.match(ensure, /\n {8}const link = new Link\(\);\n/, "the listeners are the new link's own");
     assert.equal(ensure.match(/_sendDistroOutbox/g)?.length, 1);
     assert.equal(ensure.match(/_onRfedLinkEstablished/g)?.length, 1);
@@ -618,21 +618,16 @@ function memberText(code, spans, name) {
     return code.slice(found[0].start, found[0].end);
 }
 
-test("the per-entry upload (_uploadOwed) has today's four callers and no other, and the upload it makes (_uploadForDistro) that one: the coming-up pass, the user's own action (_oweDistro), the third ruling's send on a replaced link's close or loss report, decided only where it is decided today, and the exchange's return for what never left the device (_sendDistroNeverLeft)", async () => {
+test("the per-entry upload (_uploadOwed) has today's three callers and no other, and the upload it makes (_uploadForDistro) that one: the coming-up pass, the user's own action (_oweDistro), and the exchange's return for what never left the device (_sendDistroNeverLeft); an upload is decided only where it is decided today", async () => {
     // _uploadOwed reads an entry's failure record only when a coming-up
     // pass calls it (`comingUp`). Called without one, it uploads at once
-    // whatever the record says, which is right for its three other callers
+    // whatever the record says, which is right for its two other callers
     // alone: the user's own action, whose message is packed in that action
-    // and so was never uploaded before; the exchange's return, which sends
-    // only a message whose last upload never left the device, nothing of it
-    // sent and so no failure to hold it back (James, 2026-10-06; below);
-    // and the third ruling's send
-    // (DESIGN_PRINCIPLES §3, what a device owes its distro): an upload on a
-    // STALE link that a newer link replaced, decided not proved by that
-    // link's own close (James, 2026-10-03) or by the exchange's report that
-    // its packet was lost (James, 2026-10-04) while the newer link is up,
-    // goes once on the newer link at once. Any other caller, or another way
-    // to reach one of these three, would send an upload again on the
+    // and so was never uploaded before; and the exchange's return, which
+    // sends only a message whose last upload never left the device, nothing
+    // of it sent and so no failure to hold it back (James, 2026-10-06;
+    // below). Any other caller, or another way to reach one of these two,
+    // would send an upload again on the
     // strength of its own failure alone. Verifier of 2683ea4 (RX1): the
     // test above pinned the pass's callers but not this one's, and an
     // lxmf.propagation announce that uploaded every owed entry through it
@@ -659,14 +654,16 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     //     _onPacketsLost alone; an upload begun for the message ends the
     //     record (_uploadOwed), so a loss after the packet left is a failure
     //     again and waits for the next coming-up. It arms no timer;
-    //   - the third ruling's send: where it goes is set only when its
-    //     upload is decided with a newer rfed.link up, and an upload is
-    //     decided only by DistroUploads.lost, which the page calls for the
-    //     exchange's loss report, a request that could not leave, the node's
-    //     refusal and a request that failed by its own events, and by
-    //     DistroUploads.cut, for rfed.link's own close and for disconnect().
-    //     The page closes an rfed.link only where today's closes are listed
-    //     below; only the Link fires its "close", and only the exchange its
+    //   - where an upload is decided, and its failure recorded so that it
+    //     waits for the next coming-up: only by DistroUploads.lost, which
+    //     the page calls for the exchange's loss report, a request that
+    //     could not leave, the node's refusal and a request that failed by
+    //     its own events, and by DistroUploads.cut, for rfed.link's own close
+    //     and for disconnect(). (This pinned what reached the third ruling's
+    //     send on a replaced link's close, gone since rfed.link is never
+    //     replaced while it is open.) The page closes an rfed.link only
+    //     where today's closes are listed below; only the Link fires its
+    //     "close", and only the exchange its
     //     "lost". Every place the page and lib/ say close or lost (and lib/
     //     a link's coming-up or recovery) is pinned, and the page fires one
     //     event of its own, so a new close, loss report or coming-up is
@@ -697,8 +694,8 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
 
     // The per-entry upload, and its three calls.
     assert.match(code, /\n {4}async _uploadOwed\(link, entry, comingUp = null\) \{/);
-    assert.equal(count(code, /_uploadOwed/g), 5, "the method and its four calls: nothing else names it");
-    assert.deepEqual(sites(code, "_uploadOwed", spans), ["RnsClient._oweDistro", "RnsClient._sendDistroOutbox", "RnsClient._sendDistroNeverLeft", "RnsClient._uploadOwed", "RnsClient._uploadOwed"]);
+    assert.equal(count(code, /_uploadOwed/g), 4, "the method and its three calls: nothing else names it");
+    assert.deepEqual(sites(code, "_uploadOwed", spans), ["RnsClient._oweDistro", "RnsClient._sendDistroOutbox", "RnsClient._sendDistroNeverLeft", "RnsClient._uploadOwed"]);
     const pass = method("async _sendDistroOutbox(link, trigger)");
     assert.equal(count(pass, /_uploadOwed/g), 1);
     assert.match(pass, /if \(this\._unprovedSince\(entry, comingUp\)\) \{\s*console\.log\([^\n]*\);\s*continue;\s*\}\s*await this\._uploadOwed\(link, entry, comingUp\);/,
@@ -729,22 +726,20 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     assert.match(method("_followExchange(iface)"), /if \(back\) \{\s*this\._onPageResume\("exchange back"\);\s*this\._sendDistroNeverLeft\("exchange back"\);\s*\}/,
         "the exchange's return, the interface's own up-edge after a down, and no page event");
     const upload = method("async _uploadOwed(link, entry, comingUp = null)");
-    assert.equal(count(upload, /_uploadOwed/g), 1, "the third ruling's send, and no other");
-    assert.match(upload, /\}, \(error\) => \{\s*landed\(\);\s*if \(upload\.settled === "never-left"\) \{\s*this\._distroOwedNeverLeft\(entry, error\);\s*return;\s*\}\s*if \(goesOn && goesOn === this\._rfedCarrier\(\)\s*&& this\._stillOwed\(entry\) && !this\._distroAttemptOpen\(entry, goesOn\)\) \{\s*this\._distroOwedOutcome\(entry, upload\.how, error, true\);\s*this\._uploadOwed\(goesOn, entry\);\s*return;\s*\}/,
-        "the third ruling's send: on its upload's failure, never one that never left the device (said as no failure, James, 2026-10-06), to the newer link only while that still carries the outbox");
+    assert.equal(count(upload, /_uploadOwed/g), 0, "it never sends again itself");
+    assert.match(upload, /\}, \(error\) => \{\s*landed\(\);\s*if \(upload\.settled === "never-left"\) \{\s*this\._distroOwedNeverLeft\(entry, error\);\s*return;\s*\}\s*this\._distroOwedOutcome\(entry, upload\.how, error\);\s*\}\);/,
+        "on its upload's failure the outcome is said, and one that never left the device is said as no failure (James, 2026-10-06); nothing goes at once");
     // The upload itself: _uploadOwed builds the Distro Sync and hands it to _uploadForDistro, and nothing else does.
     assert.deepEqual(sites(code, "_uploadForDistro", spans), ["RnsClient._uploadOwed", "RnsClient._uploadForDistro"],
         "_uploadForDistro: made, and called by _uploadOwed alone, which reads the failure record");
     assert.equal(count(upload, /\bupload = this\._uploadForDistro\(link, syncData, entry\);/g), 1);
 
-    // Where it goes is set only when this upload is decided, with a newer link up.
-    assert.match(upload, /let goesOn = null;\s*const decided = \(\) => \{\s*unproved\(\);\s*const newer = this\._rfedCarrier\(\);\s*if \(newer && upload\.link !== newer\) goesOn = newer;\s*\};\s*upload\.onLost = decided;\s*if \(upload\.settled === "lost"\) decided\(\);\s*upload\.outcome\.then\(/);
-    assert.equal(count(code, /\bgoesOn\b/g), 6, "goesOn: declared, set by the decision, read by the send");
-    assert.equal(count(upload, /\bgoesOn\s*=(?!=)/g), 2, "set to null, then only by the decision");
-    assert.equal(count(code, /\bdecided\b/g), 3, "the decision: made, given to the upload, and run for an upload decided before it left");
+    // When this upload is decided, its failure is recorded, and nothing more.
+    assert.match(upload, /upload\.onLost = unproved;\s*if \(upload\.settled === "lost"\) unproved\(\);\s*upload\.outcome\.then\(/,
+        "the decision: given to the upload, and run for an upload decided before it left");
     assert.equal(count(code, /\bonLost\b/g), 1, "the page gives an upload its onLost once, and calls it nowhere");
     // An upload is decided never left (James, 2026-10-06) only by DistroUploads.neverLeft, which the page calls for a packet
-    // the exchange reports `unsent`; its record is made only by the owner's onNeverLeft, which takes no part in goesOn, and
+    // the exchange reports `unsent`; its record is made only by the owner's onNeverLeft, which records no failure, and
     // ended by an upload begun for the message and by forget().
     assert.equal(count(code, /\bonNeverLeft\b/g), 1, "the page gives an upload its onNeverLeft once, and calls it nowhere");
     assert.equal(count(upload, /upload\.onNeverLeft = neverLeft;/g), 1);
@@ -756,7 +751,7 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
         "ended as the attempt begins, whatever it comes to");
     assert.match(upload, /const neverLeft = \(\) => \{\s*if \(DistroOutboxStore\.get\(entry\.id\)\?\.packed === entry\.packed\) this\._distroUnproved\.recordNeverLeft\(entry\);\s*\};/,
         "recorded while this message is the one owed under its id, with no coming-up: a never-left upload is no failure");
-    assert.equal(count(upload, /_distroOwedNeverLeft\(/g), 1, "a never-left upload is said as no failure, in one place, and takes no part in the third ruling's send");
+    assert.equal(count(upload, /_distroOwedNeverLeft\(/g), 1, "a never-left upload is said as no failure, in one place");
 
     // An upload is decided by DistroUploads.lost and .cut, at today's six places.
     assert.equal(count(code, /_distroUploads/g), 11, "the field and its ten calls: no alias");
@@ -783,13 +778,13 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     assert.equal(count(forDistro, /_distroUploads\.lost\(/g), 3);
     assert.match(forDistro, /^\s*if \(this\._rfedCarrier\(\) !== link\) return null;/, "nothing leaves on a link that no longer carries the outbox");
     assert.match(forDistro, /try \{\s*requestId = link\.sendRequestPacked\(Rfed\.PATH\.DISTRO_SYNC, data, \{[\s\S]*?\}\);\s*\} catch \(error\) \{\s*this\._distroUploads\.lost\(upload, `the request did not leave \(\$\{error\.message\}\)`\);\s*return upload;\s*\}/,
-        "a request that could not leave, on the link checked to carry the outbox in the same task: no newer link is up");
+        "a request that could not leave, on the link checked to carry the outbox in the same task");
     assert.match(forDistro, /onDelivered: \(\) => this\._distroUploads\.left\(upload\),/, "the §1 watch starts when the node holds the request");
     assert.match(forDistro, /link\.responseFor\(requestId\)\.then\(\(answer\) => \{\s*done\(\);\s*const read = Rfed\.readAccepted\(answer\);\s*if \(read\.ok\) \{\s*this\._distroUploads\.proved\(upload\);\s*return;\s*\}\s*(?:\/\/[^\n]*\s*)*this\._distroUploads\.lost\(upload, `the node did not take it \(\$\{Rfed\.describe\(read\)\}\)`\);\s*this\._onDistroSyncRefused\(entry, read\);\s*\}, \(error\) => \{\s*done\(\);\s*this\._distroUploads\.lost\(upload, `its request failed \(\$\{error\.message\}\)`\);\s*\}\);/,
         "the node's [true] proves it; a refusal, decided before it is acted on (a close it makes would cut it as closed), and no answer are losses (RFed.md §5.5)");
     assert.match(forDistro, /const lostKey = [^;\n]*\brequestId\.toString\("hex"\)[^;\n]*;\s*if \(lostKey\) \{\s*this\._pendingPacketHashes\.set\(lostKey, \{\s*contactHash: entry\.distro,\s*messageId: lostKey,\s*distroUpload: upload,\s*onProof: \(\) => \{\},\s*\}\);\s*\}/,
         "a request that fits one packet is that packet, known to the exchange's loss report by the packet's hash");
-    const ensure = method("_ensureRfedLink(aspects)");
+    const ensure = method("_ensureRfedLink()");
     assert.equal(count(linkListener(ensure, "close"), /this\._distroUploads\.cut\("rfed\.link closed before the node answered it", link\);/g), 1,
         "rfed.link's own close (James, 2026-10-03, of the link that carried the outbox then)");
     const disconnect = method("disconnect()");
@@ -797,7 +792,7 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     assert.match(disconnect, /this\._distroUploads\.cut\("the connection stopped before the RFed node answered it"\);[\s\S]*for \(const link of this\._rfedLinks\.values\(\)\) \{\s*try \{ link\.close\(\); \} catch\(e\) \{\}\s*\}\s*this\._rfedLinks\.clear\(\);/,
         "disconnect() decides every upload, closes rfed.link and lets go of it in one task, before the link's (deferred) close runs");
     assert.doesNotMatch(disconnect, /\bawait\b|\.then\(/,
-        "and in its cut's own task, so no decision's outcome finds a newer link that carries the outbox");
+        "and in its cut's own task");
     assert.doesNotMatch(method("_establishPropagationLink()"), /_distroUploads/, "the propagation link decides no Distro Sync now");
 
     // Nothing else closes an rfed.link, or fires a link's close or a loss report.
@@ -809,7 +804,7 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
         + "own to the node the held link goes to now, the propagation link of the node in use left, the link held at a node left once the switch back "
         + "or the giving up has said the rest on it, a link of its own once its run ends; disconnect()'s rfed.links, links of their own, group links and the "
         + "propagation link it let go of, a group deleted from this device only (§8.7), and a group. "
-        + "A close of rfed.link decides the Distro Syncs on it, and a newer link up sends them at once (the third ruling): only its own close may");
+        + "A close of rfed.link decides the Distro Syncs on it: only its own close may");
     assert.doesNotMatch(code, /_linkClosed/, "the page never runs a link's close for it");
     // And every place the page says close or lost, or fires an event, so that a close of a link or a loss report
     // is new here however it is written: an optional call (link.close?.()), an alias, a computed name. Names are
@@ -836,7 +831,7 @@ test("the per-entry upload (_uploadOwed) has today's four callers and no other, 
     const lib = new URL("./lib/", import.meta.url);
     const scripts = (await readdir(lib, { recursive: true })).filter((f) => f.endsWith(".js"));
     assert.ok(scripts.includes("distro_upload.js") && scripts.includes("rns/link.js") && scripts.includes("rns/interfaces/post_interface.js") && scripts.includes("rfed.js"));
-    const named = /_uploadOwed|_uploadForDistro|_oweDistro|_sendDistroSentCopy|_sendDistroChannelSync|_syncChannelMembership|_onPacketsLost|_distroUploads|goesOn|_rfedCarrier/;
+    const named = /_uploadOwed|_uploadForDistro|_oweDistro|_sendDistroSentCopy|_sendDistroChannelSync|_syncChannelMembership|_onPacketsLost|_distroUploads|_rfedCarrier/;
     const closesAndLosses = {};
     for (const file of scripts) {
         const source = withoutComments(await readFile(new URL(file, lib), "utf8"));
@@ -933,13 +928,12 @@ test("Distro Sync (RFed.md §5.5): both kinds are sealed where they are packed, 
     // one carries the same bytes. RFed version 3: they go as Distro Sync,
     // the mark, the sealed message and LXMF's stamp over both at the RFed
     // node's cost less its flexibility (lib/rfed.js distroSyncMessage), on
-    // rfed.link. Gone with it, and so no longer pinned here: the distro sync
-    // proof's gate (_distroSyncProofGoes, the client gate of
-    // DISTRO-SYNC-PROOF-DESIGN.md §5.4: a claim only for the configured
-    // RFed's own propagation node), and the proof as the upload's third
-    // element (_buildPropagationPacked's sealed branch, syncClaimFor,
-    // buildSealedUpload, syncProofKept). distro_sync.test.mjs runs all of it;
-    // this pins where it is.
+    // rfed.link. Gone with it: the distro sync proof's gate
+    // (_distroSyncProofGoes, the client gate of DISTRO-SYNC-PROOF-DESIGN.md
+    // §5.4: a claim only for the configured RFed's own propagation node),
+    // and the proof itself, made where the message was sealed (`syncSig`)
+    // and sent as the upload's third element (_buildPropagationPacked's
+    // sealed branch, syncClaimFor, buildSealedUpload, syncProofKept).
     const code = withoutComments(app);
     const method = (signature) => extractMethod(code, signature);
     const spans = members(code);
@@ -947,11 +941,11 @@ test("Distro Sync (RFed.md §5.5): both kinds are sealed where they are packed, 
         "sealed where each kind is packed, the sent-copy, the membership message and the group sync (GROUPS-DISTRO-DESIGN.md §10.5), and nowhere else");
     assert.deepEqual(sites(code, /\bsealForSync\(/g, spans), ["RnsClient._sealForDistroSync"], "one place seals");
     assert.match(method("_sealForDistroSync(packed, label)"),
-        /try \{\s*const \{ sealed, sig \} = sealForSync\(DistroManager\.identity, packed\);\s*return \{ sealed: sealed\.toString\("base64"\), syncSig: sig\.toString\("base64"\) \};\s*\} catch \(error\) \{\s*console\.error\([^\n]*\);\s*Harness\.error\("distro-sync-proof", error\);\s*return \{\};\s*\}/,
+        /try \{\s*const \{ sealed \} = sealForSync\(DistroManager\.identity, packed\);\s*return \{ sealed: sealed\.toString\("base64"\) \};\s*\} catch \(error\) \{\s*console\.error\([^\n]*\);\s*Harness\.error\("distro-sync-proof", error\);\s*return \{\};\s*\}/,
         "with D's key, and a failure is said as an error, recorded as a Harness error a staging stage counts, and owes the message as before");
-    // What is gone: nothing of today's proof is built, read or sent.
-    assert.deepEqual(sites(code, /\b(?:_distroSyncProofGoes|syncClaimFor|buildSealedUpload|syncProofKept|syncSig)\b/g, spans), ["RnsClient._sealForDistroSync"],
-        "the proof is made where the message is sealed (kept until the stage that deletes today's protocol), and nowhere read");
+    // What is gone: nothing of the distro sync proof is made, read or sent.
+    assert.deepEqual(sites(code, /\b(?:_distroSyncProofGoes|syncClaimFor|buildSealedUpload|syncProofKept|syncSig)\b/g, spans), [],
+        "nothing names the proof");
     assert.match(code, /\n {4}async _buildPropagationPacked\(lxmfPacked, peerPublicKeyHex\) \{/, "the LXMF upload carries no sealed message and no proof");
 
     // Built in one place, from the stored sealed bytes.
@@ -1184,10 +1178,10 @@ function makeRfedLink() {
         RFED_LINK_IDLE: "idle", RFED_LINK_ESTABLISHING: "establishing", RFED_LINK_ESTABLISHED: "established", RFED_LINK_FAILED: "link_failed",
         RFED_LINK_MAX_REQUEST_SIZE: 1_000_000, RFED_PERSISTENT_KEYS: ["link"],
     };
-    install(self, env, ["_ensureRfedLink(aspects)", "_rfedCarrier()"]);
+    install(self, env, ["_ensureRfedLink()", "_rfedCarrier()"]);
     /** A new rfed.link is made and comes up; the node answers its hello with `hello` (null: not yet). */
     const open = async (hello = { ok: true }) => {
-        const opening = self._ensureRfedLink(["link"]);
+        const opening = self._ensureRfedLink();
         opening.catch(() => {});
         const link = links.at(-1);
         link.status = Link.ACTIVE;
@@ -1255,7 +1249,7 @@ test("rfed.link's 'established' identifies and says the hello; only a hello the 
     // on a link before it.
     const c = makeRfedLink();
     await hushed(async () => {
-        const opening = c.self._ensureRfedLink(["link"]);
+        const opening = c.self._ensureRfedLink();
         const link = c.links[0];
         assert.deepEqual([c.flushes, c.comingUps, c.hellos.length], [[], [], 0], "nothing runs until the link comes up");
         link.status = Link.ACTIVE;
@@ -1375,14 +1369,16 @@ test("rfed.link's close decides the Distro Syncs sent on it lost, and only those
     assert.equal(s2.self._rfedLinks.get("link"), newer, "and leaves the link that replaced it alone");
 });
 
-test("at most one Distro Sync of an entry is in flight: a newer rfed.link that replaced a STALE one decides nothing and sends nothing again while the old one's is open; the old link's close lets it go once on the newer link, at once (James, 2026-10-03)", async () => {
+test("at most one Distro Sync of an entry is in flight: a newer rfed.link that replaced a STALE one decides nothing and sends nothing again while the old one's is open; the old link's close decides it, and it goes once at the next coming-up, never at once", async () => {
     // DESIGN_PRINCIPLES §3, what a device owes its distro: a STALE link
     // replaced by a new one decides nothing, and the old link keeps its
-    // grace for a late answer. If its own close then finds the entry not
-    // proved while a newer link is up, that close is the event: the entry
-    // goes once on the newer link at once (_uploadOwed, goesOn), never on
-    // the failure alone. The close is the one _ensureRfedLink's "close"
-    // listener makes (the test above runs it), and so is its reason.
+    // grace for a late answer (James, 2026-10-03). Its own close then
+    // decides the entry not proved, and it waits for the next coming-up,
+    // never sent on the failure alone. rfed.link is never replaced while it
+    // is open, so the page has no send on the newer link at that close (the
+    // third ruling's, James, 2026-10-03). The close is the one
+    // _ensureRfedLink's "close" listener makes (the test above runs it), and
+    // so is its reason.
     const distro = Identity.create();
     const send = makeSend({ distro, deviceHash: OTHER_DEVICE, answers: "manual" });
     await send.run(R, "on a link that went STALE");
@@ -1394,9 +1390,11 @@ test("at most one Distro Sync of an entry is in flight: a newer rfed.link that r
     assert.deepEqual(send.events, [], "and decides nothing");
     send.self._distroUploads.cut("rfed.link closed before the node answered it", old);
     await tick();
-    assert.equal(send.sent.length, 2, "the old link's close: it goes once at once");
-    assert.equal(send.sent[1].link, newer, "on the newer link");
+    assert.equal(send.sent.length, 1, "the old link's close: nothing goes at once");
     assert.deepEqual(send.events.map((e) => [e.kind, e.detail.message]), [["error", "rfed.link closed before the node answered it"]], "the old one's loss, said");
+    await send.up(newer);
+    assert.equal(send.sent.length, 2, "the next coming-up: it goes once");
+    assert.equal(send.sent[1].link, newer, "on the newer link");
     assert.equal(send.answer([true], send.sent[1]), true);
     await tick();
     assert.deepEqual(send.owed(), []);

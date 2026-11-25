@@ -123,7 +123,7 @@ function client({ subscribe = async () => null, pair = {}, cost = null, vipCost 
     const storage = memoryStorage();
     const ChannelMsgStore = build("ChannelMsgStore", { sGet: storage.sGet, sSet: storage.sSet });
     const names = { get: storage.sGet, set: storage.sSet };
-    const channel = { channelName: CHANNEL, channelHash: channelIdentity(CHANNEL).hash.toString("hex"), stampCost: null, isSubscribed: true };
+    const channel = { channelName: CHANNEL, channelHash: channelIdentity(CHANNEL).hash.toString("hex"), isSubscribed: true };
     const ChannelStore = { get: (n) => (n === CHANNEL ? channel : null), getByHash: (h) => (h === channel.channelHash ? channel : null), touch() {} };
     const own = Destination.hash(me, "lxmf", "delivery").toString("hex");
 
@@ -151,7 +151,7 @@ function client({ subscribe = async () => null, pair = {}, cost = null, vipCost 
         _ensureChannelSubscribed: subscribe,
         _rfedLinkAvailable: () => true,
         _waitForRfedService: async () => assert.fail("rfed.link is known"),
-        _ensureRfedLink: async (aspects) => { linksAsked.push(aspects.join(".")); return a; },
+        _ensureRfedLink: async () => { linksAsked.push("link"); return a; },
         _rfedHelloAgain: async () => assert.fail("the hello on the link is fresh"),
         // The node's rfed.link announce as read (RFed.md §2), and the hello
         // the node accepted on the link (§3.2), when one is given.
