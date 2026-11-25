@@ -82,5 +82,9 @@ test("connect hooks goodbye to pagehide once, and disconnect sends it", () => {
     assert.match(method("async connect()"), /this\._hookPage\(\)/);
     assert.match(method("_hookPage()"), /if \(this\._pageHooks/, "hooked once, not per reconnect");
     assert.match(method("_hookPage()"), /\[window, 'pagehide', \(event\) => \{ if \(!event\?\.persisted\) this\.goodbye\(\); \}\]/);
-    assert.match(method("disconnect()"), /this\.goodbye\(\)/);
+    // disconnect() sends it after its last send (2026-11-25): an exchange
+    // that lands after the goodbye marks the interface online again. The
+    // order is driven for real in exchange_truth.test.mjs.
+    assert.match(method("disconnect()"), /this\._sendLast\(/);
+    assert.match(method("async _sendLast(inFlight)"), /this\.goodbye\(\);\s*\}?\s*$/, "the goodbye is the last thing it does");
 });

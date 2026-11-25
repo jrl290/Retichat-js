@@ -747,9 +747,12 @@ test("the stop's reason is what reconnect() and the tab takeover say, recorded b
     assert.match(methodBody("disconnect()"),
         /^\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(this\._rns\) this\._stopReasons\?\.set\(this\._rns, this\._stopWhy \?\? "disconnect\(\)"\);\s*this\._stopWhy = null;/,
         "first, before any link is closed");
-    assert.match(app, /async reconnect\(why = "reconnect\(\)"\) \{ this\._stopWhy = why; this\.disconnect\(\); await this\.connect\(\); \},/);
+    // reconnect() waits for the old interfaces' last sends before it
+    // connects again (2026-11-25, PostInterface.disconnect), driven for
+    // real in exchange_truth.test.mjs.
+    assert.match(app, /async reconnect\(why = "reconnect\(\)"\) \{ this\._stopWhy = why; await this\.disconnect\(\); await this\.connect\(\); \},/);
     assert.match(methodBody("async _saveSettings()"), /await RnsClient\.reconnect\("reconnect\(\) for the saved settings"\);/);
-    assert.match(methodBody("_takenOver()"), /RnsClient\._stopWhy = "another tab taking over";\s*RnsClient\.disconnect\(\);/);
+    assert.match(methodBody("_takenOver()"), /RnsClient\._stopWhy = "another tab taking over";\s*const lastSends = RnsClient\.disconnect\(\);[\s\S]*return lastSends;/);
     // What a stopped connection's hello leaves behind: nothing runs on.
     const stop = methodBody("disconnect()");
     for (const field of ["_rfedHello", "_rfedHelloRun", "_rfedHelloParked", "_rfedForgetting", "_distroPullInFlight", "_registerDistroInFlight"]) {

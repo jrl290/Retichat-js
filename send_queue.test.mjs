@@ -734,7 +734,7 @@ test("a superseded propagation link's close leaves the current attempt alone", a
     assert.equal(c.timers.length, 0, "and no timer");
 });
 
-test("disconnect resets the propagation link, its re-open and initialization", () => {
+test("disconnect resets the propagation link, its re-open and initialization, and settles once every interface's last send has", async () => {
     const c = makeClient({ methods: ["disconnect()", "_ensurePropagationLink()", "_unhookPageLifecycle()"], env: { clearInterval() {} } });
     let closed = 0;
     const oldLink = { status: Link.ACTIVE, close() { closed++; } }; // still thinks it is ACTIVE
@@ -756,7 +756,28 @@ test("disconnect resets the propagation link, its re-open and initialization", (
     const removed = [];
     const target = { removeEventListener: (type) => removed.push(type) };
     c.self._pageHooks = [[target, "online", () => {}], [target, "visibilitychange", () => {}]];
-    c.self.disconnect();
+    // Each interface's lastSend settles once its last send has ended
+    // (PostInterface.disconnect); one that throws, rejects or has none
+    // still lets RnsClient.disconnect() settle, or reconnect() would never
+    // connect again.
+    let finishLastSend;
+    const lastSend = new Promise((resolve) => { finishLastSend = resolve; });
+    c.self._rns = { interfaces: [
+        { disconnect() {}, lastSend },
+        { disconnect() { throw new Error("broken"); } },
+        { disconnect() {}, lastSend: Promise.reject(new Error("rejected")) },
+        { disconnect() {} },
+        {},
+    ] };
+    let settled = false;
+    const disconnected = c.self.disconnect();
+    disconnected.then(() => { settled = true; });
+    await afterLinkEvents();
+    assert.equal(settled, false, "not settled while an interface's last send runs");
+    finishLastSend();
+    await disconnected;
+    assert.equal(settled, true);
+    assert.equal(c.self._rns, null);
     assert.equal(c.self._propLink, null);
     assert.equal(closed, 1, "the old link is closed");
     assert.deepEqual(removed, ["online", "visibilitychange"], "the page events are unhooked: a stopped tab re-drives nothing");

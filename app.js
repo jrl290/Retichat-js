@@ -11255,10 +11255,15 @@ const RnsClient = {
         try { propLink?.close(); } catch(e) {}
         this._propagationInitialized = false;
         this._initialized = false;
-        // Disconnect all interfaces
+        // Disconnect all interfaces. A PHP node's interface sends what is
+        // queued first, the LINKCLOSE of each link closed above among it, and
+        // its lastSend settles once that last send is answered or has failed
+        // (PostInterface.disconnect). What this returns settles once every
+        // interface's has.
+        const lastSends = [];
         if (this._rns?.interfaces) {
             for (const iface of this._rns.interfaces) {
-                try { iface.disconnect?.(); } catch(e) {}
+                try { iface.disconnect?.(); lastSends.push(iface.lastSend); } catch(e) {}
             }
         }
         this._rns = null; this._lxmfRouter = null;
@@ -11269,9 +11274,16 @@ const RnsClient = {
         this.exchangeStopped = null;
         this._exchangeCheck = null;
         this._setStatus("offline");
+        return Promise.allSettled(lastSends);
     },
 
-    async reconnect(why = "reconnect()") { this._stopWhy = why; this.disconnect(); await this.connect(); },
+    /**
+     * The next connection registers this identity again only once the old
+     * interfaces' last sends have ended: a newer registration supersedes the
+     * old session's token, and the PHP node would refuse the old interface's
+     * last exchange, with the LINKCLOSEs in it (PostInterface.disconnect).
+     */
+    async reconnect(why = "reconnect()") { this._stopWhy = why; await this.disconnect(); await this.connect(); },
 };
 
 // RFed SPEC §17.12 "On the sending device" (James, 2026-10-03): the
@@ -11480,13 +11492,19 @@ const ActiveTab = {
         try { await this._connect(); } catch (e) { console.error("RNS connect failed", e); }
     },
 
-    /** TabLock onTakenOver: stop exchanging before the lock is released. */
+    /**
+     * TabLock onTakenOver: stop exchanging before the lock is released. The
+     * lock is released once what this returns settles (TabLock), after the
+     * last send of this tab's interfaces (RnsClient.disconnect), so that the
+     * tab taking over registers after it.
+     */
     _takenOver() {
         console.log("[retichat] Retichat was opened in another tab — stopping here");
         RnsClient._stopWhy = "another tab taking over";
-        RnsClient.disconnect();
+        const lastSends = RnsClient.disconnect();
         Harness.event("tab", { state: "taken-over" });
         this._show("taken-over");
+        return lastSends;
     },
 
     _show(kind) {

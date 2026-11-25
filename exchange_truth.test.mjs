@@ -552,6 +552,168 @@ test("disconnect() aborts a registration in flight, and one answered anyway is n
     }
 });
 
+// 2026-11-25 (stage 7's web check, after /forget): RnsClient.disconnect()
+// closes its links one by one. The first LINKCLOSE went in an exchange at
+// once, the rest queued behind it, and disconnect() dropped the queue, so
+// the RFed node kept the link, and the record of the device that had just
+// sent /forget, until its own stale timeout.
+const b64 = (raw) => raw.toString("base64");
+
+test("disconnect() sends what is queued behind the exchange in flight, then says goodbye, and settles after both", async (t) => {
+    quiet(t);
+    const clock = fakeTimers(t);
+    const node = fakeNode(t);
+    const { iface, seen } = await upInterface(t, node, clock);
+    const fed = [];
+    iface.processIncoming = (raw) => fed.push(raw);
+
+    const first = rawPacket(0xd1), second = rawPacket(0xd2), third = rawPacket(0xd3);
+    iface.sendData(first.raw);
+    const inFlight = await node.pending("exchange");
+    iface.sendData(second.raw);
+    iface.sendData(third.raw);
+    const before = seen.events.length;
+    let settled = false;
+    assert.equal(iface.lastSend, null, "no last send before disconnect()");
+    assert.equal(iface.disconnect(), undefined, "disconnect() returns nothing, as it always has: no caller waits on it unawares");
+    const closing = iface.lastSend;
+    closing.then(() => { settled = true; });
+    iface.disconnect();
+    assert.equal(iface.lastSend, closing, "a second call changes nothing");
+    assert.equal(inFlight.signal.aborted, false, "the exchange in flight still lands");
+    await tick(); await tick();
+    assert.equal(node.count("exchange"), 2, "one exchange at a time: the queue waits for the one in flight");
+    assert.equal(node.count("goodbye"), 0, "and so does the goodbye");
+
+    inFlight.respond(200, { delivery_packets: [Buffer.alloc(40, 1).toString("base64")], delivery_batch_id: "b-9" });
+    const last = await node.pending("exchange");
+    assert.deepEqual(last.body.packets, [b64(second.raw), b64(third.raw)], "the queue goes in the last exchange, in order");
+    assert.deepEqual(last.body.ack_batch_ids, [], "the batch that answered the exchange in flight is not acknowledged: it was fed to nothing");
+    await tick();
+    assert.equal(node.count("goodbye"), 0, "the goodbye waits for the last exchange: one that lands after it marks the interface online again");
+    assert.equal(settled, false, "disconnect() has not settled while its last exchange is unanswered");
+
+    last.respond(200, { delivery_packets: [Buffer.alloc(40, 2).toString("base64")], delivery_batch_id: "b-10" });
+    await closing;
+    assert.equal(node.count("goodbye"), 1, "then the goodbye, with the session's credentials");
+    assert.deepEqual((await node.pending("goodbye")).body, { interface_id: REGISTERED.interface_id, session_token: REGISTERED.session_token });
+    assert.deepEqual(fed, [], "a stopped stack is fed nothing; the node hands both batches to the next session");
+    assert.equal(seen.events.length, before, "no up, no down, no lost: the interface is gone");
+    assert.equal(clock.timers.filter((x) => !x.cleared && !x.fired).length, 0, "no poll after disconnect");
+    assert.equal(node.count("exchange"), 3, "and no exchange after the last one");
+
+    iface.sendData(rawPacket(0xd4).raw);
+    await tick(); await tick();
+    assert.equal(node.count("exchange"), 3, "after the last send nothing leaves");
+    assert.deepEqual(iface._outboundQueue, [], "a packet sent then is dropped, not queued");
+});
+
+test("disconnect()'s last send ends at the first failure: what is left is said and not sent, nothing is reported, and the goodbye still goes", async (t) => {
+    quiet(t);
+    const clock = fakeTimers(t);
+    for (const [label, fails] of [
+        ["the exchange in flight fails", (inFlight) => inFlight.fail()],
+        ["the exchange in flight is answered 503", (inFlight) => inFlight.respond(503, { error: "busy" })],
+    ]) {
+        const node = fakeNode(t);
+        const { iface, seen } = await upInterface(t, node, clock);
+        const warned = [];
+        console.warn = (...parts) => warned.push(parts.join(" "));
+        iface.sendData(rawPacket(0xe1).raw);
+        const inFlight = await node.pending("exchange");
+        iface.sendData(rawPacket(0xe2).raw);
+        const before = seen.events.length;
+        iface.disconnect();
+        fails(inFlight);
+        await iface.lastSend;
+        assert.equal(node.count("exchange"), 2, `${label}: a down interface carries nothing more, so the queue is not sent`);
+        assert.ok(warned.some((line) => /An exchange after disconnect\(\) failed .*its 1 packet\(s\) may not have reached the PHP node/.test(line)), `${label}: said`);
+        assert.ok(warned.some((line) => /1 packet\(s\) queued at disconnect\(\) not sent: the exchange before them failed/.test(line)), `${label}: what was left is said`);
+        assert.equal(seen.events.length, before, `${label}: nothing is reported to the stopped stack`);
+        assert.equal(node.count("goodbye"), 1, `${label}: the goodbye still goes`);
+        assert.equal(clock.timers.filter((x) => !x.cleared && !x.fired).length, 0, `${label}: nothing armed`);
+    }
+
+    // The tab that took this identity over registered first: the node
+    // refuses the last exchange (§8), which is said, and no stop follows.
+    const node = fakeNode(t);
+    const { iface, seen } = await upInterface(t, node, clock);
+    const warned = [];
+    console.warn = (...parts) => warned.push(parts.join(" "));
+    iface.sendData(rawPacket(0xe3).raw);
+    const inFlight = await node.pending("exchange");
+    iface.sendData(rawPacket(0xe4).raw);
+    const before = seen.events.length;
+    iface.disconnect();
+    inFlight.respond(200, {});
+    (await node.pending("exchange")).respond(409, { error: "session_superseded", message: "This identity connected from another tab or device." });
+    await iface.lastSend;
+    assert.ok(warned.some((line) => /An exchange after disconnect\(\) failed \(the PHP node answered the exchange HTTP 409 session_superseded\): its 1 packet\(s\)/.test(line)), "the refused last exchange is said");
+    assert.equal(seen.events.length, before, "and no stop: the interface was already gone");
+    assert.equal(iface.stoppedReason, null);
+    assert.equal(node.count("goodbye"), 1);
+});
+
+test("a check while disconnect()'s last send waits ends the exchange in flight, and the next carries the queue", async (t) => {
+    quiet(t);
+    const clock = fakeTimers(t);
+    const node = fakeNode(t);
+    const page = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    globalThis.window = page;
+    globalThis.document = doc;
+    t.after(() => { delete globalThis.window; delete globalThis.document; });
+    const { iface, seen } = await upInterface(t, node, clock);
+    const a = rawPacket(0xa1), b = rawPacket(0xb2);
+    iface.sendData(a.raw);
+    const inFlight = await node.pending("exchange");
+    iface.sendData(b.raw);
+    const before = seen.events.length;
+    iface.disconnect();
+
+    // The network changed under the page: the exchange in flight may wait
+    // on a connection that is gone, and nothing else would end it.
+    page.dispatchEvent(new Event("online"));
+    assert.equal(inFlight.signal.aborted, true, "the exchange the last send waits on is ended");
+    const next = await node.pending("exchange");
+    assert.deepEqual(next.body.packets, [b64(b.raw)], "the next carries the queue; the ended batch is not sent again");
+    next.respond(200, {});
+    await iface.lastSend;
+    assert.equal(node.count("goodbye"), 1);
+    assert.equal(seen.events.length, before, "nothing reported");
+
+    page.dispatchEvent(new Event("online"));
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await tick();
+    assert.equal(node.count("exchange"), 3, "unhooked once the last send has ended: nothing more is asked");
+    assert.equal(clock.timers.filter((x) => !x.cleared && !x.fired).length, 0);
+});
+
+test("reconnect() registers again only after the old interfaces' last sends; a tab taken over releases its lock after them", async () => {
+    let finish;
+    const lastSends = new Promise((resolve) => { finish = resolve; });
+    const calls = [];
+    const self = {
+        disconnect() { calls.push("disconnect"); return lastSends; },
+        async connect() { calls.push("connect"); },
+    };
+    const reconnecting = compile('async reconnect(why = "reconnect()")', {})(self)("reconnect() for the saved settings");
+    await tick();
+    assert.deepEqual(calls, ["disconnect"], "no registration while the old session still sends");
+    assert.equal(self._stopWhy, "reconnect() for the saved settings");
+    finish([]);
+    await reconnecting;
+    assert.deepEqual(calls, ["disconnect", "connect"]);
+
+    // TabLock releases the lock once onTakenOver's promise settles (lib/tab_lock.js).
+    const shown = [];
+    const takenOver = compile("_takenOver()", {
+        RnsClient: { disconnect: () => lastSends }, Harness: { event() {} }, console: { log() {} },
+    })({ _show: (kind) => shown.push(kind) })();
+    assert.equal(takenOver, lastSends, "_takenOver() returns what RnsClient.disconnect() returned");
+    assert.deepEqual(shown, ["taken-over"]);
+});
+
 test("block(): an exchange the page's policy blocks is never asked again, and what is sent through it is lost at once, saying why, whichever lands first", async (t) => {
     // RnsClient._checkSavedExchange, 2026-10-01: the browser refuses every
     // request to such a URL before it is sent. Until then the interface kept
