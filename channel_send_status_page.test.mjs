@@ -41,6 +41,7 @@ import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { channelIdentity } from "./lib/rns/rfed_channel.js";
+import MsgPack from "./lib/rns/msgpack.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -194,12 +195,15 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             window.__published[k].resolve(v);
             return new Promise((resolve) => setTimeout(resolve, 0));
         }, [i, value]), `rfed's answer to publish ${i} handled`);
-        /** rfed's echo of publish `i`: its fan-out to this subscriber, the post as published (no stamp here). */
-        const echo = (i) => page.evaluate((k) => {
-            const packed = window.__published[k].packed;
-            const header = { 0xc4: 2, 0xc5: 3, 0xc6: 5 }[packed[0]];
-            return window.RetichatTest.client._handleChannelPacket(packed.subarray(header));
-        }, i);
+        /** rfed's echo of publish `i`: its fan-out to this subscriber, as /channel/delivery carries
+         *  it (RFed.md §4.3): the channel and the post of the publish `[channel, post, stamp]`
+         *  (§4.2), the stamp left behind. */
+        const echo = async (i) => {
+            const packed = Buffer.from(await page.evaluate((k) => window.__published[k].packed.toString("hex"), i), "hex");
+            const [channel, post] = MsgPack.unpack(packed);
+            return page.evaluate((hex) => window.RetichatTest.client._handleChannelPacket(Buffer.from(hex, "hex")),
+                Buffer.concat([Buffer.from(channel), Buffer.from(post)]).toString("hex"));
+        };
 
         // 1. rfed answers: the bubble says sent as the answer is handled.
         const first = await post("first post");
