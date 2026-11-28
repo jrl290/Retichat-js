@@ -95,12 +95,13 @@ const DEFAULT_CONFIG = {
 
     // RFed node identity hash. Used as the root for deriving propagation
     // and other capability destination hashes. Hidden default matches iOS.
-    // A node of RFed version 3 (RFed-spec-next RFed.md §2, §11): this is
-    // the private test network's node, which stands in until the
-    // version-3 node beside today's on the NAS is deployed (the plan's
-    // answer 1). Before release it becomes that node's, as for the apps.
-    // Today's NAS node (7e5ff856...) is of version 2, and is not used.
-    rfedNodeHash: "555b67301ca172f552768afb8c854654",
+    // A node of RFed version 3 (RFed-spec-next RFed.md §2, §11): the
+    // version-3 node beside today's on the NAS, running since 2026-11-27
+    // (the plan's answer 1), as for the apps. Until then the private test
+    // network's node (555b6730...) stood in, and the test rigs still give
+    // their node that identity. Today's NAS node (7e5ff856...) is of
+    // version 2, and is not used.
+    rfedNodeHash: "832d63a2f55608637f96c934497417fb",
 
     // Explicit LXMF propagation override. Empty = derive from RFed node hash.
     lxmfPropagationOverride: "",
