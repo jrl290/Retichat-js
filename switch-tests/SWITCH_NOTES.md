@@ -98,3 +98,11 @@ RFed.md says sent copies, control messages and identity transfer "belong in
 documents of their own". Either a session that may read the file moves our
 own functions out of it (as was done for the five files above), or the
 description is written. *For now: stages 1 to 3 go on without them.*
+
+*Answer (the coordinator, 2026-11-29):* the description session moves the 16
+helpers, all ours by their history, out of the translated files into a new
+file of ours under `lib/`, on `lxmf-description`; anything that cannot be
+separated cleanly is described in `LXMF_BEHAVIOUR.md` instead. When it lands
+and the coordinator says so, `lxmf-description` is merged here, that file is
+read, and the stand-ins in `lib/retichat_message.js` (each marked S1) are
+replaced by it or checked against it.
