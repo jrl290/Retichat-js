@@ -24,7 +24,7 @@ globalThis.process = globalThis.process || { env: {}, versions: {} };
 // The browser's Reticulum library (Reticulum-post js/, copied in; see
 // lib/reticulum/SOURCE.txt), its PostInterface to the PHP node, and the
 // web client's LXMF code, all written from their descriptions.
-import { Endpoint, Identity, Link, LinkState, ReticulumError, systemRandom } from "./lib/reticulum/index.js";
+import { Endpoint, Identity, Link, LinkState, LINK_MDU, ReticulumError, systemRandom } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
@@ -3825,7 +3825,7 @@ const RnsClient = {
         // §3.2; iOS RfedHello.collect says it again on a held link), or bring
         // the link back, whose own hello does the same (_ensureRfedLink).
         const link = this._rfedLinks.get("link");
-        if (link?.status === Link.ACTIVE) {
+        if (link?.state === LinkState.ACTIVE) {
             this._rfedHelloAgain(link, trigger).catch(e =>
                 console.warn(`[retichat] RFed hello again (${trigger}) failed: ${e.message}`));
         } else {
@@ -3860,24 +3860,17 @@ const RnsClient = {
     _announce() {
         if (!this._lxmf) return;
         // Check if any interface is ready
-        const ifaces = this._endpoint?.interfaces || [];
-        const anyReady = ifaces.some(iface => {
-            // HTTP exchange: ready once registered, unless its last exchange
-            // failed (a down interface drops what it is given).
-            if (iface.isRegistered) return !iface.isDown;
-            // Direct Sockets / WebSocket: check socket state
-            const ws = iface.websocket || iface.socket;
-            return ws && (ws.readyState === 1 || (ws.readable && ws.writable));
-        });
-        if (!anyReady) {
+        // The exchange: ready once registered, unless its last exchange
+        // failed (a down interface refuses what it is given).
+        const iface = this._iface;
+        if (!iface?.isRegistered || iface.isDown) {
             console.log("[rns] Skipping announce — no interface ready");
             return;
         }
-        try {
-            // [announce_name | nil, nil, []]: the Announce Display Name only
-            // when the user has set one (DISPLAY_NAMES.md §2.2).
-            this._lxmf.announce();
-        } catch(e) { console.warn("[rns] announce error", e.message); }
+        // [announce_name | nil, nil, []]: the Announce Display Name only
+        // when the user has set one (DISPLAY_NAMES.md §2.2; LXMF_BEHAVIOUR.md §4.1).
+        this._lxmf.displayName = OwnNames.announce;
+        this._lxmf.announce().catch((e) => console.warn("[rns] announce error", e.message));
     },
 
     _parsePropagationNodeAnnounce(appData) {
@@ -4451,7 +4444,8 @@ const RnsClient = {
      * again now.
      */
     applyAnnounceName() {
-        this._lxmf?.setAnnounceName(OwnNames.announce);
+        // lib/lxmf reads it at each announce (LXMF_BEHAVIOUR.md §4.1).
+        if (this._lxmf) this._lxmf.displayName = OwnNames.announce;
         // RFed.md §5.2: a new announce is handed in whenever what it says
         // changes. With no link up, the next hello finds it changed
         // (_distroAnnounceDue) and hands it in then.
@@ -4526,7 +4520,7 @@ const RnsClient = {
      *  isDown). Not while it is still starting, nor after a registration
      *  whose first exchange has yet to answer. */
     _exchangeIsDown() {
-        return (this._endpoint?.interfaces ?? []).some(iface => iface.isDown === true);
+        return this._iface?.isDown === true;
     },
 
     /**
@@ -4596,24 +4590,26 @@ const RnsClient = {
                 this._channelPublishes.failed(pending.channelPost, `its packet was lost (${reason})`);
                 continue;
             }
-            if (pending?.reaction) {
-                // A reaction's packet (_dispatchReaction): lost, said. Its
-                // propagated copy still goes after the contact's delay
-                // unless one already went.
-                console.warn(`[retichat] ✗ ${pending.reaction}: its packet was lost (${reason})`);
-                continue;
-            }
-            if (!pending?.dm) continue;
-            const { contactHash, messageId } = pending;
-            const msg = MsgStore.get(contactHash).find(m => m.id === messageId);
-            if (msg?.status !== "sending") continue;
-            clearTimeout(this._pendingTimeouts.get(messageId));
-            this._pendingTimeouts.delete(messageId);
-            MsgStore.updateStatus(contactHash, messageId, "failed");
-            console.warn(`[retichat] ✗ DM ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} failed: its packet was lost (${reason})`);
-            Harness.event("dm-lost", { to: contactHash.slice(0, 12), id: messageId, reason });
-            this._onMsg.forEach(fn => fn(null, contactHash));
+            // A DM's or a reaction's packet is lib/lxmf's: it reports the
+            // loss on the send itself (_sendPacket, _dmPacketLost).
         }
+    },
+
+    /**
+     * A DM's packet was lost (lib/lxmf's send failed with "lost": the
+     * exchange's batch carrying it failed, or it never left): the message
+     * failed, in front of the user (D3), unless something delivered it
+     * meanwhile.
+     */
+    _dmPacketLost(contactHash, messageId, error) {
+        const msg = MsgStore.get(contactHash).find(m => m.id === messageId);
+        if (msg?.status !== "sending") return;
+        clearTimeout(this._pendingTimeouts.get(messageId));
+        this._pendingTimeouts.delete(messageId);
+        MsgStore.updateStatus(contactHash, messageId, "failed");
+        console.warn(`[retichat] ✗ DM ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} failed: its packet was lost (${error?.message ?? "lost"})`);
+        Harness.event("dm-lost", { to: contactHash.slice(0, 12), id: messageId, reason: error?.message ?? "lost" });
+        this._onMsg.forEach(fn => fn(null, contactHash));
     },
 
     /**
@@ -4833,7 +4829,7 @@ const RnsClient = {
      *  §5.5): the link that is up with the node's hello accepted, or null. */
     _rfedCarrier() {
         const link = this._rfedLinks.get("link");
-        return link?.status === Link.ACTIVE ? link : null;
+        return link?.state === LinkState.ACTIVE ? link : null;
     },
 
     /**
@@ -6020,6 +6016,10 @@ const RnsClient = {
             if (how !== "notification" && onProof) onProof(messageId);
         });
         outgoing.once("failed", (error) => {
+            if (error?.code === "lost") {
+                this._dmPacketLost(contactHash, messageId, error);
+                return;
+            }
             console.warn(`[retichat] ⚠️ Direct ${method} message to ${contactHash.slice(0,8)} failed:`, error?.message ?? error);
             if (onError) onError(messageId);
         });
@@ -7179,7 +7179,7 @@ const RnsClient = {
             this._groupFallbacks.schedule(deliveryKey, 5_000, propagate); // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
             this._ensureGroupLink(memberHash, publicKeyHex).then(({link, destination}) => {
                 if (evidence.settled) return;
-                if (fullLxmfBytes.length > Link.MDU) {
+                if (fullLxmfBytes.length > LINK_MDU) {
                     // Too large for one link packet, so it goes as a resource.
                     // The resource's own proof is the delivery evidence; there
                     // is no single packet hash to wait on.
@@ -7258,7 +7258,7 @@ const RnsClient = {
     async _sendGroupPropagationFallback(fullLxmfBytes, publicKeyHex, memberHash) {
         const link = await this._ensurePropagationLink();
         const propagationPacked = await this._buildPropagationPacked(fullLxmfBytes, publicKeyHex);
-        if (propagationPacked.length > Link.MDU) {
+        if (propagationPacked.length > LINK_MDU) {
             console.log(`[retichat] 👥 Group propagation fallback of ${propagationPacked.length} B exceeds the MDU — sending as a resource`);
             await link.sendResource(propagationPacked);
             return null;
@@ -7269,7 +7269,7 @@ const RnsClient = {
     },
 
     _ensurePropagationLink() {
-        if (this._propLink?.status === Link.ACTIVE) return Promise.resolve(this._propLink);
+        if (this._propLink?.state === LinkState.ACTIVE) return Promise.resolve(this._propLink);
         if (!this._cfg.propagationNodePubKey || !this._cfg.propagationNodeHash) {
             return Promise.reject(new Error("Propagation node identity is not ready"));
         }
@@ -7309,7 +7309,7 @@ const RnsClient = {
 
     async _ensureGroupLink(memberHash, publicKeyHex) {
         const active = this._groupLinks.get(memberHash);
-        if (active?.link?.status === Link.ACTIVE) return active;
+        if (active?.link?.state === LinkState.ACTIVE) return active;
         const pending = this._groupLinkPromises.get(memberHash);
         if (pending) return pending;
 
@@ -7333,7 +7333,7 @@ const RnsClient = {
                 link.on("close", () => {
                     this._groupLinks.delete(memberHash);
                     this._groupLinkPromises.delete(memberHash);
-                    if (link.status !== Link.ACTIVE) reject(new Error("Group member link closed before establishment"));
+                    if (link.state !== LinkState.ACTIVE) reject(new Error("Group member link closed before establishment"));
                 });
             });
             link.establish(destination);
@@ -7688,7 +7688,7 @@ const RnsClient = {
     _ensureRfedLink() {
         const key = "link";
         const active = this._rfedLinks.get(key);
-        if (active?.status === Link.ACTIVE) return Promise.resolve(active);
+        if (active?.state === LinkState.ACTIVE) return Promise.resolve(active);
         const pending = this._rfedLinkPromises.get(key);
         if (pending) return pending;
         if (!this._rfedServiceReady.has(key)) {
@@ -7720,7 +7720,7 @@ const RnsClient = {
                 // §3.1 item 4: Reticulum takes in the identify before the
                 // request sent behind it, so the hello finds the caller known.
                 this._sayHello(link).then((hello) => {
-                    if (link.status !== Link.ACTIVE) return;
+                    if (link.state !== LinkState.ACTIVE) return;
                     if (!hello.ok) {
                         console.warn(`[retichat] RFed ${key} link: the hello was not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
                         said = hello;
@@ -7741,7 +7741,7 @@ const RnsClient = {
             // taken by the link; it is bounded before the link exists: one
             // over RFED_LINK_MAX_REQUEST_SIZE is refused at its
             // advertisement (RNS Destination.max_request_size).
-            link.setResourceStrategy(Link.ACCEPT_ALL);
+            link.resources = "all";
             link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
             // The node's pushes arrive as REQUESTS on the device's link
             // (§3.4): /channel/delivery and /lxmf/delivery. The answer is
@@ -7859,7 +7859,7 @@ const RnsClient = {
         } finally {
             if (this._rfedHelloAgainInFlight === asked) this._rfedHelloAgainInFlight = null;
         }
-        if (this._rfedLinks.get("link") !== link || link.status !== Link.ACTIVE) return hello;
+        if (this._rfedLinks.get("link") !== link || link.state !== LinkState.ACTIVE) return hello;
         if (!hello.ok) {
             console.warn(`[retichat] RFed hello again (${trigger}) not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
             this._rfedReopenArmed.delete("link");
@@ -7985,7 +7985,7 @@ const RnsClient = {
      * own bound. The run ends early when its link goes.
      */
     async _runAfterHello(link, hello, comingUp) {
-        const gone = () => !!this._rfedForgetting || this._rfedLinks.get("link") !== link || link.status !== Link.ACTIVE;
+        const gone = () => !!this._rfedForgetting || this._rfedLinks.get("link") !== link || link.state !== LinkState.ACTIVE;
         const moved = ChannelStore.moveToNode(this._cfg.rfedNodeHash);
         if (moved) console.log(`[retichat] 📡 ${moved} channel(s) joined at another RFed node moved to ${this._cfg.rfedNodeHash.slice(0,8)}: this hello's run subscribes them here`);
         const first = Rfed.afterHello(this._rfedOwn(), hello);
@@ -8103,7 +8103,7 @@ const RnsClient = {
     _redriveRfedLink(key, trigger) {
         if (!this._endpoint || !ActiveTab.held) return false;
         if (!this._rfedPersistentBound(key)) return false;
-        if (this._rfedLinks.get(key)?.status === Link.ACTIVE) return false;
+        if (this._rfedLinks.get(key)?.state === LinkState.ACTIVE) return false;
         if (this._rfedLinkPromises.has(key)) return false;
         if (this._exchangeIsDown()) {
             console.log(`[retichat] RFed ${key} link is down, and so is the exchange — its return re-drives the link (${trigger})`);
@@ -8775,7 +8775,7 @@ const RnsClient = {
             }
             console.log(`[retichat] 🛟 Home answered (${why}): the backup ${backup.slice(0,8)} is made silent, and what waits there is pulled`);
             let silent;
-            if (left?.status === Link.ACTIVE && this._rfedOpenings.get(left)?.node === backup) {
+            if (left?.state === LinkState.ACTIVE && this._rfedOpenings.get(left)?.node === backup) {
                 this._rfedOpenings.set(left, { node: backup, active: false, sinceFrom: null });
                 silent = await this._sayHello(left);
                 if (silent.ok) await this._pullWaitingOn(left, silent, backup);
@@ -9027,7 +9027,7 @@ const RnsClient = {
             // node's).
             const left = this._rfedRetarget(null, why, { redrive: false, propagation: false });
             let forgotten = null;
-            if (left?.status === Link.ACTIVE) {
+            if (left?.state === LinkState.ACTIVE) {
                 let hello = null;
                 if (pull) {
                     this._rfedOpenings.set(left, { node, active, sinceFrom: null });
@@ -9117,7 +9117,7 @@ const RnsClient = {
             return { up: false, hello: Rfed.unanswered(e.message), result: null };
         }
         const link = new Link();
-        link.setResourceStrategy(Link.ACCEPT_ALL);
+        link.resources = "all";
         link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
         link.on("request", ({ requestId, path, data }) => this._onRfedLinkPush(link, requestId, path, data));
         this._rfedOpenings.set(link, { node, active, sinceFrom: null });
@@ -9182,7 +9182,7 @@ const RnsClient = {
         const at = node.slice(0, 8);
         let items = 0;
         if (after.pullDistros) {
-            for (let more = true; more && link.status === Link.ACTIVE;) {
+            for (let more = true; more && link.state === LinkState.ACTIVE;) {
                 const page = await this._rfedOn(link, Rfed.PATH.DISTRO_PULL, Rfed.nothing(), Rfed.readPage);
                 if (!page.ok) {
                     console.warn(`[distro] 📬 PULL at ${at} not answered with a page (${Rfed.describe(page)})`);
@@ -9197,7 +9197,7 @@ const RnsClient = {
             const ch = ChannelStore.getByHash(channel);
             if (!ch) continue;
             const channelBytes = Buffer.from(channel, "hex");
-            for (let pages = 0, more = true; more && pages < RFED_HELLO_PULL_PAGES && link.status === Link.ACTIVE; pages++) {
+            for (let pages = 0, more = true; more && pages < RFED_HELLO_PULL_PAGES && link.state === LinkState.ACTIVE; pages++) {
                 const page = await this._rfedOn(link, Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(channelBytes), Rfed.readPage);
                 if (!page.ok) {
                     console.warn(`[retichat] 📡 channel PULL of #${ch.channelName} at ${at} not answered with a page (${Rfed.describe(page)})`);
@@ -10517,7 +10517,6 @@ const RnsClient = {
         // _rfedLinks is cleared before their (deferred) close events run.
         this._unhookPageLifecycle();
         this._rfedReopenArmed.clear();
-        this._propReopenArmed = false;
         this._distroPullInFlight = null;
         // A stopped tab's registration in flight is not the next
         // connection's: left in place, the next connection's own joined it
@@ -10598,31 +10597,22 @@ const RnsClient = {
         this._groupPeerWaiters.clear();
         this._groupPathsRequested.clear();
         this._groupFallbacks.clear();
-        this._propLinkReject?.(new Error("Disconnected before propagation link became active"));
-        this._propLinkPromise = null;
-        this._propLinkResolve = null;
-        this._propLinkReject = null;
-        // The propagation link is bound to the interface being stopped. Left
-        // in place, reconnect() would hand the old ACTIVE link to every
-        // upload, and they would queue into a dead interface until it went
-        // STALE. Nulled before close() so its "close" is a superseded one.
-        const propLink = this._propLink;
-        this._propLink = null;
-        try { propLink?.close(); } catch(e) {}
         this._propagationInitialized = false;
         this._initialized = false;
-        // Disconnect all interfaces. A PHP node's interface sends what is
+        // The links lib/lxmf holds (to peers, to the propagation node) are
+        // bound to the interface being stopped; they close with it.
+        for (const link of this._endpoint?.links() ?? []) {
+            try { link.close(); } catch(e) {}
+        }
+        // Disconnect the interface. The PHP node's interface sends what is
         // queued first, the LINKCLOSE of each link closed above among it, and
         // its lastSend settles once that last send is answered or has failed
-        // (PostInterface.disconnect). What this returns settles once every
-        // interface's has.
+        // (PostInterface.disconnect). What this returns settles once it has.
         const lastSends = [];
-        if (this._endpoint?.interfaces) {
-            for (const iface of this._endpoint.interfaces) {
-                try { iface.disconnect?.(); lastSends.push(iface.lastSend); } catch(e) {}
-            }
+        if (this._iface) {
+            try { this._iface.disconnect(); lastSends.push(this._iface.lastSend); } catch(e) {}
         }
-        this._endpoint = null; this._lxmf = null;
+        this._endpoint = null; this._iface = null; this._lxmf = null;
         this._connType = "none";
         this._exchangeRefusalWatch?.();
         this._exchangeRefusalWatch = null;
@@ -14730,9 +14720,9 @@ Harness (headless):
             connType: RnsClient.connType,
             ownHash: RnsClient.ownHash,
             lxmfDest: RnsClient._lxmf?.destination?.hash?.toString("hex"),
-            interface: RnsClient._endpoint?.interfaces?.[0]?._interfaceId?.slice(0,12),
-            registered: RnsClient._endpoint?.interfaces?.[0]?.isRegistered,
-            exchange: RnsClient._endpoint?.interfaces?.[0]?.isUp ? "up" : RnsClient._endpoint?.interfaces?.[0]?.isDown ? "down" : "starting",
+            interface: RnsClient._iface?.interfaceId?.slice(0,12),
+            registered: RnsClient._iface?.isRegistered,
+            exchange: RnsClient._iface?.isUp ? "up" : RnsClient._iface?.isDown ? "down" : "starting",
             tab: ActiveTab.held ? "active" : "inactive",
             contacts: ContactStore.getAll().length,
             // Link state per RFed aspect, and anything parked waiting for the
