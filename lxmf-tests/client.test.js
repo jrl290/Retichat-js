@@ -504,6 +504,12 @@ test('a push from the RFed node is answered: [true] when held, [false, "failed"]
   assert.deepEqual(await push(fromStranger), [true]);
   assert.equal(got.length, 1);
   assert.ok(b.client.held.has(bytes.toHex(await transientIdOf(fromStranger))));
+  // Refused whole (§2): held, and answered [true] (L10).
+  const repeatsAKey = bytes.concat(b.client.address, await b.identity.encrypt(bytes.concat(
+    a.client.address, new Uint8Array(64), bytes.fromHex('94cb41daac4f00900000c400c40082a16b01a16b02'))));
+  assert.deepEqual(await push(repeatsAKey), [true]);
+  assert.ok(b.client.held.has(bytes.toHex(await transientIdOf(repeatsAKey))), 'a message refused whole is held');
+  assert.equal(got.length, 1);
   // One Bob cannot read waits at the node for the next /get: not held.
   const garbled = bytes.concat(b.client.address, new Uint8Array(120).fill(7));
   assert.deepEqual(await push(garbled), [false, 'failed']);
@@ -526,6 +532,12 @@ test('a push from the RFed node is answered: [true] when held, [false, "failed"]
   assert.deepEqual(await push(null), [false, 'invalid']);
 });
 
+test('a str key starting with U+FEFF is a key of its own (§2: str keys compared by their code points)', () => {
+  // [0.0, b"", b"", {"\ufeffa": 1, "a": 2}]: two keys, not a repeat.
+  assert.doesNotThrow(() => checkPayload(bytes.fromHex('94cb0000000000000000c400c40082a4efbbbf6101a16102')));
+  assert.throws(() => checkPayload(bytes.fromHex('94cb0000000000000000c400c40082a4efbbbf6101a4efbbbf6102')), PayloadRefused);
+});
+
 test('a delivery announce: the name as the web client reads it, and as stock does (Our rule §4.1)', async () => {
   const address = bytes.fromHex('0123456789abcdef0123456789abcdef');
   const read = (appData) => readDeliveryAppData(appData, { address });
@@ -543,7 +555,7 @@ test('a delivery announce: the name as the web client reads it, and as stock doe
   assert.equal(read(array(bin('Dave (0123456789AB)'))).displayName, 'Dave');
   assert.equal(read(array(bin('Dave (ffffffffffff)'))).displayName, 'Dave (ffffffffffff)', 'another address: a name like any other');
   assert.equal(readDeliveryAppData(bytes.concat(Uint8Array.of(0x93), bin('Dave (0123456789ab)'), Uint8Array.of(0xc0, 0x90))).displayName, 'Dave (0123456789ab)', 'no address given: left as it is');
-  assert.equal(read(array(bin('Anonymous Peer (0123456789ab)'))).displayName, null);
+  assert.equal(read(array(bin('Anonymous Peer (0123456789ab)'))).displayName, 'Anonymous Peer', 'the placeholder is looked for before the old ending comes off (§4.1)');
   assert.equal(read(array(Uint8Array.of(0xc4, 0x02, 0xc3, 0x28))).displayName, null, 'bytes that are not UTF-8 give no name');
   assert.equal(read(bytes.utf8('Old Client')).displayName, 'Old Client', 'app data that is not an array is the name');
   assert.equal(read(bytes.utf8('Old Client')).stockDisplayName, 'Old Client');
