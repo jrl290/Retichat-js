@@ -582,6 +582,93 @@
      "web_client_reads": "Alice(f80fa94c0956)"
     }
    ]
+  },
+  "stock_name_trimming": {
+   "pins": "4.1 what stock LXMF removes from a name, and trims off its ends",
+   "how": "each Unicode scalar value c in the name c+'a'+c+'b'+c, read by stock's display_name_from_app_data",
+   "python": "3.13",
+   "unicode": "15.1.0",
+   "removed_everywhere": [
+    "0000"
+   ],
+   "trimmed_off_the_ends": [
+    "0009",
+    "000A",
+    "000B",
+    "000C",
+    "000D",
+    "001C",
+    "001D",
+    "001E",
+    "001F",
+    "0020",
+    "0085",
+    "00A0",
+    "1680",
+    "2000",
+    "2001",
+    "2002",
+    "2003",
+    "2004",
+    "2005",
+    "2006",
+    "2007",
+    "2008",
+    "2009",
+    "200A",
+    "2028",
+    "2029",
+    "202F",
+    "205F",
+    "3000"
+   ],
+   "cases": [
+    {
+     "what": "white space of three kinds at both ends",
+     "app_data": "93c40c200920416c69636520e38080c090",
+     "stock_reads": "Alice"
+    },
+    {
+     "what": "U+001C to U+001F at the ends: trimmed",
+     "app_data": "93c4091c1d416c6963651e1fc090",
+     "stock_reads": "Alice"
+    },
+    {
+     "what": "U+001F inside: kept",
+     "app_data": "93c406416c1f696365c090",
+     "stock_reads": "Al\u001fice"
+    },
+    {
+     "what": "U+200B and U+FEFF at the ends: kept",
+     "app_data": "93c40be2808b416c696365efbbbfc090",
+     "stock_reads": "​Alice﻿"
+    },
+    {
+     "what": "a control (BEL) at an end: kept",
+     "app_data": "93c40607416c696365c090",
+     "stock_reads": "\u0007Alice"
+    },
+    {
+     "what": "U+0000 removed wherever it is",
+     "app_data": "93c407416c0069636500c090",
+     "stock_reads": "Alice"
+    },
+    {
+     "what": "U+0000 goes first, so the space behind it is trimmed",
+     "app_data": "93c4070020416c696365c090",
+     "stock_reads": "Alice"
+    },
+    {
+     "what": "white space inside: kept as it is",
+     "app_data": "93c408412009e380802042c090",
+     "stock_reads": "A \t　 B"
+    },
+    {
+     "what": "the old form, not an array: nothing removed or trimmed",
+     "app_data": "20416c6963650020",
+     "stock_reads": " Alice\u0000 "
+    }
+   ]
   }
  }
 }
