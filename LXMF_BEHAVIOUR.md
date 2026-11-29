@@ -390,7 +390,10 @@ For a Resource upload, the proof says only that the transfer finished.
   by `lxmf_dedupe.test.mjs`.
 - It goes at once when the direct attempt fails. Otherwise it goes when no
   proof has come within 5 seconds, or within 1 second for a contact known to
-  be unreachable.
+  be unreachable. The wait starts when the send starts, before any link is
+  opened for it. While a direct Resource of the message is moving, only time
+  without progress counts: the copy goes once the transfer has shown no
+  progress for that long.
 - A message to a Distro Address goes only through the node, at once.
 
 *Vector: `message_propagated`* (the message, the LXMF data, the transient id,
