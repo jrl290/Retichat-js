@@ -1,44 +1,61 @@
 # Questions for the LXMF description
 
-Where `LXMF_BEHAVIOUR.md` (at `d47e1f6`, branch `lxmf-description`) or its
-vectors left the LXMF code to guess. For each, the code does something for
-now, said below, and it is easy to change.
+Where `LXMF_BEHAVIOUR.md` or its vectors left the LXMF code to guess. For
+each open question the code does something for now, said below, and it is
+easy to change.
 
-**L1. Counting the 493 levels (§2).** How are nesting levels counted? *For
-now: the payload's outermost array is level 1, each array or map inside a
-container one level deeper, and a container at level 494 refuses the
-payload. Scalars do not count as a level.* The vectors that pin this are in
-`distro_group_sync_vectors.json`, which this work may not read; a sentence in
-§2, or a vector in `lxmf_vectors.json`, would settle it.
+L1 to L7 were asked of the description at `d47e1f6` and answered in it at
+`4f07443` (branch `lxmf-description`, merged into `browser-lxmf` as
+`d70099a`). Each says the answer, and what it changed here.
 
-**L2. A message on a delivery link for another address (§7.2).** A link
-packet or Resource on a link to the web client's `lxmf.delivery` carries a
-packed message whose destination hash is someone else's. Is it dropped?
-*For now: dropped, unproved (a Resource is proved by Reticulum first).*
+**L1. Counting the 493 levels (§2).** *Answered (5fdc32f):* the payload is
+at depth 0, its elements at 1, a field's key and value at 2, and anything in
+an array or map, keys included, one deeper; every value counts, a scalar as
+much as a container; a value deeper than 493 refuses. Keys are one when stock
+LXMF takes them as equal, spelled out case by case, and an array key is never
+compared with another. New vector `payload_nesting`. *Changed:* the count. I
+had counted containers only, from 1, so 492 arrays nested in a field with
+the innermost empty were refused; they are now taken, as the vector says.
+Array keys are no longer compared, and timestamps compare by the instant
+they name, to the microsecond. The Reticulum library's own
+msgpack guard of 256 levels now takes a caller's limit (browser-js
+`238c590`), and payloads are read with 493.
 
-**L3. Which delivery notifications count (§9).** Must the notification's
-source be validated, or its source the message's recipient, before it marks
-a message delivered? *For now: any notification whose ticket is one the web
-client waits on marks that message delivered; the ticket is 8 random bytes
-only the recipient saw.*
+**L2. A message on a delivery link for another address (§7.2).**
+*Answered (a9a51a2):* dropped before anything else, not proved; a Resource
+is proved by Reticulum on assembly first. *Changed:* nothing; that is what
+the code did. A test now pins it.
 
-**L4. Notifications and the seen hashes (§7.4, §9).** Do a notification's
-hash go into the seen hashes, and is a repeated notification dropped as a
-repeated message is? *For now: yes to both.*
+**L3. Which delivery notifications count (§9).** *Answered (b13285d):* any
+notification with the ticket counts, whatever its signature state and
+whoever its source. *Changed:* nothing; a test now pins it.
 
-**L5. When the 5 seconds start (§6.3).** "It goes when no proof has come
-within 5 seconds": from when? *For now: from the moment the send starts,
-before a link is opened for it.*
+**L4. Notifications and the seen hashes (§7.4, §9).** *Answered (47f9936):*
+until it is recognised, a notification is handled as any message: filter,
+proof, seen hashes; a repeated one is dropped. *Changed:* nothing; a test
+now pins it.
 
-**L6. A pushed message (§7.5).** The RFed node may push a message over its
-link (RFed's standard). Is what it pushes an LXMF data as `/get` returns it
-(the destination hash, then the encrypted rest)? *For now:
-`receivePropagated(data)` takes exactly that, notes its transient id as
-held, and handles it as a fetched message.*
+**L5. When the 5 seconds start (§6.3).** *Answered (a78dea4):* when the send
+starts, before any link is opened; while a direct Resource of the message is
+moving, only time without progress counts. *Changed:* the wait now starts
+again when the Resource starts and at each step of its transfer (see L12).
+A message's `progress` events and its `resource` show the transfer.
 
-**L7. A name in element 0 as str (§4.1).** Element 0 is "bin of UTF-8, or
-nil". When another client writes it as a str, is it read? *For now: read,
-the same way.*
+**L6. A pushed message (§7.5).** *Answered (bd2349b):* yes, an LXMF data as
+`/get` returns it, in a request to `/lxmf/delivery` on the RFed link,
+answered `[true]`, `[false, "failed"]` or `[false, "invalid"]`; a push for the
+Distro goes to RFed's Distro handling. *Changed:* `servePushes(link, {
+distro })` answers those requests. A message that cannot be read is no
+longer noted as held, so it waits at the node for the next `/get`.
+`receivePropagated` gives what became of the message.
+
+**L7. A name in element 0 as str (§4.1).** *Answered (4f07443):* stock LXMF
+reads only a bin of UTF-8 there; the web client reads a bin or a str, cleans
+it as LXMF-rust's `DISPLAY_NAMES.md` §3 says, counts "Anonymous Peer" as
+none and takes off its own old ending. New fifth `delivery_announce_data`
+example. *Changed:* the two readings are apart: `displayName` is the web
+client's, `stockDisplayName` stock's. The client's `peer` event gives both.
+See L9.
 
 **L8. A finding of the end-to-end run: a stock sender's largest
 opportunistic messages do not reach the web client through a gateway (§5.3).**
@@ -57,3 +74,33 @@ gateway, not in the web client: should the node take 515 bytes from a
 gateway, or the gateway's PostInterface leave out the transport id it does
 not need? And should §5.3 say that the web client takes these packets only
 when they reach it?
+
+*Being fixed on `one-repo`:* the PHP node will take larger packets,
+PostInterface will drop an oversized packet alone, and
+`RETICULUM_BEHAVIOUR.md` will state the size the browser must accept.
+
+**L9. How the web client cleans a name (§4.1).** The rule points to
+LXMF-rust's `DISPLAY_NAMES.md` §3, which this work may not open (LXMF-rust
+is off limits to it). What does the cleaning do beyond stock's? And the old
+ending: are its brackets round or square, its hex lower case, and must it
+name the announcing address? What of a str whose bytes are not UTF-8? And
+which characters does trimming take off, at either end? *For now: cleaned
+as stock is cleaned (any NUL removed, then JavaScript's `trim`); the ending
+comes off only when it is a space, then the first 12 hex characters of the
+announcing address in either case, in round or square brackets; bytes that
+are not UTF-8 give no name; "Anonymous Peer" is compared in lower case.*
+
+**L10. A pushed message the application refuses (§7.4 step 2, §7.5).** A
+push is answered `[true]` when the message is kept, held already or dropped
+by the filter. What of one the application refuses before its proof, such
+as a Group message with a bad Group id? *For now: `[true]`, and its
+transient id is held, as for one the filter dropped.*
+
+**L11. Keys that are str but not UTF-8 (§2).** Such a str reads as the empty
+string. Are two of them in one map, or one of them and the empty str, one
+key, so that the payload is refused? *For now: yes, one key.*
+
+**L12. When a Resource starts (§6.3).** "The copy goes once the transfer has
+shown no progress for that long." Does the transfer's start count as a step,
+so that a Resource that starts 4.9 s into the wait has 5 s more? *For now:
+yes; the wait starts again when the Resource is offered.*

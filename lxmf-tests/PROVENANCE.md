@@ -27,11 +27,23 @@ From Retichat-js, branch `lxmf-description` at
   vectors match and the rules hold); its code was not read.
 - `LICENSE`.
 
+Then the description's answers to L1 to L7, at `4f07443` of the same branch
+(merged into `browser-lxmf` as `d70099a`): the changes to
+`LXMF_BEHAVIOUR.md` from `d47e1f6` to `4f07443`, in full, with the sections
+they touch, and the new vector `payload_nesting` and fifth
+`delivery_announce_data` example. `make_lxmf_vectors.py --check` was run
+again at that commit, and reported the same; its code was still not read.
+
 Everything listed in Reticulum-post's `js/PROVENANCE.md` was read before
 this work began; nothing else of Retichat-js was opened for it.
 
 Public standards, from memory of them: FIPS 180-4 (SHA-256, written out in
-`sha256.js`), RFC 5869 (HKDF), and the msgpack specification.
+`sha256.js`), RFC 5869 (HKDF), and the msgpack specification (its timestamp
+extension too, for §2's timestamp keys).
+
+The description's §4.1 points to LXMF-rust's `DISPLAY_NAMES.md` for how the
+web client cleans a name. LXMF-rust is off limits to this work, so that file
+was not opened; question L9 asks for what it says.
 
 Stock LXMF 1.1.1 and RNS 1.5.2 in the workspace's `.venv` were used only
 as packages: `lxmd --help`, `lxmd --exampleconfig` and `rnsd --help` for how

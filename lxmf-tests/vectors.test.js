@@ -16,6 +16,7 @@ import { decodePacket } from '../lib/reticulum/packet.js';
 import { pathHashOf } from '../lib/reticulum/requests.js';
 import { packMessage, readMessage, validityOf, Validity } from '../lib/lxmf/message.js';
 import { deliveryAppData, distroAppData, readDeliveryAppData, readPropagationAppData } from '../lib/lxmf/announce_data.js';
+import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
 import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, stampValue, ticketStamp, workblock, digestMeetsCost } from '../lib/lxmf/stamps.js';
 import { GET_PATH, getOneRequest, isUploadRefusal, listRequest, lxmfData, openLxmfData, packUpload, purgeRequest, readGetAnswer, transientIdOf, NodeError } from '../lib/lxmf/propagation.js';
 
@@ -79,11 +80,14 @@ test('addresses (§3)', async () => {
 });
 
 test('delivery_announce_data (§4.1)', async () => {
+  assert.equal(V.delivery_announce_data.examples.length, 5);
   for (const ex of V.delivery_announce_data.examples) {
     const read = readDeliveryAppData(unhex(ex.app_data));
-    assert.equal(read.displayName, ex.stock_reads.display_name, ex.what);
+    assert.equal(read.stockDisplayName, ex.stock_reads.display_name, ex.what);
     assert.equal(read.stampCost, ex.stock_reads.stamp_cost, ex.what);
     assert.equal(read.compression, ex.stock_reads.compression, ex.what);
+    // The web client's reading (Our rule): where the vector gives none of its own, the same name as stock's.
+    assert.equal(read.displayName, ex.web_client_reads ? ex.web_client_reads.display_name : ex.stock_reads.display_name, ex.what);
   }
   const [noName, withName, , distro] = V.delivery_announce_data.examples;
   assert.equal(hex(deliveryAppData(null)), noName.app_data);
@@ -130,6 +134,25 @@ async function opportunisticPacket(v) {
   await endpoint.send(await deliveryOf('bob'), made.withoutDestination);
   return { made, raw: sent[0] };
 }
+
+test('payload_nesting (§2)', async () => {
+  const v = V.payload_nesting;
+  assert.equal(v.limit, 493);
+  assert.equal(v.cases.length, 9);
+  for (const c of v.cases) {
+    const packed = unhex(c.packed);
+    // The depth of its deepest value, counted with no limit...
+    assert.equal(checkPayload(packed.subarray(96), { maxNesting: Infinity }).deepest, c.deepest, c.what);
+    // ...and whether the web client refuses the message whole.
+    if (c.refused) {
+      await assert.rejects(readMessage(packed), PayloadRefused, c.what);
+    } else {
+      const read = await readMessage(packed);
+      assert.ok(read, c.what);
+      assert.equal(await validityOf(read, await id(c.from ? c.from.replace('identity_', '') : 'alice')), Validity.VALIDATED, c.what);
+    }
+  }
+});
 
 test('message_opportunistic (§5, §6.1)', async () => {
   const v = V.message_opportunistic;

@@ -10,14 +10,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { msgpack, bytes } from '../lib/reticulum/index.js';
+import { Identity, msgpack, bytes } from '../lib/reticulum/index.js';
 import { Context, decodePacket } from '../lib/reticulum/packet.js';
 import { Emitter } from '../lib/reticulum/emitter.js';
 import { packMessage, readMessage } from '../lib/lxmf/message.js';
 import { readDeliveryAppData, distroAppData } from '../lib/lxmf/announce_data.js';
 import { Field } from '../lib/lxmf/fields.js';
 import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
-import { stampCostFor } from '../lib/lxmf/propagation.js';
+import { lxmfData, stampCostFor, transientIdOf } from '../lib/lxmf/propagation.js';
+import { PUSH_PATH } from '../lib/lxmf/client.js';
 import { Medium, addClient, addNode, introduce } from './helpers.js';
 
 const text = (n, c = 'a') => c.repeat(n);
@@ -183,6 +184,22 @@ test('a delivery notification marks the message delivered and is never shown (Ou
   assert.equal(outgoing.deliveredBy, 'notification');
   assert.equal(gotA.length, 0, 'never shown as a message');
   assert.equal(notifications.length, 1);
+  // Its hash is a seen hash, so the same notification again is dropped (§9, L4).
+  assert.ok(a.client.seen.has(notification.hashHex));
+  b.client.send(notification, { method: 'opportunistic' });
+  await medium.advance(1);
+  assert.equal(notifications.length, 1, 'a repeated notification is dropped');
+  // Any notification with the ticket counts, whoever its source and whatever its signature (§9, L3).
+  const carol = await addClient(medium, 'carol');
+  await carol.endpoint.remember({ publicKey: a.identity.publicKey, name: 'lxmf.delivery' }); // Alice never learns Carol's key
+  const second = await a.client.compose({ to: b.client.address, content: 'notify me' });
+  const secondSent = a.client.send(second, { method: 'opportunistic' });
+  await medium.advance(1);
+  const fromCarol = await carol.client.compose({ to: a.client.address, content: '', fields: new Map([[Field.TICKET, second.fields.get(Field.TICKET)]]), notify: false });
+  carol.client.send(fromCarol, { method: 'opportunistic' });
+  await medium.advance(1);
+  assert.equal(notifications.length, 2);
+  assert.equal(secondSent.deliveredBy, 'notification', 'from a source Alice cannot check');
   // A message with an attachment is a message, whatever its ticket says.
   const withAttachment = await b.client.compose({ to: a.client.address, content: '', fields: new Map([[Field.TICKET, ticket], [Field.IMAGE, ['webp', new Uint8Array(1)]]]), notify: false });
   b.client.send(withAttachment, { method: 'opportunistic' });
@@ -225,6 +242,84 @@ test('a payload that repeats a key, keys a map, or nests too deep is refused who
   await medium.advance(1);
   assert.equal(got.length, 0);
   assert.equal(await readMessage(good.packed).then((m) => m.text), 'x');
+});
+
+test('two keys are one when stock LXMF takes them as equal; an array key is never compared (Our rule §2)', () => {
+  const h = bytes.fromHex;
+  const payload = (fields) => bytes.concat(Uint8Array.of(0x94), msgpack.encode(msgpack.float64(1)), msgpack.encode(new Uint8Array(0)), msgpack.encode(new Uint8Array(0)), fields);
+  const twoKeys = (k1, k2) => payload(bytes.concat(Uint8Array.of(0x82), k1, Uint8Array.of(0xc0), k2, Uint8Array.of(0xc0)));
+  const float = (x, size) => {
+    const b = new Uint8Array(1 + size);
+    const view = new DataView(b.buffer);
+    if (size === 4) (b[0] = 0xca), view.setFloat32(1, x);
+    else (b[0] = 0xcb), view.setFloat64(1, x);
+    return b;
+  };
+  const refused = (k1, k2, why) => assert.throws(() => checkPayload(twoKeys(k1, k2)), PayloadRefused, why);
+  const taken = (k1, k2, why) => assert.doesNotThrow(() => checkPayload(twoKeys(k1, k2)), why);
+  refused(h('01'), h('cc01'), '1 as a fixint and as cc 01');
+  refused(h('01'), float(1, 4), '1 and 1.0 as float32');
+  refused(float(1, 4), float(1, 8), '1.0 as float32 and as float64');
+  refused(h('c3'), h('01'), 'true and 1');
+  refused(h('00'), float(-0, 8), '0 and -0.0');
+  refused(h('c2'), float(-0, 4), 'false and -0.0');
+  taken(h('cfffffffffffffffff'), float(2 ** 64, 8), '2^64 - 1 is not the float 2^64');
+  taken(float(NaN, 8), float(NaN, 8), 'NaN equals no key, not even NaN');
+  refused(h('a3616263'), h('d903616263'), 'str of the same code points, either header');
+  taken(h('a2c3a9'), h('a365cc81'), 'str is never normalised: e-acute, composed and decomposed');
+  taken(h('a161'), h('c40161'), 'a str never equals a bin');
+  refused(h('c40161'), h('c5000161'), 'bin of the same bytes, either header');
+  refused(h('c0'), h('c0'), 'nil and nil');
+  refused(h('d60501020304'), h('c7040501020304'), 'ext of one type and data, whatever its encoding');
+  taken(h('d60501020304'), h('d60601020304'), 'ext of another type');
+  // A timestamp (ext -1) by the instant it names, to the microsecond.
+  const u = (n, size) => {
+    const b = new Uint8Array(size);
+    const view = new DataView(b.buffer);
+    if (size === 4) view.setUint32(0, Number(n));
+    else view.setBigUint64(0, BigInt(n));
+    return b;
+  };
+  const t32 = (sec) => bytes.concat(h('d6ff'), u(sec, 4));
+  const t64 = (sec, ns) => bytes.concat(h('d7ff'), u((BigInt(ns) << 34n) | BigInt(sec), 8));
+  const t96 = (sec, ns) => bytes.concat(h('c70cff'), u(ns, 4), u(sec, 8));
+  refused(t32(1000), t64(1000, 0), 'one instant in 32 and 64 bits');
+  refused(t32(1000), t96(1000, 0), 'one instant in 32 and 96 bits');
+  refused(t64(1000, 1000), t64(1000, 1999), 'within one microsecond');
+  taken(t64(1000, 1000), t64(1000, 2000), 'a microsecond apart');
+  taken(t32(1000), h('d60501020304'.replace('05', 'ff').replace('01020304', '000003e9')), 'another second');
+  // An array key is never compared; one that holds a map anywhere refuses.
+  taken(h('9101'), h('9101'), 'a repeated array key holding no map');
+  assert.throws(() => checkPayload(payload(h('81919191' + '80' + 'c0'))), PayloadRefused, 'an array key holding a map three levels in');
+  // Depth: the payload at 0, the fields map at 1, a field's value at 2; every value counts.
+  const fieldNesting = (arrays, innermost) => payload(bytes.concat(h('8101'), new Uint8Array(arrays).fill(0x91), innermost));
+  assert.equal(checkPayload(fieldNesting(491, h('00'))).deepest, 493);
+  assert.throws(() => checkPayload(fieldNesting(492, h('00'))), PayloadRefused, 'a scalar at 494');
+  assert.equal(checkPayload(fieldNesting(491, h('90'))).deepest, 493, 'an empty array counts as a value too');
+});
+
+test('a message on a delivery link for another address is dropped before anything else, unproved (Our rule §7.2)', async () => {
+  const asked = [];
+  const { medium, a, b } = await pair({ bob: { filter: (x) => (asked.push(x.sourceHex), 'source') } });
+  const got = messagesOf(b.client);
+  const elsewhere = bytes.fromHex('00112233445566778899aabbccddeeff');
+  const small = await packMessage({ source: a.identity, destinationHash: elsewhere, sourceHash: a.client.address, timestamp: 1, content: 'not for bob' });
+  const large = await packMessage({ source: a.identity, destinationHash: elsewhere, sourceHash: a.client.address, timestamp: 2, content: text(2000) });
+  const link = a.endpoint.openLink(b.client.address);
+  await medium.advance(1);
+  const packet = await link.send(small.packed, { expectProof: true });
+  const resource = link.sendResource(large.packed);
+  await medium.advance(5);
+  assert.equal(packet.state, 'sent', 'the link packet is never proved');
+  await resource.done; // Reticulum proves a Resource on assembly (§7.2)
+  assert.equal(got.length, 0);
+  assert.deepEqual(asked, [], 'not even the filter is asked');
+  // The same link still carries a message for Bob.
+  const forBob = await packMessage({ source: a.identity, destinationHash: b.client.address, sourceHash: a.client.address, timestamp: 3, content: 'for bob' });
+  const proved = await link.send(forBob.packed, { expectProof: true });
+  await medium.advance(1);
+  assert.equal(proved.state, 'proved');
+  assert.deepEqual(got.map((m) => m.message.text), ['for bob']);
 });
 
 test('uploads: the stamp cost, one packet whenever it fits the link MDU, a Resource otherwise (Our rules §6.3, §8.3)', async () => {
@@ -321,4 +416,140 @@ test('auto: a propagated copy after 5 s without proof, 1 s for an unreachable co
   assert.deepEqual(distro.methods, ['propagated']);
   assert.equal(node.uploads.length, before + 1);
   void Context;
+});
+
+test('auto: while a direct Resource moves, only time without progress counts toward the propagated copy (Our rule §6.3)', async () => {
+  const medium = new Medium();
+  const a = await addClient(medium, 'alice');
+  const b = await addClient(medium, 'bob');
+  const node = await addNode(medium, { stampCost: 1, flexibility: 0 });
+  await introduce(a, b);
+  await a.client.setPropagationNode(node.dest.hash);
+  await a.endpoint.remember({ publicKey: node.identity.publicKey, name: 'lxmf.propagation' });
+  // The direct link is a stand-in whose Resource moves only when the test
+  // says. (The medium has no slow mode for clients: their work waits on the
+  // network, so a medium with latency would never settle.)
+  const resources = [];
+  a.client._linkTo = async () => ({
+    sendResource() {
+      const resource = new Emitter();
+      resource.done = new Promise(() => {});
+      resources.push(resource);
+      return resource;
+    },
+  });
+  const outgoing = a.client.send(await a.client.compose({ to: b.client.address, content: text(2000), notify: false }));
+  const steps = [];
+  outgoing.on('progress', (p) => steps.push(p.sent));
+  await medium.settle();
+  assert.equal(resources.length, 1, 'it goes directly as a Resource');
+  assert.equal(outgoing.resource, resources[0]);
+  // It moves for 20 s, a step every 4 s: no copy, though no proof came within 5 s.
+  for (let t = 4; t <= 20; t += 4) {
+    await medium.advance(4);
+    resources[0].emit('progress', { sent: t, total: 100 });
+  }
+  assert.deepEqual(steps, [4, 8, 12, 16, 20], 'each step is the message\'s progress too');
+  await medium.advance(4.9);
+  assert.deepEqual(outgoing.methods, ['direct'], 'no copy while it moved');
+  // Then it stops: the copy goes 5 s after its last step.
+  await medium.advance(0.2);
+  assert.deepEqual(outgoing.methods, ['direct', 'propagated']);
+  assert.ok(a.log.lines.some((l) => l.message.includes('showed no progress for 5 s')));
+  await medium.advance(5);
+  assert.equal(outgoing.state, 'sent');
+  // A Resource that never moves after it starts: the copy goes 5 s after the start.
+  const still = a.client.send(await a.client.compose({ to: b.client.address, content: text(2001), notify: false }));
+  await medium.advance(4.9);
+  assert.deepEqual(still.methods, ['direct']);
+  await medium.advance(0.2);
+  assert.deepEqual(still.methods, ['direct', 'propagated']);
+});
+
+test('a push from the RFed node is answered: [true] when held, [false, "failed"] when unreadable or not ours, [false, "invalid"] (Our rules §7.5)', async () => {
+  const medium = new Medium();
+  let stranger = null;
+  const a = await addClient(medium, 'alice');
+  const b = await addClient(medium, 'bob', { filter: ({ sourceHex }) => (sourceHex === stranger ? false : 'source') });
+  const c = await addClient(medium, 'carol');
+  stranger = c.client.addressHex;
+  await introduce(a, b, c);
+  const got = messagesOf(b.client);
+  // Bob's RFed link: Bob opens it, and the RFed node pushes on it.
+  const rfed = medium.add('rfed');
+  const rfedDest = await rfed.endpoint.addDestination(await Identity.create(), 'rfed.node', { acceptLinks: true });
+  let rfedLink = null;
+  rfedDest.on('link', (link) => (rfedLink = link));
+  await b.endpoint.remember({ publicKey: rfedDest.identity.publicKey, name: 'rfed.node' });
+  const link = b.endpoint.openLink(rfedDest.hash);
+  await medium.advance(1);
+  const distroHash = bytes.fromHex('d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
+  const distroPushes = [];
+  await b.client.servePushes(link, { distro: { hash: distroHash, handle: async (data) => (distroPushes.push(data), [true]) } });
+  const push = async (data) => {
+    const request = rfedLink.request(PUSH_PATH, data);
+    await medium.advance(1);
+    return (await request.response).data;
+  };
+  const dataFrom = async (from, content) => lxmfData(await from.client.compose({ to: b.client.address, content, notify: false }), b.identity, { random: from.endpoint.random });
+  // A message for Bob: taken as fetched, its transient id held.
+  const first = await dataFrom(a, 'pushed');
+  assert.deepEqual(await push(first), [true]);
+  assert.deepEqual(got.map((m) => [m.message.text, m.method]), [['pushed', 'propagated']]);
+  assert.ok(b.client.held.has(bytes.toHex(await transientIdOf(first))), 'noted as held, so /get purges it unread');
+  assert.deepEqual(await push(first), [true], 'held already');
+  assert.equal(got.length, 1);
+  // Dropped by the filter: held all the same.
+  const fromStranger = await dataFrom(c, 'from a stranger');
+  assert.deepEqual(await push(fromStranger), [true]);
+  assert.equal(got.length, 1);
+  assert.ok(b.client.held.has(bytes.toHex(await transientIdOf(fromStranger))));
+  // One Bob cannot read waits at the node for the next /get: not held.
+  const garbled = bytes.concat(b.client.address, new Uint8Array(120).fill(7));
+  assert.deepEqual(await push(garbled), [false, 'failed']);
+  assert.equal(b.client.held.has(bytes.toHex(await transientIdOf(garbled))), false);
+  const notAMessage = bytes.concat(b.client.address, await b.identity.encrypt(bytes.concat(a.client.address, new Uint8Array(64), msgpack.encode('no message'))));
+  assert.deepEqual(await push(notAMessage), [false, 'failed']);
+  assert.equal(b.client.held.has(bytes.toHex(await transientIdOf(notAMessage))), false);
+  // For neither Bob's address nor his Distro's.
+  assert.deepEqual(await push(bytes.concat(a.client.address, new Uint8Array(100))), [false, 'failed']);
+  // Bob's Distro: to its own handling, whose answer goes back.
+  const forDistro = bytes.concat(distroHash, new Uint8Array(100).fill(1));
+  assert.deepEqual(await push(forDistro), [true]);
+  assert.deepEqual(distroPushes.map(bytes.toHex), [bytes.toHex(forDistro)]);
+  // Not a bin of more than 16 bytes.
+  assert.deepEqual(await push('a str'), [false, 'invalid']);
+  assert.deepEqual(await push(new Uint8Array(16)), [false, 'invalid']);
+  assert.deepEqual(await push(null), [false, 'invalid']);
+});
+
+test('a delivery announce: the name as the web client reads it, and as stock does (Our rule §4.1)', async () => {
+  const address = bytes.fromHex('0123456789abcdef0123456789abcdef');
+  const read = (appData) => readDeliveryAppData(appData, { address });
+  const array = (first) => bytes.concat(Uint8Array.of(0x93), first, Uint8Array.of(0xc0, 0x90));
+  const bin = (text) => bytes.concat(Uint8Array.of(0xc4, bytes.utf8(text).length), bytes.utf8(text));
+  const str = (text) => bytes.concat(Uint8Array.of(0xa0 | bytes.utf8(text).length), bytes.utf8(text));
+  assert.deepEqual([read(array(bin('Alice'))).displayName, read(array(bin('Alice'))).stockDisplayName], ['Alice', 'Alice']);
+  assert.deepEqual([read(array(str('Bob'))).displayName, read(array(str('Bob'))).stockDisplayName], ['Bob', null], 'a str: the web client reads it, stock does not');
+  assert.equal(read(array(bin('  Carol\0 '))).displayName, 'Carol', 'NUL removed, the ends trimmed');
+  for (const anonymous of ['Anonymous Peer', 'anonymous peer', 'ANONYMOUS PEER', ' Anonymous Peer ']) {
+    assert.equal(read(array(bin(anonymous))).displayName, null, anonymous);
+    assert.equal(read(array(bin(anonymous))).stockDisplayName, anonymous.trim());
+  }
+  assert.equal(read(array(bin('Dave (0123456789ab)'))).displayName, 'Dave', 'the old ending, its own address');
+  assert.equal(read(array(bin('Dave (0123456789AB)'))).displayName, 'Dave');
+  assert.equal(read(array(bin('Dave (ffffffffffff)'))).displayName, 'Dave (ffffffffffff)', 'another address: a name like any other');
+  assert.equal(readDeliveryAppData(bytes.concat(Uint8Array.of(0x93), bin('Dave (0123456789ab)'), Uint8Array.of(0xc0, 0x90))).displayName, 'Dave (0123456789ab)', 'no address given: left as it is');
+  assert.equal(read(array(bin('Anonymous Peer (0123456789ab)'))).displayName, null);
+  assert.equal(read(array(Uint8Array.of(0xc4, 0x02, 0xc3, 0x28))).displayName, null, 'bytes that are not UTF-8 give no name');
+  assert.equal(read(bytes.utf8('Old Client')).displayName, 'Old Client', 'app data that is not an array is the name');
+  assert.equal(read(bytes.utf8('Old Client')).stockDisplayName, 'Old Client');
+  // And the client tells the application, with the address.
+  const { medium, a, b } = await pair();
+  const peers = [];
+  b.client.on('peer', (p) => peers.push(p));
+  a.client.displayName = 'Alice';
+  await a.client.announce();
+  await medium.settle();
+  assert.deepEqual(peers.map((p) => [p.hashHex, p.displayName, p.stockDisplayName, p.distro]), [[a.client.addressHex, 'Alice', 'Alice', false]]);
 });
