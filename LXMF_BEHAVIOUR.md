@@ -170,14 +170,45 @@ When the answer is yes, the sender compresses a direct message's Resource
 whenever bzip2 makes it smaller (R§10.2).
 
 **Our rule: how the web client reads a name** (LXMF-rust `DISPLAY_NAMES.md`
-§2.2, §3 and §5.1, shared with the phones). It takes element 0 whether it is
-a bin or a str, from its bytes as written, and cleans it as
-`DISPLAY_NAMES.md` §3 says. A name that cleans to "Anonymous Peer", in any
-case, counts as none. App data that is not an array is the name itself, as
-for stock LXMF. The web client's own old form, which it announced until
-2026-09-23, was the name, a space, then the first 12 hex characters of its
-address in brackets; that ending is taken off (`DISPLAY_NAMES.md` §5.4).
-Where the web client shows a name sent as a str, stock LXMF shows none.
+§2.2, §3, §5.1 and §5.4, shared with the phones). It takes element 0 whether
+it is a bin or a str, from its bytes as written. App data that is not an
+array is the name itself, as for stock LXMF. Where the web client shows a
+name sent as a str, stock LXMF shows none. It then cleans the name:
+
+1. Bytes that are not valid UTF-8 give no name.
+2. Each white-space character becomes a space (U+0020). These are Unicode's
+   White_Space characters: U+0009 to U+000D, U+0020, U+0085, U+00A0,
+   U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+3. These are removed:
+   - the controls U+0000 to U+001F, U+007F and U+0080 to U+009F;
+   - the direction marks and controls U+200E, U+200F, U+202A to U+202E and
+     U+2066 to U+2069;
+   - U+200B, U+2060 and U+FEFF.
+
+   A tab, a line feed or U+0085 is already a space by now, and stays one.
+   U+200C and U+200D stay.
+4. Spaces at the start are dropped, and a run of spaces becomes one space.
+   A removed character does not part two spaces.
+5. The name is cut to its first 64 characters, counted as Unicode scalar
+   values. Then spaces and U+200D at its end are dropped, as many as there
+   are.
+6. If nothing is left, there is no name.
+
+Two more steps follow, in this order:
+
+- **A placeholder.** A cleaned name that lower-cases to "anonymous peer"
+  counts as none: some clients announce that placeholder.
+- **The web client's old form.** Until 2026-09-23 the web client announced
+  "<name> (<the first 12 hex characters of its address>)", and that ending
+  is taken off. It comes off when all of these hold, the name first trimmed
+  of white space at both ends:
+  - the name ends in a space, "(", 12 hex digits in either case, then ")";
+  - the digits are the first 12 of the announcing address's hash;
+  - something comes before them.
+
+  The name is then what comes before, trimmed. Only round brackets count,
+  and only one ending comes off, the last. Another address's digits leave
+  the name as it is.
 
 **What the web client announces:** `[name or nil, nil, []]`, every time.
 
@@ -211,7 +242,8 @@ go to the RFed node over its link, and reach the network through the gateway
 
 *Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
 reads from it, and for the name written as a str what the web client reads),
-*`sender_compression`* (seven forms of app data, and whether
+*`name_cleaning`* (27 names, each with what stock LXMF reads and what the web
+client reads), *`sender_compression`* (seven forms of app data, and whether
 a stock sender compresses for each, as stock LXMF decides it).
 
 ### 4.2 Propagation nodes
@@ -676,7 +708,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 |---|---|
 | `payload_nesting` | §2 |
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
-| `delivery_announce_data`, `sender_compression` | §4.1 |
+| `delivery_announce_data`, `name_cleaning`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
 | `message_opportunistic` | §5, §6.1 |
 | `message_opportunistic_largest` | §5.3, §6.1 |

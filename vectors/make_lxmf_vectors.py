@@ -31,6 +31,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import re
 import os
 import sys
 import tempfile
@@ -434,6 +435,49 @@ def build(work):
                       "stock_sender_compresses": m.auto_compress})
     v["sender_compression"] = {"pins": "4.1 what a stock sender compresses for", "cases": cases}
 
+    # 4.1 how the web client reads a name. What it reads is what the web
+    # client's own reader (Retichat-js lib/display_name.js at f550fce) makes of
+    # each case; what stock LXMF reads is stock's own reading. The check reads
+    # each name again by the rule as the description words it.
+    prefix = alice_in.hash.hex()[:12]
+    names = [
+        ("a plain name", "Alice".encode(), "Alice"),
+        ("spaces at both ends", "  Alice  ".encode(), "Alice"),
+        ("a tab inside", "Al\tice".encode(), "Al ice"),
+        ("a run of spaces, an em space among them", "A  \u2003 B".encode(), "A B"),
+        ("a zero-width space inside", "Al\u200bice".encode(), "Alice"),
+        ("a removed character between two spaces", "a \u200b b".encode(), "a b"),
+        ("a right-to-left override first", "\u202eAlice".encode(), "Alice"),
+        ("NEL (U+0085) first: white space, so a space, then dropped", "\u0085Bob".encode(), "Bob"),
+        ("a control character (BEL) last", "Bob\u0007".encode(), "Bob"),
+        ("a byte-order mark first", "\ufeffBob".encode(), "Bob"),
+        ("70 characters, cut to 64", ("x" * 70).encode(), "x" * 64),
+        ("cut to 64 it ends in a space, which is dropped", ("x" * 63 + " y").encode(), "x" * 63),
+        ("cut to 64 it ends in U+200D, which is dropped", ("x" * 62 + "\U0001F468\u200d\U0001F469").encode(), "x" * 62 + "\U0001F468"),
+        ("U+200C and U+200D inside are kept", "a\u200cb\u200dc".encode(), "a\u200cb\u200dc"),
+        ("Anonymous Peer", "Anonymous Peer".encode(), None),
+        ("ANONYMOUS PEER", "ANONYMOUS PEER".encode(), None),
+        ("anonymous peer, with spaces to clean", "  anonymous   peer ".encode(), None),
+        ("bytes that are not UTF-8", bytes([0x41, 0xFF, 0x42]), None),
+        ("only a zero-width space", "\u200b".encode(), None),
+        ("empty", b"", None),
+        ("the old form, with the announcing address's own first 12 hex", f"Alice ({prefix})".encode(), "Alice"),
+        ("the old form, its hex in capitals", f"Alice ({prefix.upper()})".encode(), "Alice"),
+        ("the old form, with another address's hex", "Alice (0123456789ab)".encode(), "Alice (0123456789ab)"),
+        ("square brackets", f"Alice [{prefix}]".encode(), f"Alice [{prefix}]"),
+        ("nothing before the old ending", f"({prefix})".encode(), f"({prefix})"),
+        ("two endings: only the last comes off", f"Alice (x) ({prefix})".encode(), "Alice (x)"),
+        ("no space before the bracket", f"Alice({prefix})".encode(), f"Alice({prefix})"),
+    ]
+    cases = []
+    level, RNS.loglevel = RNS.loglevel, RNS.LOG_CRITICAL  # stock logs a name it cannot decode
+    for what, raw, reads in names:
+        app_data = umsgpack.packb([raw, None, []])
+        cases.append({"what": what, "app_data": h(app_data),
+                      "stock_reads": LXMFconst.display_name_from_app_data(app_data), "web_client_reads": reads})
+    RNS.loglevel = level
+    v["name_cleaning"] = {"pins": "4.1 how the web client reads a name", "address": h(alice_in.hash), "cases": cases}
+
     assert not I.stray, f"randomness drawn in background threads: {I.stray}"
     return v
 
@@ -537,6 +581,46 @@ def deepest(b):
             return most
 
 
+WHITE_SPACE = (set(range(0x09, 0x0E)) | set(range(0x2000, 0x200B))
+               | {0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000})
+
+
+def name_removed(cp):
+    return (cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069 or cp in (0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF))
+
+
+def web_client_name(raw, address):
+    """A name as LXMF_BEHAVIOUR.md §4.1 says the web client reads it."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    out, after_space = [], True
+    for ch in text:
+        cp = 0x20 if ord(ch) in WHITE_SPACE else ord(ch)
+        if name_removed(cp):
+            continue
+        if cp == 0x20:
+            if after_space:
+                continue
+            after_space = True
+        else:
+            after_space = False
+        out.append(cp)
+    out = out[:64]
+    while out and out[-1] in (0x20, 0x200D):
+        out.pop()
+    name = "".join(map(chr, out))
+    if not name or name.lower() == "anonymous peer":
+        return None
+    trim = "".join(map(chr, WHITE_SPACE))
+    m = re.fullmatch(r"(.+) \(([0-9a-fA-F]{12})\)", name.strip(trim), re.S)
+    if m and m.group(2).lower() == address[:12].lower():
+        return m.group(1).strip(trim)
+    return name
+
+
 def check(v):
     ids = {}
     for name in ("alice", "bob", "node"):
@@ -561,6 +645,12 @@ def check(v):
             assert isinstance(data[0], str) and data[0] == ex["web_client_reads"]["display_name"], "4.1 the web client reads a str too"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    nc = v["name_cleaning"]
+    assert nc["address"] == a["alice_lxmf_delivery"]
+    for c in nc["cases"]:
+        data = unpack(bytes.fromhex(c["app_data"]))
+        assert isinstance(data, list) and len(data) == 3 and isinstance(data[0], bytes)
+        assert web_client_name(data[0], nc["address"]) == c["web_client_reads"], "4.1 the web client's reading: " + c["what"]
     n = v["payload_nesting"]
     assert n["limit"] == 493
     for c in n["cases"]:
