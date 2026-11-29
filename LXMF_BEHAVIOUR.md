@@ -1,0 +1,609 @@
+# LXMF behaviour the web client needs
+
+This describes, in our own words, what the web client needs of LXMF, the
+messaging protocol that runs on Reticulum: what goes on the wire, what stock
+LXMF 1.1.1 does with it, and the rules of our own on top. It is ours, under
+this repository's MIT License. The web client's LXMF code is to be written
+from it and its vectors. The LXMF code in `lib/rns/lxmf/` today is part of
+the port in `lib/rns/`, written with AI assistance, and keeps that folder's
+Reticulum License (`lib/rns/LICENSE`) until then.
+
+The bar: someone who has never seen LXMF's source can write the web client's
+LXMF code from these pages alone, and it works with stock LXMF 1.1.1 on stock
+RNS 1.5.2.
+
+LXMF runs on Reticulum. The Reticulum behaviour it builds on (identities,
+encryption, packets, proofs, links, requests, Resources) is described in
+Reticulum-post's `js/RETICULUM_BEHAVIOUR.md`, cited below as **R** with its
+section numbers (R§3.2 and so on).
+
+## 1. What this covers
+
+**The web client is an LXMF client.** It sends and receives messages for its
+own `lxmf.delivery` address. It keeps a propagation node, the RFed node, to
+hold messages for it while it is away. It is never a propagation node itself.
+
+**What it uses:**
+- the message format;
+- sending opportunistically, directly over a link, and through a propagation
+  node, and receiving each of those;
+- the propagation node's `/get`, and propagation stamps;
+- tickets, which it remembers;
+- the announce data of delivery addresses and of propagation nodes;
+- the fields it reads and writes.
+
+**What it leaves out:**
+- being a propagation node, or a node's peer (offers, syncing, peering
+  keys);
+- paper messages;
+- stamps on the messages it sends: it makes none (§8.1), and asks none of
+  others;
+- compression: it announces none (§4.1);
+- telemetry, commands, threads, icons and the other fields it does not use;
+- group destinations.
+
+**Two kinds of rule**, as in R. Most of what follows is what stock LXMF does,
+and what other clients rely on. Rules of our own are marked **Our rule**, with
+where they were decided. Where the web client does differently from stock
+LXMF on its own side, the text says so. Several of these choices sit in the
+web client's application (`app.js`), not its LXMF code. They are given here
+where the LXMF code must offer what they need.
+
+**How to read it.** As in R: byte strings are in hex, "A then B" means A's
+bytes followed by B's, numbers are big-endian, lengths are in bytes, and times
+are seconds since the Unix epoch.
+
+**The vectors.** `vectors/lxmf_vectors.json` holds byte-exact examples, made
+by stock LXMF 1.1.1 and RNS 1.5.2 with fixed keys and fixed randomness by
+`vectors/make_lxmf_vectors.py`. Each vector names the sections it pins. The
+script also checks every vector against the rules written here, using
+SHA-256, X25519, Ed25519, HKDF, AES and msgpack directly, without LXMF or
+RNS. Three identities appear: Alice (the sender), Bob (the recipient) and a
+propagation node.
+
+## 2. msgpack as LXMF writes it
+
+A message's hash is taken over msgpack bytes (§5.2), and stock LXMF sometimes
+makes those bytes again from what it decoded. So the web client writes msgpack
+in the one form stock LXMF writes, each value in its shortest encoding:
+
+- a non-negative integer as a positive fixint up to 127, then `cc`, `cd`,
+  `ce`, `cf`; a negative one as a negative fixint down to −32, then `d0`,
+  `d1`, `d2`, `d3`;
+- times as float64 (`cb`), even when whole;
+- byte strings as bin (`c4`, `c5`, `c6`), and text as str (`a0`–`bf`, `d9`,
+  `da`, `db`);
+- arrays and maps with the shortest length header (`90`–`9f`, `dc`, `dd`;
+  `80`–`8f`, `de`, `df`);
+- nil as `c0`, false as `c2`, true as `c3`.
+
+R§2.5 says the same for Reticulum's own msgpack.
+
+**Our rules on reading:**
+
+- A str whose bytes are not valid UTF-8 is read as the empty string, and the
+  rest as written (R§2.5).
+- A payload is refused whole in any of these cases:
+  - a map in it repeats a key;
+  - a map has a map as a key, or an array that holds a map;
+  - it nests deeper than 493 levels.
+
+  Keys are compared as stock LXMF compares them: 1, 1.0 and true are one
+  key, and a str is never equal to a bin. Stock LXMF cannot read such a
+  payload and drops the message, so taking it would show the web client a
+  message the other clients never see (James, 2026-10-11; RFed SPEC §17.14).
+  Pinned by `repeated_keys.test.mjs`, and by the refused, key-equality and
+  nesting vectors of `distro_group_sync_vectors.json`.
+
+## 3. Addresses
+
+| Address | Destination name | Whose |
+|---|---|---|
+| a delivery address | `lxmf.delivery` | every LXMF user's: messages are sent to it |
+| a propagation node | `lxmf.propagation` | a node that holds messages for others |
+
+Each is a single destination of its identity (R§4.1). An LXMF address is
+named by its destination hash. The web client's own `lxmf.delivery` has
+ratchets (R§4.3), as stock LXMF gives every delivery address.
+
+*Vectors: `identity_alice`, `identity_bob`, `identity_node`, `addresses`.*
+
+## 4. Announces
+
+### 4.1 Delivery addresses
+
+A delivery address's announce (R§6) carries, as its app data, a msgpack array
+of three:
+
+| Element | Value |
+|---|---|
+| 0 | the display name, bin of UTF-8, or nil |
+| 1 | the stamp cost the address asks of messages sent to it (§8.1): an integer from 1 to 254, or nil |
+| 2 | what it supports: an array of integers, where `0` (`00`) means it can take compressed Resources |
+
+Stock LXMF announces `[name or nil, cost or nil, [0]]`. Reading another
+address's announce, it takes:
+
+- the name from element 0, as UTF-8, with any NUL removed and the ends
+  trimmed (app data that is not an array is the name itself, from old
+  clients);
+- the stamp cost from element 1;
+- compression support from element 2: true when it is an array holding `0`,
+  false when it is an array without `0` (such as the web client's `[]`), and
+  true when there is no element 2 or it is not an array.
+
+Stock LXMF compresses a direct message's Resource (R§10.2) only for an address
+that supports compression.
+
+**What the web client announces:** `[name or nil, nil, []]`.
+
+- **Our rule** (DESIGN_PRINCIPLES §9, privacy by default; LXMF-rust
+  `DISPLAY_NAMES.md` §2.2). The name is the user's Announce Display Name, a
+  setting labelled as public and empty by default. While it is empty, the
+  announce carries nil. No other name goes here, and none is filled in for
+  the user. Only the people the user writes to learn the Message Display Name
+  (§9).
+- No stamp cost: the web client asks no stamp of anyone.
+- No functionality: the web client takes no compressed Resources, so it says
+  so, and stock LXMF sends it none.
+- A Distro Address announces `[name or nil, nil, [0xD0]]`. `0xD0` (`ccd0`) in
+  element 2 is RFed's mark of a Distro Address (RFed SPEC §17.10), and the web
+  client reads it in others' announces too. Stock LXMF reads that array only
+  for compression, so a Distro Address gets no compressed Resources either.
+
+*Vector: `delivery_announce_data`* (four app data, each with what stock LXMF
+reads from it).
+
+### 4.2 Propagation nodes
+
+A propagation node's announce carries a msgpack array of seven:
+
+| Element | Value |
+|---|---|
+| 0 | `false` (an old flag) |
+| 1 | the node's time, in whole seconds |
+| 2 | `true` while it is a propagation node |
+| 3 | the most it takes in one transfer, in kilobytes |
+| 4 | the most it takes in one sync from a peer, in kilobytes |
+| 5 | an array of three: its stamp cost, its flexibility, its peering cost |
+| 6 | a map of metadata (key `01`: its name, bin of UTF-8) |
+
+Stock LXMF takes such data as valid only when all of these hold:
+- it has at least seven elements;
+- elements 1, 3 and 4 are numbers;
+- element 2 is true or false;
+- element 5 is an array whose first three elements are numbers;
+- element 6 is a map.
+
+The web client reads the stamp cost and the flexibility from its node's
+announce (whole numbers, 0 or more) to stamp its uploads (§8.3).
+
+*Vector: `propagation_announce_data`.*
+
+## 5. The message
+
+### 5.1 The payload
+
+The payload is a msgpack array of four:
+
+| Element | Value |
+|---|---|
+| 0 | when the message was made: float64 seconds |
+| 1 | the title: bin of UTF-8, often empty |
+| 2 | the content: bin of UTF-8 |
+| 3 | the fields: a map with integer keys (§9), often empty |
+
+A stamped message has a fifth element, the stamp (bin, §8).
+
+The time is set when the message is first packed, and then kept. Packing the
+same message again gives the same bytes and the same hash, whatever the clock
+says. Pinned by `lxmf_dedupe.test.mjs`.
+
+### 5.2 The hash and the signature
+
+| Value | What it is |
+|---|---|
+| the hashed part | the destination hash (16 bytes), then the source hash (16), then the payload without its stamp, packed (for a received payload, see below) |
+| the message hash | the full SHA-256 of the hashed part (32 bytes). It is the message's id: two copies of one message have one hash. |
+| the signature | the Ed25519 signature, by the source's identity, of the hashed part then the message hash |
+
+The destination and source hashes are those of the two `lxmf.delivery`
+addresses.
+
+**Without the stamp.** When a received payload has a fifth element, its
+hashed part takes the payload as an array of four: the byte `94`, then the
+first four elements' bytes exactly as received. Without a fifth element, the
+payload is hashed exactly as received. Stock LXMF hashes a stamped payload's
+first four elements as its own msgpack writes them. For a sender that writes
+msgpack as §2 says, those are the same bytes.
+
+*Vectors: every `message_*`; `message_stamped` and `message_ticket_stamped`
+show that the stamp is left out.*
+
+### 5.3 The packed message, and sizes
+
+The **packed message** is the destination hash (16), then the source hash
+(16), then the signature (64), then the packed payload, with its stamp if it
+has one.
+
+| What | Bytes |
+|---|---|
+| LXMF's overhead: the two addresses and the signature (96), the time (8), and an allowance of 8 for the rest of the payload's structure | 112 |
+| a message's content size, as LXMF counts it: the payload less that time and that allowance | the packed payload's length less 16 |
+| the most content that goes opportunistically (§6.1) | 295 |
+| the most content that goes in one link packet (§6.2): the link MDU, 431 (R§5.3), less 112 | 319 |
+
+**The largest opportunistic message.** An opportunistic packet carries the
+packed message without its destination hash: the content size plus 96 bytes,
+so at most 391. That is 8 more than the 383 of R§5.3, which leaves room for a
+transport id and an access code. Encrypted (R§3.2), 391 bytes pad to 400, and
+the packet with its one address is 499 bytes, within the MTU of 500. Stock
+LXMF sends such packets, so the web client takes them, and sends them itself
+(R§7.1). One byte more of content, and stock LXMF sends the message directly.
+
+*Vectors: `message_opportunistic_largest` (295 bytes of content, a packet of
+499 bytes), `message_direct_packet` (300 bytes of content, a link packet),
+`message_direct_resource` (320 bytes, a Resource).*
+
+### 5.4 Reading a message
+
+A packed message is read as the destination hash, the source hash, the
+signature, then the payload. The payload must be a msgpack array whose
+elements 0 to 3 are a number, two byte strings and a map. Anything else is
+not a message.
+
+The signature is checked with the source address's identity, known from its
+announce (R§6.3) or kept by the application. A message is then in one of
+three states:
+
+| State | When |
+|---|---|
+| validated | the signature checks out |
+| invalid | the signature does not check out |
+| source unknown | the source's identity is not known |
+
+Stock LXMF hands on every message with its state, and so does the web
+client's LXMF code. The application keeps the message whatever its state.
+The state decides only whether a name the message carries is taken
+(LXMF-rust `DISPLAY_NAMES.md` §5.2), and whether its ticket is remembered
+(§8.2). Pinned by `lxmf_signature.test.mjs`.
+
+## 6. Sending
+
+### 6.1 Opportunistically
+
+The message goes as one packet to the recipient's `lxmf.delivery` (R§7.1),
+encrypted to its newest ratchet or its identity key. The packet's plaintext is
+the packed message without the destination hash, which the packet's address
+already gives, so it starts with the source hash. The content must be 295
+bytes or less (§5.3).
+
+The message is delivered when the recipient proves the packet (R§7.3,
+R§7.4).
+
+*Vectors: `message_opportunistic` (the message, and the packet as RNS sends
+it), `message_opportunistic_largest`.*
+
+### 6.2 Directly
+
+Over a link to the recipient's `lxmf.delivery` (R§8):
+
+- a packed message of 431 bytes or less (content of 319 or less) goes whole,
+  destination hash included, as one link packet (R§8.4);
+- a larger one goes as a Resource of the packed message (R§10).
+
+Stock LXMF compresses that Resource when the recipient's announce says it can
+take compression (§4.1). The web client never compresses.
+
+The message is delivered when the recipient proves the link packet (R§8.5),
+or the Resource (R§10.6).
+
+### 6.3 Through a propagation node
+
+A message for a recipient that may be away goes to a propagation node, which
+holds it until the recipient fetches it (§7.5).
+
+| Value | What it is |
+|---|---|
+| the LXMF data | the destination hash, then the packed message without the destination hash, encrypted to the recipient (R§3.2; to its newest ratchet when one is known) |
+| the transient id | the full SHA-256 of the LXMF data: the message's id at the node |
+| the entry | the LXMF data, then its propagation stamp (32 bytes, §8.3) |
+| the upload | a msgpack array of two: the time (float64), then an array of entries |
+
+The upload goes over a link to the node's `lxmf.propagation`. Stock LXMF
+sends it as one link packet when it is 319 bytes or less, and otherwise as a
+Resource. A stock node takes either.
+
+**Our rule** (since 2026-09-22): the web client sends an upload as one link
+packet whenever it fits the link MDU (431 bytes, R§5.3), not only up to 319,
+and otherwise as a Resource. An upload over the MDU is never tried as a
+packet. The web client
+uploads one message at a time. Pinned by `propagation_upload_mdu.test.mjs`.
+
+**The node's answer.** A stock node checks each entry's stamp (§8.3), and
+keeps the entries whose stamps are good.
+
+- *An upload sent as a packet.* When every stamp is good, the node proves the
+  packet. Otherwise it sends a link packet holding the msgpack array `[0xf5]`
+  (`91ccf5`), and closes the link.
+- *An upload sent as a Resource.* The Resource is proved once it is complete
+  (R§10.6), before the stamps are checked. A bad stamp then closes the link,
+  with no answer. A stock node takes one message per Resource from a client;
+  given more, it closes the link and keeps none.
+
+The web client counts the message as sent to the node when that proof comes.
+For a Resource upload, the proof says only that the transfer finished.
+
+**Our rules for the propagated copy:**
+
+- The propagated copy of a message is the message sent directly, byte for
+  byte, with the same hash, so a recipient that gets both keeps one. Pinned
+  by `lxmf_dedupe.test.mjs`.
+- It goes at once when the direct attempt fails. Otherwise it goes when no
+  proof has come within 5 seconds, or within 1 second for a contact known to
+  be unreachable.
+- A message to a Distro Address goes only through the node, at once.
+
+*Vector: `message_propagated`* (the message, the LXMF data, the transient id,
+the stamp and the upload).
+
+### 6.4 How the web client chooses
+
+**Our rule** (the web client's plan, pinned by
+`direct_delivery_representation.test.mjs`):
+
+| Content | How it goes |
+|---|---|
+| 295 bytes or less | opportunistically |
+| up to 319 bytes | directly, as a link packet |
+| larger | directly, as a Resource |
+
+A propagated copy follows as §6.3 says. Stock LXMF sends directly unless the
+application asks for opportunistic delivery, and when the content is over
+295 bytes it sends directly even then.
+
+## 7. Receiving
+
+### 7.1 An opportunistic message
+
+The web client's `lxmf.delivery` hands on the decrypted plaintext of a packet
+(R§7.2). The LXMF data is the address's own hash, then that plaintext.
+
+### 7.2 A message over a link
+
+Someone may open a link to the web client's `lxmf.delivery` (R§8.1). On it:
+
+- an ordinary link packet (R§8.4) carries a packed message, whole;
+- a Resource carries a packed message. It is taken when its data length
+  (`d`, R§10.3) is at most 1,000,000 bytes, LXMF's delivery limit of 1,000
+  kilobytes. A larger one is refused at its advertisement (R§10.7).
+
+Pinned by `lxmf_delivery_limit.test.mjs`.
+
+### 7.3 A message fetched from a propagation node
+
+An LXMF data from `/get` (§7.5) must start with the web client's own delivery
+hash (16 bytes). The rest is decrypted with the web client's identity and
+ratchets (R§3.3), and the message is that hash, then the plaintext.
+
+### 7.4 What happens to a received message
+
+**Our rule: the privacy filter first** (James, 2026-09-30: a dropped message
+gets "no proof, no ticket reply, no name, no store"). As soon as a message is
+decrypted, and before it is read, the application's filter decides on its
+source (the 16 bytes after the destination hash). It keeps a source it knows,
+such as a contact the user added or a member of a Group the user is in. For
+any other source, it may look into the fields just far enough to see whether
+this is a message for a Group the user holds. A message it does not keep is
+dropped on the spot: not read, not proved, no ticket remembered, nothing
+stored. (Stock LXMF proves a delivery packet before it reads it, and drops an
+ignored source only after reading.) Pinned by `privacy_filter.test.mjs`.
+
+**Then:**
+
+1. The message is read (§5.4). One that is not a message, or is refused whole
+   (§2), is dropped. Its packet is still proved when the filter kept it for
+   its source, but not when it got in only as a Group message.
+2. The application may still refuse the message, before the proof. A message
+   whose Group id is not a str of 32 hex characters is always refused (RFed
+   SPEC §17.14). The filter is asked again about Group messages, Group
+   invites and Distro identity transfers. A refused message is dropped,
+   unproved.
+3. The packet is proved: R§7.3 for an opportunistic packet, R§8.5 for a link
+   packet.
+4. The ticket the message carries, if any, is remembered (§8.2).
+5. The application drops a message whose hash it has seen before, so a
+   message that came both directly and through the node is kept once.
+   **Our rule:** the hashes seen are kept across reloads, the newest 2,000.
+   Pinned by `lxmf_dedupe.test.mjs`.
+
+**A Resource** is proved when it is complete (R§10.6), before the filter can
+see the message in it: the source is inside the encrypted data, and a
+delivery link is not identified. So a stranger's message that comes as a
+Resource is proved, then dropped unread.
+
+The web client sends nothing back for a message beyond its proof: LXMF has no
+reply to a ticket. Pinned by `lxmf_tickets.test.mjs`.
+
+### 7.5 Fetching from a propagation node: `/get`
+
+The web client keeps a link to its propagation node's `lxmf.propagation`, and
+identifies on it with its delivery identity (R§8.6). The node then answers
+requests to the path `/get` (R§9) about the messages it holds for that
+identity's `lxmf.delivery`:
+
+| Request data | The node answers |
+|---|---|
+| `[nil, nil]` | the list of transient ids it holds for the address, smallest message first |
+| `[wants, haves]` or `[wants, haves, limit]` | First it deletes every message in `haves`. Then it answers the list of the LXMF data of every message in `wants`, each without its propagation stamp. With a limit, it stops at about `limit` kilobytes. |
+| `[nil, haves]` | it deletes them, and answers an empty list |
+
+`wants` and `haves` are arrays of transient ids (bin, 32 bytes each), or nil.
+A node that will not answer sends a number instead: `0xf0` when the link has
+not identified, and `0xf1` when the identity has no access. Request data the
+node cannot make sense of gets nil. The transient id of an LXMF data the node
+returns is its full SHA-256 (§6.3).
+
+A stock client asks for the list. It then asks for every message it does not
+have, with the ones it has as `haves` and its own limit of 1,000 kilobytes.
+Last, it deletes what it got.
+
+**Our rules** (the web client's fetch, pinned by `propagated_push.test.mjs`
+and `propagated_purge.test.mjs`):
+
+- It asks for one message at a time, `[[id], nil]`.
+- A listed message it already holds is not downloaded again; it goes
+  straight into the purge. It may hold a message because the RFed node pushed
+  it over its link (RFed's standard), or because an earlier fetch got it and
+  the purge never arrived. The check is made before each download, and again
+  when the download's answer is in, since a push can land in between. A copy
+  that came back anyway is purged unread.
+- It purges every message the node returned, whatever it made of the message:
+  kept, dropped by the filter, or unreadable. It sends all of these, together
+  with the listed ones it already held, in one `[nil, ids]` at the end.
+
+*Vector: `propagation_get`* (each request's data, the web client's request
+for one message among them, the answers, and the refusals).
+
+## 8. Stamps and tickets
+
+### 8.1 Message stamps
+
+A delivery address can ask a stamp cost of the messages sent to it (§4.1).
+The stamp is proof of work, so that sending costs a little.
+
+| Value | What it is |
+|---|---|
+| the workblock | for each round n, from 0 up to the number of rounds less one: 256 bytes of HKDF-SHA256 (R§2.3), with the material as input key, empty info, and as salt the SHA-256 of these bytes: the material, then n in msgpack (§2: one byte up to 127, then `cc` and one byte, then `cd` and two). The rounds' bytes are joined in order. |
+| a message stamp | 32 bytes whose SHA-256, taken over the workblock of the message hash (3,000 rounds) then the stamp, is at most 2^(256 − cost) when read as a 256-bit big-endian number |
+| its value | how many leading zero bits that SHA-256 has |
+
+A stamp is found by trying random 32 bytes until one is good. It goes in the
+payload as its fifth element (§5.1), and is in neither the hash nor the
+signature (§5.2). "At least `cost` leading zero bits" is the same rule, except
+for the one number 2^(256 − cost) itself.
+
+The web client makes no message stamps, and asks for none. A recipient whose
+announce asks a cost, and which enforces it, drops the web client's messages.
+A stock recipient does so after it has proved the packet, and stock LXMF does
+not enforce stamps unless it is set to.
+
+*Vector: `message_stamped`* (cost 8; the workblock's SHA-256 is given).
+
+### 8.2 Tickets
+
+A ticket lets a sender skip the work. A recipient can give its correspondent
+a ticket in a message's field `0c`: a msgpack array of two, the time it
+expires (whole seconds), then the ticket (16 random bytes). The correspondent
+can then stamp its messages to that recipient with the first 16 bytes of the
+SHA-256 of the ticket then the message hash, in place of a proof of work.
+Stock LXMF gives tickets that last 21 days.
+
+The web client **remembers** the ticket of a validated message (§5.4) that the
+filter keeps, when the ticket has that form and has not expired. It keeps one
+per source, the newest in place of the one before, across reloads until it
+expires. It makes no ticket stamps yet. Pinned by `lxmf_tickets.test.mjs`.
+
+The web client also puts something else in field `0c`: see §9.
+
+*Vectors: `message_with_ticket`, `message_ticket_stamped`.*
+
+### 8.3 Propagation stamps
+
+A propagation node can ask a stamp of every message uploaded to it (§4.2),
+and stock nodes do.
+
+- The material is the message's transient id (§6.3). The workblock has 1,000
+  rounds, and the rule of §8.1 decides.
+- The stamp goes after the LXMF data in the upload's entry (§6.3). The node
+  takes it off before it hands the message on (§7.5).
+- A stock node takes a stamp worth at least its cost less its flexibility.
+
+**Our rule** (RFed's standard, `RFed.md` §8): the web client stamps at the
+node's announced cost less its flexibility, the least the node takes. A
+flexibility it does not know counts as none. Until it has the node's announce
+it stamps at 16. At 0 any 32 bytes will do, and it sends 32 zero bytes.
+Stock LXMF clients stamp at the full announced cost. Pinned by
+`propagation_stamp_cost.test.mjs`.
+
+*Vector: `message_propagated`* (cost 8, its stamp and the stamp's value).
+
+## 9. Fields
+
+The fields the web client reads and writes:
+
+| Field | Value | Whose |
+|---|---|---|
+| `05` file attachments | an array of `[name (str), data (bin)]` | LXMF's |
+| `06` image | `[type (str, such as "webp"), data (bin)]` | LXMF's |
+| `07` audio | `[mode (int), data (bin)]` | LXMF's; read, never sent |
+| `0c` ticket | LXMF's `[expires, ticket]` (§8.2), or the web client's own delivery-notification ticket (below) | both |
+| `40` reaction | a map: `00` the hash of the message reacted to (bin, 32 bytes), `01` the reaction (bin of UTF-8) | LXMF's |
+| `d1` Retichat's field | a map with small integer keys. Key `0` is the Message Display Name (bin of UTF-8); the other keys are Retichat's own (Groups, reactions). A `d1` that is not a map is ignored, and so are keys not known. | ours: LXMF-rust `DISPLAY_NAMES.md` §2.1 and §10 |
+| `fb`, `fc`, `fd` | a custom type (str), its data, its metadata | LXMF's slots; the web client uses them for RFed's Distro messages (types `rfed.distro.…`, RFed SPEC §17.9 and §17.11) |
+
+**Our rule: the delivery-notification ticket.** Every message the web client
+sends to a contact carries its own ticket in field `0c`: 8 random bytes,
+written as 16 lower-case hex characters, a str (`b0`, then the 16
+characters). The message's propagated copy
+carries the same one. A recipient that understands it answers with a delivery
+notification, a message with these three marks:
+- no content;
+- no attachment (no field `05`, `06` or `07`);
+- field `0c` carrying the ticket back, as that str or as the 8 bytes in bin.
+
+A received message with all three marks is a notification, and is never shown
+or stored as a message. When its ticket is one the web client is waiting on,
+the message that carried it is marked delivered; that is how a propagated
+message gets marked. A message that carries an attachment is always a
+message, never a notification. LXMF's own `[expires, ticket]` is never looked
+up as one of these tickets. The web client sends no notifications itself.
+
+*Vectors: `message_with_fields` (attachments, an image, `d1`, and the
+delivery-notification ticket), `message_reaction`.*
+
+## 10. What is stored, and for how long
+
+| What | For how long |
+|---|---|
+| the hashes of the messages seen (§7.4) | the newest 2,000, across reloads |
+| the transient ids of the propagated messages taken (§7.5) | the newest 2,000, across reloads |
+| the tickets remembered (§8.2) | one per source, across reloads, until each expires |
+| the propagation node's stamp cost and flexibility (§4.2) | across reloads, replaced by each announce of the node |
+| the identity, its ratchets, and others' ratchets | as R§11 says |
+
+## 11. The vectors
+
+`vectors/lxmf_vectors.json` is made by `vectors/make_lxmf_vectors.py` from
+stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
+`pins` names the sections it pins.
+
+| Vector | Pins |
+|---|---|
+| `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
+| `delivery_announce_data` | §4.1 |
+| `propagation_announce_data` | §4.2 |
+| `message_opportunistic` | §5, §6.1 |
+| `message_opportunistic_largest` | §5.3, §6.1 |
+| `message_direct_packet`, `message_direct_resource` | §5.3, §6.2 |
+| `message_with_fields` | §5.1, §9 |
+| `message_reaction` | §9 |
+| `message_with_ticket` | §8.2 |
+| `message_stamped` | §5.2, §8.1 |
+| `message_ticket_stamped` | §8.2 |
+| `message_propagated` | §6.3, §7.3, §8.3 |
+| `propagation_get` | §7.5 |
+
+The vectors include private keys, so that every value can be worked out
+again. They are test keys, made for this file and nothing else.
+
+To make the file again, or to check that stock LXMF still makes the same
+bytes and that the rules above still hold, run from the repository root:
+
+```
+.venv/bin/python -I vectors/make_lxmf_vectors.py
+.venv/bin/python -I vectors/make_lxmf_vectors.py --check
+```
+
+Here `.venv` is a Python environment with stock RNS 1.5.2, LXMF 1.1.1,
+`cryptography` and `msgpack` installed.
