@@ -33,7 +33,7 @@ import {
     DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, reactionField, transientIdOf, openLxmfData,
     readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
-import { addressHexOf, addressOf, destinationHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
+import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
 import {
     messageRecord, groupInfoOf, routingFieldsOf, distroTransferKey, distroSentCopy, distroControlType,
     DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, attachmentsOf, carriesAttachment, setAttachmentFields, outgoingImage,
@@ -342,9 +342,9 @@ const RFED_PENDING_TIMEOUT_MS = 45 * 60 * 1000;
 
 /** Reference request timeout for a link, in ms. `rtt` is measured at
  *  establishment; before that is known, fall back to the grace term alone. */
-function rfedRequestTimeoutMs(link) {
-    const rttMs = Number(link?.rtt) || 0;
-    return rttMs * TRAFFIC_TIMEOUT_FACTOR + RESPONSE_MAX_GRACE_MS * 1.125;
+/** A link's measured round trip, in ms (lib/reticulum keeps it in seconds). */
+function rttMs(link) {
+    return Math.round((Number(link?.rtt) || 0) * 1000);
 }
 async function loadConfig() {
     const cfg = { ...DEFAULT_CONFIG };
@@ -2654,6 +2654,9 @@ const RnsClient = {
     // backup, counted from the last answer of home `sinceFrom`. A link not in
     // it says [true, nil].
     _rfedOpenings: new WeakMap(),
+    // The links to the home node, whose answers and pushes are this device
+    // hearing from home (_heardHomeOn, _heardOn).
+    _homeLinks: new WeakSet(),
     // The links of their own open now (_rfedVisit), closed by disconnect().
     _rfedVisits: new Set(),
     // The nodes that refused a silent hello `no_backup` in this connection
@@ -3456,6 +3459,7 @@ const RnsClient = {
         // The keys LXMF signatures are checked against (lxmfKeysToRemember),
         // with the ratchets kept for them (PeerRatchets).
         await this._rememberLxmfKeys();
+        await this._knowRfedNodes();
         if (this._endpoint !== endpoint) return; // disconnected meanwhile
 
         // LXMF: lib/lxmf's client, with the Announce Display Name its
@@ -4580,14 +4584,6 @@ const RnsClient = {
                         pending.resource.cancel("its first advertisement never left the device");
                     }
                 } else if (!pending.resourceAdvert) this._distroUploads.lost(pending.distroUpload, `its packet was lost (${reason})`);
-                continue;
-            }
-            if (pending?.channelPost) {
-                // A channel post's publish request went down with the
-                // exchange: it fails now, and rfed's answer or echo, should
-                // rfed have taken the batch after all, still makes it "sent"
-                // (lib/channel_publish.js).
-                this._channelPublishes.failed(pending.channelPost, `its packet was lost (${reason})`);
                 continue;
             }
             // A DM's or a reaction's packet is lib/lxmf's: it reports the
@@ -7403,14 +7399,35 @@ const RnsClient = {
         if (!pubKeyHex || pubKeyHex.length !== 128) {
             throw new Error("RFed node identity is not known yet");
         }
-        const identity = Identity.fromPublicKey(Buffer.from(pubKeyHex, "hex"));
-        if (identity.hash.toString("hex") !== node) {
+        const publicKey = fromHex(pubKeyHex);
+        const nodeHash = identityHash(publicKey);
+        if (toHex(nodeHash) !== node) {
             throw new Error("RFed node public key does not match configured identity hash");
         }
-        return this._endpoint.registerDestination(
-            identity, Destination.OUT, Destination.SINGLE,
-            "rfed", Rfed.LINK_ASPECT
-        );
+        const known = this._endpoint.known(destinationHash(["rfed", Rfed.LINK_ASPECT], nodeHash));
+        if (!known) throw new Error("the RFed node's key has not reached the endpoint yet");
+        return known;
+    },
+
+    /** Gives the endpoint the keys kept for the RFed nodes this device uses
+     *  (home's, and the backup's: _rfedKeyOf), so a link can open to one
+     *  before its next announce. An announce gives the endpoint the key
+     *  itself. */
+    async _knowRfedNodes() {
+        for (const node of [this._cfg?.rfedNodeHash, this._backupNode()].filter(Boolean)) {
+            const pubKeyHex = this._rfedKeyOf(node);
+            if (!pubKeyHex || pubKeyHex.length !== 128) continue;
+            try {
+                await this._endpoint?.remember({ publicKey: fromHex(pubKeyHex), name: "rfed.link" });
+            } catch (e) {
+                console.warn(`[retichat] The kept key of the RFed node ${node.slice(0,8)} was not taken: ${e.message}`);
+            }
+        }
+    },
+
+    /** A path request (lib/reticulum) for `hex`, an address; its failure said. */
+    _requestPath(hex, what = hex.slice(0, 12)) {
+        this._endpoint?.requestPath(fromHex(hex)).catch((e) => console.warn(`[retichat] Path request for ${what} failed: ${e.message}`));
     },
 
     /** The public key (hex) of the RFed node `node`, from its announce
@@ -7467,7 +7484,7 @@ const RnsClient = {
         // another node this device's propagation node: LXMF's terms there
         // are what a Distro Sync is stamped at (§5.5).
         const link = Rfed.linkAddress(this._cfg.rfedNodeHash);
-        this._endpoint.transport.requestPath(link);
+        this._requestPath(link, "rfed.link");
         console.log(`[retichat] Path request sent for rfed.link ${link.slice(0,12)}...`);
         // The backup node's rfed.link too (§7.3): its announce brings its key
         // and says it is of version 3 and takes backups, for the links to it
@@ -7476,7 +7493,7 @@ const RnsClient = {
         const backup = this._backupNode();
         if (backup) {
             const backupLink = Rfed.linkAddress(backup);
-            this._endpoint.transport.requestPath(backupLink);
+            this._requestPath(backupLink, "the backup's rfed.link");
             console.log(`[retichat] Path request sent for the backup node's rfed.link ${backupLink.slice(0,12)}...`);
         }
         const propagation = Rfed.propagationAddress(this._rfedNodeInUse());
@@ -7486,12 +7503,8 @@ const RnsClient = {
     _requestPropagationPath() {
         if (this._propagationPathRequested || !this._cfg.propagationNodeHash) return;
         this._propagationPathRequested = true;
-        try {
-            this._endpoint.transport.requestPath(this._cfg.propagationNodeHash);
-            console.log(`[retichat] Path request sent for propagation node ${this._cfg.propagationNodeHash.slice(0,12)}...`);
-        } catch(e) {
-            console.warn("[retichat] Path request for propagation node failed:", e.message);
-        }
+        this._requestPath(this._cfg.propagationNodeHash, "the propagation node");
+        console.log(`[retichat] Path request sent for propagation node ${this._cfg.propagationNodeHash.slice(0,12)}...`);
     },
 
     /**
@@ -7695,8 +7708,16 @@ const RnsClient = {
             return this._waitForRfedService([key]).then(() => this._ensureRfedLink());
         }
 
-        const destination = this._getRfedDest();
-        const link = new Link();
+        let destination;
+        try {
+            destination = this._getRfedDest();
+        } catch (e) {
+            return Promise.reject(e);
+        }
+        // A request Resource from the node (a push over the link MDU) is
+        // taken by the link; it is bounded before the link exists: one over
+        // RFED_LINK_MAX_REQUEST_SIZE is refused at its advertisement.
+        const link = this._endpoint.openLink(destination.hash, { resources: "all", maxRequestSize: RFED_LINK_MAX_REQUEST_SIZE });
         // Its hello, and what its outcome means for the backup (RFed.md §7.3).
         const opening = this._rfedOpening(link);
         const startedAt = Date.now();
@@ -7707,19 +7728,17 @@ const RnsClient = {
         let said = null;
         this._rfedLinkState.set(key, RFED_LINK_ESTABLISHING);
         const promise = new Promise((resolve, reject) => {
-            link.on("established", () => {
+            link.on("up", () => {
                 if (established) return;
                 established = true;
                 // An established link is never rejected for being slow. The
-                // deadline that matters is Link.establishmentTimeout (the RNS
-                // reference, per hop); if that expires the link closes itself
-                // and the close handler below rejects. Closing a link that just
-                // came up only guarantees the next attempt starts from scratch.
-                console.log(`[retichat] RFed ${key} link established after ${Date.now() - startedAt}ms (rtt=${link.rtt}ms): identify, then hello`);
-                link.identify(IdMgr.id);
+                // deadline that matters is the link's own establishment wait
+                // (RETICULUM_BEHAVIOUR.md §8.2, per hop); if that expires the
+                // link closes itself and the close handler below rejects.
+                console.log(`[retichat] RFed ${key} link established after ${Date.now() - startedAt}ms (rtt=${rttMs(link)}ms): identify, then hello`);
                 // §3.1 item 4: Reticulum takes in the identify before the
                 // request sent behind it, so the hello finds the caller known.
-                this._sayHello(link).then((hello) => {
+                link.identify(IdMgr.id).then(() => this._sayHello(link)).then((hello) => {
                     if (link.state !== LinkState.ACTIVE) return;
                     if (!hello.ok) {
                         console.warn(`[retichat] RFed ${key} link: the hello was not accepted (${Rfed.describe(hello)}) — the link is closed; the next event opens the next`);
@@ -7737,29 +7756,21 @@ const RnsClient = {
                     this._onRfedLinkEstablished(key, link, hello);
                 });
             });
-            // A request Resource from the node (a push over the link MDU) is
-            // taken by the link; it is bounded before the link exists: one
-            // over RFED_LINK_MAX_REQUEST_SIZE is refused at its
-            // advertisement (RNS Destination.max_request_size).
-            link.resources = "all";
-            link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
             // The node's pushes arrive as REQUESTS on the device's link
             // (§3.4): /channel/delivery and /lxmf/delivery. The answer is
             // the node's proof of delivery, so it says what actually
             // happened (_onRfedLinkPush).
-            link.on("request", ({requestId, path, data}) => {
-                this._onRfedLinkPush(link, requestId, path, data);
-            });
+            this._servePushes(link);
             // A STALE link that hears from the node again is ACTIVE without
-            // being established again (Link.onPacket): the link that carries
-            // what the distro is owed has come up (James, 2026-10-03, of the
-            // propagation link that carried it before; _sendDistroOutbox).
-            link.on("recovered", () => {
+            // being established again (RETICULUM_BEHAVIOUR.md §8.7): the link
+            // that carries what the distro is owed has come up (James,
+            // 2026-10-03; _sendDistroOutbox).
+            link.on("active", () => {
                 if (this._rfedCarrier() !== link) return;
                 console.log(`[retichat] RFed ${key} link recovered from STALE`);
                 this._sendDistroOutbox(link, "recovered");
             });
-            link.on("close", () => {
+            link.on("closed", () => {
                 // The janitor, mirroring LXMRouter.jobs(): a CLOSED link is
                 // cleared so the next attempt starts from scratch, and the
                 // outcome is recorded as a state rather than vanishing.
@@ -7804,7 +7815,6 @@ const RnsClient = {
         // The attempt's link, for a switch of the node in use while it is
         // still coming up (_rfedRetarget).
         promise.link = link;
-        link.establish(destination);
         return promise;
     },
 
@@ -7825,14 +7835,10 @@ const RnsClient = {
         // Counted now, as the hello goes: the backup queues what arrived no
         // earlier than `since` seconds before it (§7.2).
         const since = opening?.sinceFrom ? this._backup.since(opening.sinceFrom) : null;
-        let requestId;
         try {
-            requestId = link.sendRequestPacked(Rfed.PATH.HELLO, Rfed.hello(active, since), { timeoutMs: rfedRequestTimeoutMs(link) });
-        } catch (e) {
-            return Rfed.unanswered(e.message);
-        }
-        try {
-            return Rfed.readHello(await link.responseFor(requestId));
+            const { data } = await link.request(Rfed.PATH.HELLO, msgpack.raw(Rfed.hello(active, since))).response;
+            this._heardOn(link);
+            return Rfed.readHello(data);
         } catch (e) {
             return Rfed.unanswered(e.message);
         }
@@ -8061,13 +8067,13 @@ const RnsClient = {
      */
     _onRfedLinkClosed(key, link) {
         const reason = link.closeReason;
-        const hex = link.hash?.toString("hex").slice(0, 12) ?? "?";
-        if (reason === Link.TIMEOUT) {
+        const hex = link.idHex?.slice(0, 12) ?? "?";
+        if (reason?.code === "timeout") {
             // Keepalives should keep an idle link up; a TIMEOUT close is
             // the defect of 2026-09-29, which the re-open must not hide.
             console.error(`[retichat] RFed ${key} link ${hex} timed out (keepalive)`);
         }
-        if (reason !== Link.TIMEOUT && reason !== Link.DESTINATION_CLOSED) {
+        if (!reason || reason.byThisEnd) {
             // Ours: disconnect() (another tab took over), a hello the node
             // did not accept, or a request refused no_identity or no_hello.
             // Re-armed only by a new explicit event.
@@ -8168,40 +8174,46 @@ const RnsClient = {
      *     address (_onPropagatedPush, answered once the older ratchets
      *     were tried, when they had to be); one for neither is not kept.
      */
-    _onRfedLinkPush(link, requestId, pathHash, data) {
-        if (!requestId || !Buffer.isBuffer(pathHash)) {
-            console.warn(`[retichat] rfed.link push with no request id or a non-binary path (${typeof pathHash}) — ignored`);
-            return;
+    /** Answers the node's two pushes on `link` (RFed.md §3.4): each request
+     *  to /channel/delivery or /lxmf/delivery is _onRfedLinkPush's. */
+    _servePushes(link) {
+        for (const path of [Rfed.PATH.CHANNEL_DELIVERY, Rfed.PATH.LXMF_DELIVERY]) {
+            link.handle(path, (request) => this._onRfedLinkPush(link, path, request.data))
+                .catch((e) => console.warn(`[retichat] rfed.link: ${path} could not be served: ${e.message}`));
         }
-        const path = Rfed.pushPath(pathHash);
-        console.log(`[retichat] rfed.link push ${path ?? `of path ${pathHash.toString("hex").slice(0, 12)}`} bytes=${data?.length ?? "?"}`);
-        const answer = Rfed.answerPush(path, data, (pushed, item) => {
+    },
+
+    /** A push from the node on `link` (RFed.md §3.4): its answer, the node's
+     *  proof of delivery, says what actually happened (lib/rfed.js
+     *  answerPush). */
+    _onRfedLinkPush(link, path, data) {
+        this._heardOn(link);
+        console.log(`[retichat] rfed.link push ${path} bytes=${data?.length ?? "?"}`);
+        const answer = Rfed.answerPush(path, data, async (pushed, item) => {
             if (pushed === Rfed.PATH.CHANNEL_DELIVERY) {
                 const { channel, post } = Rfed.readChannelDelivery(item);
-                return this._handleChannelPacket(Buffer.concat([channel, post])) === true;
+                return (await this._handleChannelPacket(Buffer.concat([channel, post]))) === true;
             }
             const message = Rfed.readLxmfDelivery(item);
             const destHex = message.subarray(0, 16).toString("hex");
-            const ownHex = this._lxmf?.destination?.hash?.toString("hex");
             if (DistroManager.has && destHex === DistroManager.lxmfDeliveryHash) {
                 Harness.event("distro-link-push", { bytes: message.length });
-                return this._handleDistroBlob(message.subarray(0, 16), message) === true;
+                return (await this._handleDistroBlob(message.subarray(0, 16), message)) === true;
             }
-            if (ownHex && destHex === ownHex) {
+            if (this._lxmf && destHex === this._lxmf.addressHex) {
                 Harness.event("propagated-link-push", { bytes: message.length });
-                return this._onPropagatedPush(message);
+                // lib/lxmf takes it as a fetched message, and holds it so the
+                // next /get purges it unread (LXMF_BEHAVIOUR.md §7.5).
+                const [held] = await this._lxmf.answerPush(message);
+                return held === true;
             }
             console.log(`[retichat] rfed.link /lxmf/delivery for ${destHex.slice(0, 12)}, neither this device's address nor its distro's — not kept`);
             return false;
         });
         if (answer === Rfed.PUSH_INVALID) {
-            console.warn(`[retichat] rfed.link push ${path ?? "of a path no push has"} not in the standard's form — answered invalid`);
+            console.warn(`[retichat] rfed.link push ${path} not in the standard's form — answered invalid`);
         }
-        if (answer instanceof Promise) {
-            answer.then((a) => link.sendResponse(requestId, a));
-        } else {
-            link.sendResponse(requestId, answer);
-        }
+        return answer;
     },
 
     /** True once the node has announced `rfed.link` as a node of version 3. */
@@ -8221,21 +8233,18 @@ const RnsClient = {
     async _rfedRequest(path, packedValue) {
         const link = await this._rfedLinkFor(path);
         const startedAt = Date.now();
-        // Scaled from the link's measured RTT, per RNS/Link.py:509. The
-        // link's request receipt owns the timer (RNS/Link.py RequestReceipt):
-        // it runs until the response starts to arrive, and stops while a
-        // response Resource transfers (a /distro/pull page of photos takes
-        // far longer than the budget); a failed transfer or a closed link
-        // fails the request at once. Before 2026-09-30 a flat timer here kept
-        // running through the transfer and threw the page away.
-        const timeoutMs = rfedRequestTimeoutMs(link);
-        const requestId = link.sendRequestPacked(path, packedValue, { timeoutMs });
+        // The request's own wait (RETICULUM_BEHAVIOUR.md §9.3: six round
+        // trips and 11.25 s for the response to begin): it stops once a
+        // response Resource starts to come (a /distro/pull page of photos
+        // takes far longer), and a failed transfer or a closed link fails
+        // the request at once.
         try {
-            const data = await link.responseFor(requestId);
-            console.log(`[retichat] ${path} answered in ${Date.now() - startedAt}ms (budget ${Math.round(timeoutMs)}ms)`);
+            const { data } = await link.request(path, msgpack.raw(packedValue)).response;
+            this._heardOn(link);
+            console.log(`[retichat] ${path} answered in ${Date.now() - startedAt}ms`);
             return data;
         } catch (e) {
-            throw new Error(`${path}: ${e.message} (rtt=${link.rtt}ms)`);
+            throw new Error(`${path}: ${e.message} (rtt=${rttMs(link)}ms)`);
         }
     },
 
@@ -8302,9 +8311,9 @@ const RnsClient = {
     /** Check if an announce is from our configured RFed node and store its pub key. */
     _catchRfedNodeAnnounce(event) {
         if (!event.announce.identity || !this._cfg.rfedNodeHash) return;
-        const idHash = event.announce.identity.hash?.toString("hex") ?? "";
+        const idHash = event.announce.identity.hashHex ?? "";
         if (idHash !== this._cfg.rfedNodeHash) return;
-        const pk = event.announce.identity.getPublicKey()?.toString("hex") ?? "";
+        const pk = toHex(event.announce.publicKey);
         if (pk && pk !== this._cfg.rfedNodePubKey) {
             this._cfg.rfedNodePubKey = pk;
             sSet("rfedNodePubKey", pk);
@@ -8601,10 +8610,13 @@ const RnsClient = {
      *  this device hearing from home (the plan's §7): the time the `since`
      *  of a switch over counts from (BackupState.heardHome). */
     _heardHomeOn(link) {
-        const home = this._cfg.rfedNodeHash;
-        const heard = () => this._backup.heardHome(home);
-        link.on("response", heard);
-        link.on("request", heard);
+        this._homeLinks.add(link);
+    },
+
+    /** An answer or a push came on `link`: this device heard from home when
+     *  it is a link to home (_heardHomeOn). */
+    _heardOn(link) {
+        if (this._homeLinks.has(link)) this._backup.heardHome(this._cfg.rfedNodeHash);
     },
 
     /** The backup `node` accepted the held link's active hello (RFed.md
@@ -9116,26 +9128,20 @@ const RnsClient = {
             console.warn(`[retichat] 🛟 No link to the RFed node ${node.slice(0,8)} (${why}): ${e.message}`);
             return { up: false, hello: Rfed.unanswered(e.message), result: null };
         }
-        const link = new Link();
-        link.resources = "all";
-        link.maxRequestSize = RFED_LINK_MAX_REQUEST_SIZE;
-        link.on("request", ({ requestId, path, data }) => this._onRfedLinkPush(link, requestId, path, data));
+        const link = this._endpoint.openLink(destination.hash, { resources: "all", maxRequestSize: RFED_LINK_MAX_REQUEST_SIZE });
+        this._servePushes(link);
         this._rfedOpenings.set(link, { node, active, sinceFrom: null });
         if (node === this._cfg?.rfedNodeHash) this._heardHomeOn(link);
         this._rfedVisits.add(link);
         const startedAt = Date.now();
-        const came = new Promise((resolve) => {
-            link.on("established", () => resolve(true));
-            link.on("close", () => resolve(false));
-        });
-        link.establish(destination);
+        const came = link.established.then(() => true, () => false);
         if (!(await came)) {
             this._rfedVisits.delete(link);
             console.log(`[retichat] 🛟 The link to the RFed node ${node.slice(0,8)} (${why}) did not come up`);
             return { up: false, hello: Rfed.unanswered("the link did not come up"), result: null };
         }
         console.log(`[retichat] 🛟 Linked to the RFed node ${node.slice(0,8)} after ${Date.now() - startedAt}ms (${why}): identify, then ${sayHello ? `a ${active ? "active" : "silent"} hello` : "/forget in place of a hello"}`);
-        link.identify(IdMgr.id);
+        await link.identify(IdMgr.id);
         let answer = null;
         let result = null;
         try {
@@ -9156,8 +9162,9 @@ const RnsClient = {
      *  Never rejects: no answer reads as unanswered. */
     async _rfedOn(link, path, packedValue, read = Rfed.readAccepted) {
         try {
-            const requestId = link.sendRequestPacked(path, packedValue, { timeoutMs: rfedRequestTimeoutMs(link) });
-            return read(await link.responseFor(requestId));
+            const { data } = await link.request(path, msgpack.raw(packedValue)).response;
+            this._heardOn(link);
+            return read(data);
         } catch (e) {
             return Rfed.unanswered(e.message);
         }
@@ -9203,7 +9210,7 @@ const RnsClient = {
                     console.warn(`[retichat] 📡 channel PULL of #${ch.channelName} at ${at} not answered with a page (${Rfed.describe(page)})`);
                     break;
                 }
-                for (const post of page.items) this._handleChannelPacket(Buffer.concat([channelBytes, post]));
+                for (const post of page.items) await this._handleChannelPacket(Buffer.concat([channelBytes, post]));
                 items += page.items.length;
                 more = page.more && page.items.length > 0;
             }
@@ -9231,7 +9238,7 @@ const RnsClient = {
      * `[true]` only for a true. Until 2026-09-22 every push was acknowledged,
      * including ones dropped for an unknown channel or a bad signature.
      */
-    _handleChannelPacket(packetData) {
+    async _handleChannelPacket(packetData) {
         try {
             const data = Buffer.from(packetData || []);
             if (!data || data.length < 16 + 32) return false;
@@ -9249,7 +9256,7 @@ const RnsClient = {
             // bind to its claimed source, or whose signature fails, is
             // rejected there (DISPLAY_NAMES.md §2.3), before any key below
             // is remembered.
-            const result = channelLxmUnpack(ch.channelName, data);
+            const result = await channelLxmUnpack(ch.channelName, data);
             if (!result || result.refused) {
                 // A post refused whole (its payload repeats a key, RFed SPEC
                 // §17.14) was said where it was refused, once.
@@ -9394,7 +9401,7 @@ const RnsClient = {
      * announce's (§2, _rfedPostCost).
      */
     async _subscribeChannel(channelName, rfedNodeHash) {
-        const chHash = channelIdentity(channelName).hash;
+        const chHash = await channelHash(channelName);
         const read = await this._rfedAsk(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(chHash, false));
         if (!read.ok) throw new Error(`RFed did not subscribe this device to #${channelName} (${Rfed.describe(read)})`);
         console.log(`[retichat] 📡 Subscribed to #${channelName}`);
@@ -9421,7 +9428,7 @@ const RnsClient = {
     /** `/channel/unsubscribe channel` (RFed.md §4.1), answered `[true]`,
      *  also when there was nothing to end. */
     async _unsubscribeChannel(channelName, rfedNodeHash) {
-        const chHash = channelIdentity(channelName).hash;
+        const chHash = await channelHash(channelName);
         const read = await this._rfedAsk(Rfed.PATH.CHANNEL_UNSUBSCRIBE, Rfed.channelUnsubscribe(chHash));
         if (!read.ok) throw new Error(`RFed did not unsubscribe this device from #${channelName} (${Rfed.describe(read)})`);
         console.log(`[retichat] 📡 Unsubscribed from #${channelName}`);
@@ -10191,7 +10198,7 @@ const RnsClient = {
                 throw new Error(`channel pull: ${Rfed.describe(page)}`);
             }
             for (const post of page.items) {
-                this._handleChannelPacket(Buffer.concat([channelBytes, post]));
+                await this._handleChannelPacket(Buffer.concat([channelBytes, post]));
             }
             this._rfedPullState.set(key, {inFlight: false, morePending: page.more, gen: this._rfedLinkGeneration, got: page.items.length});
             if (page.more) console.log(`[retichat] 📡 More is queued for #${channelName} — "Load earlier messages" pulls the next page`);
@@ -10335,7 +10342,7 @@ const RnsClient = {
         // Decided once, here: the record, the echo key, the packing and the
         // name state all take this one.
         const poster = this.sendingIdentity();
-        const posterHash = Destination.hash(poster.identity, "lxmf", "delivery").toString("hex");
+        const posterHash = addressHexOf(poster.identity.publicKey, "lxmf.delivery");
         // The post's identity is (source, timestamp) (Channel.md
         // "Deduplication"): its record keeps the timestamp it is packed
         // with, so rfed's echo of it, live or pulled after a reload, is
@@ -10384,7 +10391,7 @@ const RnsClient = {
             // have never had a name from a distro this device just took up.
             const nameDecidedAt = Date.now();
             const postName = ChannelPostNamesStore.decide(channelName, posterHash, OwnNames.channel, nameDecidedAt);
-            const { wire, tsMs } = channelLxmPack(channelName, poster.identity, content, postName, postedAt);
+            const { wire, tsMs } = await channelLxmPack(channelName, poster.identity, content, postName, postedAt);
 
             // RFed.md §4.2: `/channel/publish [channel, post, stamp or nil]`,
             // the channel being the wire form's first 16 bytes and the post
@@ -10415,10 +10422,8 @@ const RnsClient = {
             // definite failure, rfed's refusal, or last the request's own
             // budget, "failed" (lib/channel_publish.js). Tracked before the
             // publish can go, so no echo outruns it.
-            let lostKey = null;
             post = this._channelPublishes.track(echoKey, {
                 sent: ({ via, late }) => {
-                    if (lostKey) this._pendingPacketHashes.delete(lostKey);
                     // RFed has the post, so what it carried is recorded for
                     // the channel rule (§4.2).
                     ChannelPostNamesStore.recordIncluded(channelName, posterHash, postName, nameDecidedAt);
@@ -10428,50 +10433,32 @@ const RnsClient = {
                         + (late ? "; it had been shown failed" : ""));
                 },
                 failed: (why) => {
-                    if (lostKey) this._pendingPacketHashes.delete(lostKey);
                     this._setChannelPostStatus(channelName, outMsg.id, "failed");
                     console.warn(`[retichat] 📡 Channel post to #${channelName} failed: ${why}`);
                 },
             });
             const tracked = post;
-            const requestId = link.sendRequestPacked(CHANNEL_PUBLISH_PATH, publish, {
-                timeoutMs: rfedRequestTimeoutMs(link),
-                // rfed holds it: the packet went, or the request Resource
-                // was proved. The §1 clock starts.
-                onDelivered: () => this._channelPublishes.left(tracked),
-                // That clock is this request's §1 watch: the link keeps none
-                // of its own for it (one line per silence).
-                responseWatch: false,
-                // A lost packet fails the post here (_onPacketsLost), and
-                // the request waits on for rfed's answer, which outranks
-                // that failure should rfed have taken the batch: the link
-                // must not fail it on the same report.
-                keepWhenLost: true,
-            });
-            // A request that fits one packet is that packet, and its id is
-            // the packet's hash: an exchange that loses it fails the post now
-            // (_onPacketsLost). A request is answered, never proved (RNS/Link.py).
-            // A request Resource's packets are never reported here; its own
-            // events decide it.
-            lostKey = requestId.toString("hex");
-            if (post.status === "sending") {
-                this._pendingPacketHashes.set(lostKey, {
-                    contactHash: channelName,
-                    messageId: outMsg.id,
-                    channelPost: tracked,
-                    onProof: () => {},
-                });
-            }
-            link.responseFor(requestId).then(
-                (response) => {
+            // On rfed.link; its §1 watch is lib/channel_publish.js's, which
+            // starts when rfed holds the post: the packet handed on, or the
+            // request Resource proved ("delivered"). The link keeps no watch
+            // of its own for it (one line per silence).
+            const request = link.request(CHANNEL_PUBLISH_PATH, msgpack.raw(publish), { watch: false });
+            request.once("delivered", () => this._channelPublishes.left(tracked));
+            request.response.then(
+                ({ data }) => {
+                    this._heardOn(link);
                     // §4.2: a device refused `stamp_invalid` asks the network
                     // for the node's announce before it stamps another post:
                     // the cost may have changed.
-                    const read = Rfed.readAccepted(response);
+                    const read = Rfed.readAccepted(data);
                     if (Rfed.isRefused(read, Rfed.REASON.STAMP_INVALID)) this._askRfedAnnounce("a post refused stamp_invalid");
                     else this._rfedRefusalClosesLink(read, CHANNEL_PUBLISH_PATH);
-                    this._channelPublishes.answered(tracked, response);
+                    this._channelPublishes.answered(tracked, data);
                 },
+                // Lost with the exchange's batch, the link closed, or no
+                // answer: the post fails now. rfed's echo of the post, should
+                // rfed have taken it after all, still makes it "sent"
+                // (lib/channel_publish.js).
                 (e) => this._channelPublishes.unanswered(tracked, e.message),
             );
             await post.outcome;

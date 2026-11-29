@@ -1,4 +1,4 @@
 lib/reticulum/ and lib/post/ are copies of Reticulum-post's js/reticulum/ and
-js/post/ at commit b3581928605ccba7e03595a6e0753404427a3de6 (branch browser-js), made by
+js/post/ at commit aadc086d638772abb291d140d94a62fdeb648ea4 (branch browser-js), made by
 lxmf-tests/refresh-reticulum.sh. They are MIT, under Reticulum-post's notice
 (Copyright (c) 2026 James LaFarge). Change them there, then refresh.
