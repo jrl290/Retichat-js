@@ -22,7 +22,16 @@ beyond our own five files there, nor the tests at the root.
 3. **RFed**: the RFed link, pushes, notify, backup, Channels.
 4. **Distros and Groups.**
 5. **Removal**: `lib/rns`, `lib/shims` and their libraries in the import
-   map; then a run on the private test network.
+   map (the map now holds only `buffer`); the old root tests ported or
+   dropped by fresh-context sessions under the same read rules
+   (`OLD_TESTS_BRIEF.md`, `OLD_TESTS.md`); then a run on the private test
+   network.
+
+Browser runs so far (the real app in Chromium, against a local PHP node,
+stock `rnsd` with PostInterface, a stock LXMF peer and `lxmd`): direct
+messages each way, propagated messages, and Groups between two web clients
+on two origins (invite, accept, the creator's status, posts each way, and a
+post to a member who was away, fetched from `lxmd` when it came back).
 
 ## Read for the switch
 
@@ -52,6 +61,23 @@ beyond our own five files there, nor the tests at the root.
 - `lib/lxmf` reads a message's fields keyed as the phones key them (the old
   client's rule; LXMF question L13), and cleans an announced name with
   `display_name.js` (LXMF question L9, narrowed).
+- The own ratchets stay in stock RNS's ratchet file form in storage
+  (`{signature, ratchets}`, as before the switch), and are handed to
+  `lib/reticulum` in its own form (`{keys, signature}`): `lib/ratchet_store.js`,
+  tested against a file stock RNS 1.5.2 wrote. Without it every existing user
+  would have lost their ratchets at the switch.
+- Received messages, and Distro blobs, are handled one at a time in the
+  order they came, as the synchronous handlers took them; a PULL page's
+  blobs are each handled before the next.
+- On the Distro path a delivery notification is what `LXMF_BEHAVIOUR.md` §9
+  says one is, as on the direct path: no content, no attachment, and the web
+  client's own ticket. A message with no content and only LXMF's own
+  `[expires, ticket]` is now a message there, not a dropped notification.
+- An answer to a path request no longer counts as a Group member announcing
+  again, so it never closes the link a Group message is on (found in the
+  browser run: a member's accept failed "closed by this end"). A real
+  announce still closes the held link, as before; that link is now
+  `lib/lxmf`'s, which direct messages share.
 
 ## Questions
 
