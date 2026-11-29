@@ -556,3 +556,16 @@ test('a delivery announce: the name as the web client reads it, and as stock doe
   await medium.settle();
   assert.deepEqual(peers.map((p) => [p.hashHex, p.displayName, p.stockDisplayName, p.distro]), [[a.client.addressHex, 'Alice', 'Alice', false]]);
 });
+
+test("a received message's fields are keyed as the phones key them: any integer width, and no float keys (the old client's rule, L13)", async () => {
+  const h = bytes.fromHex;
+  const payload = bytes.concat(h('94'), msgpack.encode(msgpack.float64(1)), h('c400'), h('c40178'),
+    h('83'), h('cb4014000000000000'), h('91' + '92a161c40101'), // 5.0 as a float: no field
+    h('cf000000000000000c'), h('b0' + '30313233343536373839616263646566'), // 12 as a uint 64: the ticket field
+    h('cd0006'), h('92a477656270c40102')); // 6 as a uint 16: the image field
+  const packed = bytes.concat(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2), new Uint8Array(64), payload);
+  const message = await readMessage(packed);
+  assert.deepEqual([...message.fields.keys()], [12, 6]);
+  assert.equal(message.fields.get(12), '0123456789abcdef');
+  assert.equal(message.fields.has(5), false);
+});
