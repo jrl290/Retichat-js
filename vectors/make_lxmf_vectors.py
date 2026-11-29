@@ -269,6 +269,21 @@ def build(work):
     v["message_opportunistic"] = entry(m, "5 the message; 6.1 opportunistic",
                                        packet=h(packet), packet_ephemeral_private_key=h(eph))
 
+    # 5.3 the largest message that goes opportunistically: 295 bytes of content,
+    # 391 bytes of plaintext, 8 more than RNS's 383, in a packet of 499 bytes
+    eph = x25519_key("opportunistic-largest/ephemeral")
+    m = message("opportunistic-largest", "z" * 295, T0 + 15, method=LXMessage.OPPORTUNISTIC)
+    assert m.method == LXMessage.OPPORTUNISTIC and len(m.packed) - 16 == 391
+    with I.step("opportunistic-largest-packet", x25519_keys=[eph]):
+        RNS.Packet(bob_out, m.packed[16:]).send()
+    packet = I.sent[-1]
+    assert len(packet) == 499
+    one_more = message("opportunistic-one-more", "z" * 296, T0 + 16, method=LXMessage.OPPORTUNISTIC)
+    assert one_more.method == LXMessage.DIRECT, "a byte more goes directly"
+    v["message_opportunistic_largest"] = entry(m, "5.3 sizes; 6.1 the largest opportunistic message",
+                                               packet=h(packet), packet_ephemeral_private_key=h(eph),
+                                               one_byte_more_goes="direct")
+
     m = message("direct-packet", "x" * 300, T0 + 20)
     assert m.representation == LXMessage.PACKET and len(m.packed) <= RNS.Link.MDU
     v["message_direct_packet"] = entry(m, "5.3 sizes; 6.2 direct, as a link packet")
@@ -320,7 +335,7 @@ def build(work):
     opened = bob_in.decrypt(lxmf_data[16:])
     assert opened == m.packed[16:]
     v["message_propagated"] = entry(
-        m, "6.3 propagated; 8.3 propagation stamps; 7 fetching",
+        m, "6.3 propagated; 7.3 a fetched message; 8.3 propagation stamps",
         ephemeral_private_key=h(eph), lxmf_data=h(lxmf_data), transient_id=h(m.transient_id),
         propagation_stamp=h(stamp), propagation_stamp_cost=STAMP_COST,
         propagation_stamp_value=validated[2], propagation_workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS_PN,
@@ -329,11 +344,12 @@ def build(work):
     # 7 the /get request data, and the answers
     tid = m.transient_id
     v["propagation_get"] = {
-        "pins": "7 fetching from a propagation node",
+        "pins": "7.5 fetching from a propagation node",
         "path": "/get", "path_hash": h(RNS.Identity.truncated_hash(b"/get")),
         "list_request": h(umsgpack.packb([None, None])),
         "list_answer": h(umsgpack.packb([tid])),
         "get_request": h(umsgpack.packb([[tid], [], LXMF.LXMRouter.DELIVERY_LIMIT])),
+        "get_one_request_web_client": h(umsgpack.packb([[tid], None])),
         "get_answer": h(umsgpack.packb([lxmf_data])),
         "purge_request": h(umsgpack.packb([None, [RNS.Identity.full_hash(lxmf_data)]])),
         "errors": {"no_identity": 0xF0, "no_access": 0xF1, "invalid_stamp": 0xF5},
@@ -425,7 +441,7 @@ def check(v):
     pn = unpack(bytes.fromhex(v["propagation_announce_data"]["app_data"]))
     assert len(pn) == 7 and pn[2] is True and pn[5][0] == v["propagation_announce_data"]["stock_reads"]["stamp_cost"]
 
-    for key in ("message_opportunistic", "message_direct_packet", "message_direct_resource", "message_with_fields",
+    for key in ("message_opportunistic", "message_opportunistic_largest", "message_direct_packet", "message_direct_resource", "message_with_fields",
                 "message_reaction", "message_with_ticket", "message_stamped", "message_ticket_stamped",
                 "message_propagated"):
         e = v[key]
@@ -461,6 +477,12 @@ def check(v):
     assert raw[0] == 0x00 and raw[2:18] == bob_dest and raw[18] == 0x00
     assert open_to(ids["bob"][0], ids["bob"][2], raw[19:]) == bytes.fromhex(e["packed"])[16:], "6.1 the packet carries the message less its destination"
 
+    e = v["message_opportunistic_largest"]
+    raw, packed = bytes.fromhex(e["packet"]), bytes.fromhex(e["packed"])
+    assert len(packed) - 112 == 295 and len(packed) - 16 == 391, "5.3 the most content, 391 bytes of plaintext"
+    assert len(raw) == 499 and raw[0] == 0x00 and raw[2:18] == bob_dest, "5.3 a packet of 499 bytes, with one address"
+    assert open_to(ids["bob"][0], ids["bob"][2], raw[19:]) == packed[16:], "6.1 the largest opportunistic packet"
+
     e = v["message_with_fields"]
     f = unpack(elements(bytes.fromhex(e["packed"])[96:])[3])
     assert f[0x05] == [["notes.txt", b"attachment bytes"]] and f[0x06][0] == "webp" and isinstance(f[0x06][1], bytes)
@@ -489,7 +511,8 @@ def check(v):
     assert unpack(bytes.fromhex(g["list_request"])) == [None, None]
     assert unpack(bytes.fromhex(g["list_answer"])) == [tid]
     assert unpack(bytes.fromhex(g["get_request"])) == [[tid], [], 1000]
-    assert unpack(bytes.fromhex(g["get_answer"])) == [lxmf_data], "7 the node answers without the stamp"
+    assert unpack(bytes.fromhex(g["get_one_request_web_client"])) == [[tid], None], "7.5 one message at a time"
+    assert unpack(bytes.fromhex(g["get_answer"])) == [lxmf_data], "7.5 the node answers without the stamp"
     assert unpack(bytes.fromhex(g["purge_request"])) == [None, [tid]]
     assert unpack(bytes.fromhex(g["upload_refusal"])) == [0xF5]
 
