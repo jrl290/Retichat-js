@@ -429,6 +429,13 @@ Someone may open a link to the web client's `lxmf.delivery` (R§8.1). On it:
 
 Pinned by `lxmf_delivery_limit.test.mjs`.
 
+**Our rule** (2026-11-29, from James's ruling of 2026-09-30 that a message
+the web client drops gets no proof): a packed message on this link whose
+destination hash is not the web client's own `lxmf.delivery` is dropped
+before anything else is done with it, and is not proved. A Resource has
+already been proved on assembly (R§10.6) by then. Stock LXMF proves the link
+packet first, then drops a message for an address it does not hold.
+
 ### 7.3 A message fetched from a propagation node
 
 An LXMF data from `/get` (§7.5) must start with the web client's own delivery
