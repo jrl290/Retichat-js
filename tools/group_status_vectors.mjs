@@ -4,10 +4,12 @@
  * (RFed-spec Group.md, "Member statuses and keys (2026-10-06)"; LXMF-rust
  * DISPLAY_NAMES.md §10 key 10):
  *
- *     LXMF-rust/tests/group_status_vectors.json
+ *     group_status_vectors.json (this repository's copy)
  *
- * The phones check themselves against that file (Retichat-ios,
- * Retichat-android; LXMF-rust's app glue), so it is data, not code: fixed test
+ * LXMF-rust/tests/ holds the same file for the phones, which check
+ * themselves against it (Retichat-ios, Retichat-android; LXMF-rust's app
+ * glue); --check compares the two byte for byte when that folder is there,
+ * and never reads it otherwise. It is data, not code: fixed test
  * identities, packed accept and leave messages as a member's client sends them
  * (with and without the sender's key, in both group forms), `status` messages
  * carrying them, and the verdict each is owed. Retichat-js's
@@ -15,8 +17,8 @@
  * to be this output, and runs every vector through the shipped web code.
  *
  *     node tools/group_status_vectors.mjs           print the vectors
- *     node tools/group_status_vectors.mjs --write   write LXMF-rust/tests/group_status_vectors.json
- *     node tools/group_status_vectors.mjs --check   exit 1 unless that file is exactly this output
+ *     node tools/group_status_vectors.mjs --write   write group_status_vectors.json
+ *     node tools/group_status_vectors.mjs --check   exit 1 unless that file is exactly this output, or LXMF-rust's copy is not that file
  *
  * Everything is reproducible: each identity's private key is the SHA-256 of a
  * fixed string (and is listed in the file), Ed25519 signatures are
@@ -24,21 +26,28 @@
  * shortest forms. The expected verdicts below are written by hand from the
  * spec, not read from the code: buildVectors() asserts the shipped code
  * agrees with each before it returns, so a disagreement stops the generator.
+ * The shipped code is the web client's: lib/reticulum's identities, lib/lxmf's
+ * packing and signature check, and the record app.js keeps of a received
+ * message (lib/retichat_message.js receivedRecord), which checks an accept or
+ * leave under the key it carries.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Buffer } from "node:buffer";
-import Identity from "../lib/rns/identity.js";
-import Destination from "../lib/rns/destination.js";
-import LXMessage from "../lib/rns/lxmf/lxmf_message.js";
-import MsgPack from "../lib/rns/msgpack.js";
+import { Identity } from "../lib/reticulum/identity.js";
+import * as msgpack from "../lib/reticulum/msgpack.js";
+import { packMessage, readMessage, validityOf, Validity } from "../lib/lxmf/message.js";
+import { addressHexOf } from "../lib/hashes.js";
+import { receivedRecord } from "../lib/retichat_message.js";
 import * as RF from "../lib/retichat_field.js";
 import { senderKeyEntry, statusChangeVerdict } from "../lib/group_status.js";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-export const VECTORS_PATH = join(ROOT, "..", "LXMF-rust", "tests", "group_status_vectors.json");
+export const VECTORS_PATH = join(ROOT, "group_status_vectors.json");
+/** LXMF-rust's copy, the phones': compared byte for byte when it is there, never read otherwise. */
+export const SHARED_PATH = join(ROOT, "..", "LXMF-rust", "tests", "group_status_vectors.json");
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const sha = (s) => createHash("sha256").update(s).digest();
@@ -59,11 +68,11 @@ const T0 = 1790000000.5;
 
 function identityOf(name) {
     // x25519 private key | ed25519 seed: 64 bytes, as Identity.fromPrivateKey takes it.
-    return Identity.fromPrivateKey(Buffer.concat([sha(`group_status_vectors/${name}/x25519`), sha(`group_status_vectors/${name}/ed25519`)]));
+    return Identity.fromPrivateKey(Uint8Array.from(Buffer.concat([sha(`group_status_vectors/${name}/x25519`), sha(`group_status_vectors/${name}/ed25519`)])));
 }
-const IDENTITIES = new Map(CAST.map((name) => [name, identityOf(name)]));
-const lxmf = (name) => Destination.hash(IDENTITIES.get(name), "lxmf", "delivery").toString("hex");
-const keyEntry = (name) => senderKeyEntry(lxmf(name), IDENTITIES.get(name).getPublicKey().toString("hex"));
+const IDENTITIES = new Map(await Promise.all(CAST.map(async (name) => [name, await identityOf(name)])));
+const lxmf = (name) => addressHexOf(IDENTITIES.get(name).publicKey, "lxmf.delivery");
+const keyEntry = (name) => senderKeyEntry(lxmf(name), hex(IDENTITIES.get(name).publicKey));
 
 // ── messages ───────────────────────────────────────────────────────────────
 
@@ -116,7 +125,7 @@ const OUTCOME = { verified: ["counts", "counts"], forged: ["ignored", "ignored"]
 
 function groupFields(m) {
     const entries = { groupId: GROUP_ID, groupAction: m.action, groupSender: lxmf(m.from) };
-    if (m.carries) entries.groupMemberKey = senderKeyEntry(m.as ? lxmf(m.as) : lxmf(m.carries), IDENTITIES.get(m.carries).getPublicKey().toString("hex"));
+    if (m.carries) entries.groupMemberKey = senderKeyEntry(m.as ? lxmf(m.as) : lxmf(m.carries), hex(IDENTITIES.get(m.carries).publicKey));
     return groupEnvelope(entries, m.form, NAMES[m.from]);
 }
 
@@ -134,39 +143,46 @@ function groupEnvelope(entries, form, name) {
 }
 
 let clock = T0;
-function pack({ from, to, signer, fields }) {
-    const m = new LXMessage();
-    m.timestamp = (clock += 1);
-    m.sourceHash = Buffer.from(lxmf(from), "hex");
-    m.destinationHash = Buffer.from(lxmf(to), "hex");
-    m.title = "";
-    m.content = "";
-    m.fields = fields;
-    const packed = m.pack(IDENTITIES.get(signer), false);
-    return { timestamp: m.timestamp, packed, hash: m.hash, fieldsBytes: MsgPack.pack(fields) };
+async function pack({ from, to, signer, fields }) {
+    const timestamp = (clock += 1);
+    const message = await packMessage({
+        source: IDENTITIES.get(signer),
+        destinationHash: Buffer.from(lxmf(to), "hex"),
+        sourceHash: Buffer.from(lxmf(from), "hex"),
+        timestamp,
+        title: "",
+        content: "",
+        fields,
+    });
+    return { timestamp, packed: Buffer.from(message.packed), hash: message.hash, fieldsBytes: msgpack.encode(fields) };
 }
 
-/** The verdict the shipped code reaches for `packed` for a receiver holding the keys of `holders` (names). */
-function shippedVerdict(packed, holders) {
+/** The verdict the shipped code reaches for `packed` for a receiver holding the keys of `holders` (names): lib/lxmf's
+ *  check under a held key, then the record's check under a carried one (lib/retichat_message.js receivedRecord). */
+async function shippedVerdict(packed, holders) {
     const byHash = new Map(holders.map((n) => [lxmf(n), IDENTITIES.get(n)]));
-    const m = LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16), (source) => byHash.get(hex(source)) ?? null);
-    return { validated: "verified", invalid: "forged", unknown: "unverifiable" }[m.signatureState];
+    const message = await readMessage(Uint8Array.from(packed));
+    const held = byHash.get(hex(message.sourceHash)) ?? null;
+    const validity = held ? await validityOf(message, held) : Validity.SOURCE_UNKNOWN;
+    const record = await receivedRecord({ message, validity });
+    return { validated: "verified", invalid: "forged", unknown: "unverifiable" }[record.signatureState];
 }
 
 // ── the vectors ────────────────────────────────────────────────────────────
 
-export function buildVectors() {
+export async function buildVectors() {
     clock = T0;
     // The keys a receiver holds: none of the members', or all of them (the members listed; mallory is no member).
     const holders = { none: [], all: ["alice", "bob", "carol", "dave", "erin", "frank"] };
 
-    const messages = MESSAGES.map((spec) => {
-        const built = pack({ from: spec.from, to: "creator", signer: spec.signer, fields: groupFields(spec) });
+    const messages = [];
+    for (const spec of MESSAGES) {
+        const built = await pack({ from: spec.from, to: "creator", signer: spec.signer, fields: groupFields(spec) });
         for (const context of ["none", "all"]) {
-            const got = shippedVerdict(built.packed, holders[context]);
+            const got = await shippedVerdict(built.packed, holders[context]);
             if (got !== spec.verdict[context]) throw new Error(`${spec.name}: the shipped code says ${got} for a receiver holding ${context}, the spec ${spec.verdict[context]}`);
         }
-        return {
+        messages.push({
             name: spec.name,
             why: spec.why,
             action: spec.action,
@@ -184,8 +200,8 @@ export function buildVectors() {
             outcome_before_switch: Object.fromEntries(Object.entries(spec.verdict).map(([c, v]) => [c, OUTCOME[v][0]])),
             outcome_from_switch: Object.fromEntries(Object.entries(spec.verdict).map(([c, v]) => [c, OUTCOME[v][1]])),
             creator_answers: spec.answers,
-        };
-    });
+        });
+    }
     for (const m of messages) {
         // The verdict decides what counts: the shipped statusChangeVerdict says the same as the table.
         const named = { count: "counts", hold: "held", ignore: "ignored" };
@@ -212,7 +228,7 @@ export function buildVectors() {
     for (const [name, list, to] of [["status_to_frank", statusMembers, "frank"], ["status_empty_to_alice", [], "alice"]]) {
         for (const form of ["legacy", "retichat"]) {
             const fields = groupEnvelope({ groupId: GROUP_ID, groupAction: "status", groupSender: lxmf("creator"), groupStatuses: elementsOf(list) }, form, NAMES.creator);
-            const built = pack({ from: "creator", to, signer: "creator", fields });
+            const built = await pack({ from: "creator", to, signer: "creator", fields });
             statuses.push({
                 name: `${name}_${form}`,
                 why: name === "status_to_frank"
@@ -274,7 +290,7 @@ export function buildVectors() {
                 name,
                 display_name: NAMES[name],
                 private_key_hex: hex(Buffer.concat([sha(`group_status_vectors/${name}/x25519`), sha(`group_status_vectors/${name}/ed25519`)])),
-                public_key_hex: hex(id.getPublicKey()),
+                public_key_hex: hex(id.publicKey),
                 identity_hash_hex: hex(id.hash),
                 lxmf_delivery_hash_hex: lxmf(name),
                 key_entry: keyEntry(name),
@@ -292,19 +308,22 @@ export function buildVectors() {
     };
 }
 
-export const render = (vectors = buildVectors()) => JSON.stringify(vectors, null, 2) + "\n";
+export const render = async (vectors = null) => JSON.stringify(vectors ?? (await buildVectors()), null, 2) + "\n";
 
 // ── command line ───────────────────────────────────────────────────────────
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-    const text = render();
+    const text = await render();
     if (process.argv.includes("--write")) {
         writeFileSync(VECTORS_PATH, text);
         console.log(`wrote ${VECTORS_PATH} (${text.length} bytes)`);
     } else if (process.argv.includes("--check")) {
         const have = existsSync(VECTORS_PATH) ? readFileSync(VECTORS_PATH, "utf8") : null;
-        if (have === text) console.log("group_status_vectors.json is current");
-        else { console.error(`${VECTORS_PATH} is ${have === null ? "missing" : "not what this script generates"}: run it with --write`); process.exit(1); }
+        if (have !== text) { console.error(`${VECTORS_PATH} is ${have === null ? "missing" : "not what this script generates"}: run it with --write`); process.exit(1); }
+        // The phones' copy: the same bytes, or the two have drifted apart.
+        const shared = existsSync(SHARED_PATH);
+        if (shared && !readFileSync(SHARED_PATH).equals(readFileSync(VECTORS_PATH))) { console.error(`${SHARED_PATH} is not the same file as ${VECTORS_PATH}`); process.exit(1); }
+        console.log(`group_status_vectors.json is current${shared ? ", and LXMF-rust's copy is the same file" : ""}`);
     } else {
         process.stdout.write(text);
     }

@@ -33,7 +33,7 @@ import {
     readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
 import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
-import { messageRecord, signatureStateOf, groupInfoOf } from "./lib/retichat_message.js";
+import { messageRecord, receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
 import {
     attachmentsFromFields, carriesAttachment, setAttachmentFields, outgoingImage, mimeForName, isImageAttachment,
     distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField,
@@ -3647,15 +3647,8 @@ const RnsClient = {
      * once that key binds (group_status.js boundSenderKey; DISPLAY_NAMES.md
      * §7), as this client always checked it.
      */
-    async _recordOf(event) {
-        const record = messageRecord(event);
-        if (record.signatureState === "unknown" && record.senderKey) {
-            const identity = await Identity.fromPublicKey(Uint8Array.from(record.senderKey));
-            const validity = await validityOf(record.message, identity);
-            record.signatureState = signatureStateOf(validity);
-            record.signatureValidated = validity === Validity.VALIDATED;
-        }
-        return record;
+    _recordOf(event) {
+        return receivedRecord(event);
     },
 
     /** The record (_recordOf) of a message read off lib/lxmf's own paths
