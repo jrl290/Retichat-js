@@ -65,6 +65,18 @@
       "stamp_cost": null,
       "compression": false
      }
+    },
+    {
+     "what": "another client, its name written as a str",
+     "app_data": "93a3426f62c09100",
+     "stock_reads": {
+      "display_name": null,
+      "stamp_cost": null,
+      "compression": true
+     },
+     "web_client_reads": {
+      "display_name": "Bob"
+     }
     }
    ]
   },

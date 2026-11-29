@@ -215,8 +215,10 @@ def build(work):
         ("the web client, with its Announce Display Name", ["Alice".encode("utf-8"), None, []]),
         ("a stock LXMF client with a name and a stamp cost", ["Bob".encode("utf-8"), STAMP_COST, [LXMFconst.SF_COMPRESSION]]),
         ("a Distro Address", [None, None, [0xD0]]),
+        ("another client, its name written as a str", ["Bob", None, [LXMFconst.SF_COMPRESSION]]),
     ):
         packed = umsgpack.packb(data)
+        level, RNS.loglevel = RNS.loglevel, RNS.LOG_CRITICAL  # stock logs the str it cannot decode
         entries.append({
             "what": label, "app_data": h(packed),
             "stock_reads": {
@@ -225,6 +227,8 @@ def build(work):
                 "compression": LXMFconst.compression_support_from_app_data(packed),
             },
         })
+        RNS.loglevel = level
+    entries[-1]["web_client_reads"] = {"display_name": "Bob"}
     v["delivery_announce_data"] = {"pins": "4.1 delivery announces", "examples": entries}
     pn_data = umsgpack.packb([False, int(T0), True, 256, 10240, [16, 3, 18], {LXMFconst.PN_META_NAME: b"Example node"}])
     assert LXMFconst.pn_announce_data_is_valid(pn_data)
@@ -551,8 +555,10 @@ def check(v):
     for ex in v["delivery_announce_data"]["examples"]:
         data = unpack(bytes.fromhex(ex["app_data"]))
         assert isinstance(data, list) and len(data) == 3
-        name = data[0].decode("utf-8") if data[0] is not None else None
-        assert name == ex["stock_reads"]["display_name"], "4.1 the name"
+        name = data[0].decode("utf-8") if isinstance(data[0], bytes) else None
+        assert name == ex["stock_reads"]["display_name"], "4.1 the name: stock reads only a bin"
+        if "web_client_reads" in ex:
+            assert isinstance(data[0], str) and data[0] == ex["web_client_reads"]["display_name"], "4.1 the web client reads a str too"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
     n = v["payload_nesting"]

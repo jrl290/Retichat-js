@@ -153,9 +153,9 @@ Stock LXMF announces `[name or nil, cost or nil, [0]]`. A stock sender reads
 the app data it remembers from the recipient's last announce (R§6.3), and
 takes from it:
 
-- the name from element 0, as UTF-8, with any NUL removed and the ends
-  trimmed (app data that is not an array is the name itself, from old
-  clients);
+- the name from element 0, a bin of UTF-8, with any NUL removed and the ends
+  trimmed. A str there, or bytes that are not UTF-8, gives no name. App data
+  that is not an array is the name itself, from old clients;
 - the stamp cost from element 1;
 - whether to compress. Only one form says no: an array of three or more
   elements whose element 2 is an array without `0`. Everything else says
@@ -168,6 +168,16 @@ takes from it:
 
 When the answer is yes, the sender compresses a direct message's Resource
 whenever bzip2 makes it smaller (R§10.2).
+
+**Our rule: how the web client reads a name** (LXMF-rust `DISPLAY_NAMES.md`
+§2.2, §3 and §5.1, shared with the phones). It takes element 0 whether it is
+a bin or a str, from its bytes as written, and cleans it as
+`DISPLAY_NAMES.md` §3 says. A name that cleans to "Anonymous Peer", in any
+case, counts as none. App data that is not an array is the name itself, as
+for stock LXMF. The web client's own old form, which it announced until
+2026-09-23, was the name, a space, then the first 12 hex characters of its
+address in brackets; that ending is taken off (`DISPLAY_NAMES.md` §5.4).
+Where the web client shows a name sent as a str, stock LXMF shows none.
 
 **What the web client announces:** `[name or nil, nil, []]`, every time.
 
@@ -199,8 +209,9 @@ up. A new name goes out with the next announce. A Distro Address's announces
 go to the RFed node over its link, and reach the network through the gateway
 (Reticulum-post `spec/POST.md` §15).
 
-*Vectors: `delivery_announce_data`* (four app data, each with what stock LXMF
-reads from it), *`sender_compression`* (seven forms of app data, and whether
+*Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
+reads from it, and for the name written as a str what the web client reads),
+*`sender_compression`* (seven forms of app data, and whether
 a stock sender compresses for each, as stock LXMF decides it).
 
 ### 4.2 Propagation nodes
