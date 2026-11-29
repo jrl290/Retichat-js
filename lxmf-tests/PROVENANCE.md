@@ -33,8 +33,16 @@ this work began; nothing else of Retichat-js was opened for it.
 Public standards, from memory of them: FIPS 180-4 (SHA-256, written out in
 `sha256.js`), RFC 5869 (HKDF), and the msgpack specification.
 
-Stock LXMF 1.1.1 in the workspace's `.venv` was used only as a package. Its
-source was not opened.
+Stock LXMF 1.1.1 and RNS 1.5.2 in the workspace's `.venv` were used only
+as packages: `lxmd --help`, `lxmd --exampleconfig` and `rnsd --help` for how
+to run them, and their public API, as their documentation gives it, written
+from memory in `lxmf-tests/e2e/peer.py`. Neither their source nor their
+documentation was opened. The RFed spec (`~/Offline/Reticulum/RFed/spec/`),
+which this work may read, was not needed and was not opened.
+
+The end-to-end run uses Reticulum-post's `php/src` and
+`python/RNS/Interfaces/PostInterface.py` from the checkout `RETICULUM_POST`
+names (for these runs, branch `browser-js`), as programs to run.
 
 ## Not read
 

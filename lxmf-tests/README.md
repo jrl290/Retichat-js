@@ -70,6 +70,14 @@ helpers of §9 in `fields.js`.
 
 ## Tests
 
-From the repository root: `node --test --test-force-exit lxmf-tests/*.test.js`
-(the vectors, byte for byte, and the rules they do not pin).
-`lxmf-tests/refresh-reticulum.sh` copies the Reticulum library in again.
+From the repository root:
+
+| Command | What it runs |
+|---|---|
+| `node --test --test-force-exit lxmf-tests/*.test.js` | the vectors, byte for byte, and the rules they do not pin |
+| `node lxmf-tests/e2e/run.js` | the end-to-end run: a local PHP node (`php -S`, SQLite), stock `rnsd` 1.5.2 with `PostInterface`, a stock LXMF 1.1.1 peer and a stock `lxmd` propagation node, each in its own folder; `RETICULUM_POST` (a Reticulum-post checkout, for `php/src` and `PostInterface.py`), `RETICULUM_VENV`, `PHP_BINARY` and `E2E_DIR` set where they are |
+| `node lxmf-tests/e2e/run.js --browser` | the same, with the scenario in a browser page whose address it prints |
+
+An end-to-end case that fails outside the web client's code is reported as a
+finding, with the gateway's refusals as its evidence (see `LXMF_QUESTIONS.md`
+L8). `lxmf-tests/refresh-reticulum.sh` copies the Reticulum library in again.

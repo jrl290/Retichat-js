@@ -39,3 +39,21 @@ held, and handles it as a fetched message.*
 **L7. A name in element 0 as str (§4.1).** Element 0 is "bin of UTF-8, or
 nil". When another client writes it as a str, is it read? *For now: read,
 the same way.*
+
+**L8. A finding of the end-to-end run: a stock sender's largest
+opportunistic messages do not reach the web client through a gateway (§5.3).**
+A stock LXMF 1.1.1 peer behind rnsd sends 295 bytes of content as one
+packet with 391 bytes of plaintext. Toward the PHP node it carries a
+transport id, so it is 515 bytes when rnsd's PostInterface uploads it, and
+the PHP node, whose `max_packet_bytes` is 512, refuses the whole upload
+(`400 packet too large`). Stock LXMF tried five times and failed the
+message. The lost range is content of 288 to 295 bytes (384 to 391 of
+plaintext, which encrypt to 400); with 287 bytes of content or less the
+packet is at most 499 bytes in transit and arrives (the run sent 271 bytes,
+and it did). Any other packet in the same upload is lost with it. The other
+way works: the browser's 391-byte packets leave it as 499 bytes, and rnsd
+takes them as 515 from the PHP node. This sits in the PHP node or the
+gateway, not in the web client: should the node take 515 bytes from a
+gateway, or the gateway's PostInterface leave out the transport id it does
+not need? And should §5.3 say that the web client takes these packets only
+when they reach it?
