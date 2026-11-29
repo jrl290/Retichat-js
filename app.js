@@ -18,7 +18,6 @@
 // ---- Polyfills ----
 import { Buffer } from "buffer";
 globalThis.Buffer = Buffer;
-globalThis.process = globalThis.process || { env: {}, versions: {} };
 
 // ---- The network: lib/reticulum, lib/post and lib/lxmf ----
 // The browser's Reticulum library (Reticulum-post js/, copied in; see
@@ -42,6 +41,7 @@ import {
 import { channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
 import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
 import { isRefusal, refuseAsPython } from "./lib/msgpack_keys.js";
+import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
 import DistroManager from "./lib/distro.js";
 import { TabLock } from "./lib/tab_lock.js";
 import {
@@ -120,7 +120,7 @@ const DEFAULT_CONFIG = {
 };
 // RFed-over-PostInterface can require multiple one-second exchange cycles.
 // Explicit implementation exception approved 2026-07-25.
-// Timeouts follow RNS's own reference rather than a flat number.
+// Waits follow the network's own rules rather than a flat number.
 //
 // There used to be a single RFED_OPERATION_LIMIT_MS = 10_000 covering link
 // establishment, request/response and publish proofs alike. It did not just
@@ -130,57 +130,46 @@ const DEFAULT_CONFIG = {
 // multi-hop relay (one round trip ≈ 4.5s) meant the channel flow could not
 // complete even when every hop was healthy.
 //
-// Link establishment is governed by Link.establishmentTimeout, which already
-// mirrors RNS/Link.py:284 — get_first_hop_timeout + PER_HOP * max(1, hops).
-// Nothing here may shorten it: the link's own close event is the failure.
-//
-// Request timeouts mirror RNS/Link.py:509:
-//     timeout = rtt * TRAFFIC_TIMEOUT_FACTOR + RESPONSE_MAX_GRACE_TIME * 1.125
-// (RNS/Link.py:82 TRAFFIC_TIMEOUT_FACTOR = 6, RNS/Resource.py:117
-// RESPONSE_MAX_GRACE_TIME = 10.)
-const TRAFFIC_TIMEOUT_FACTOR = 6;
-const RESPONSE_MAX_GRACE_MS = 10_000;
+// Link establishment and request waits are lib/reticulum's own
+// (RETICULUM_BEHAVIOUR.md §8.9: the wait for a link's proof grows with its
+// hops; §9: a request waits 6 round trips of its link plus 11.25 seconds).
+// Nothing here may shorten them: the link's own close, or the request's own
+// failure, is the failure.
 
-// ── RFed link recovery, ported from the reference LXMF propagation router ───
+// ── RFed link recovery ──────────────────────────────────────────────────────
 //
 // Establishment over this transport fails sometimes: it is lossy enough that
 // rfed's own §1 assert fires on link.establish taking 7-37s, and a single
-// dropped LINKREQUEST or LRPROOF ends the attempt. Until 2026-08-17 a failed
-// RFed link was terminal for the whole session — _ensureRfedLink rejected, the
-// cached entry was dropped, and nothing ever drove the operation again. One
-// lost packet silently cost distro registration and pull until a page reload,
-// which is exactly the "sometimes it just doesn't work" report.
+// dropped link request or link proof ends the attempt. Until 2026-08-17 a
+// failed RFed link was terminal for the whole session — _ensureRfedLink
+// rejected, the cached entry was dropped, and nothing ever drove the
+// operation again. One lost packet silently cost distro registration and
+// pull until a page reload, which is exactly the "sometimes it just doesn't
+// work" report.
 //
-// The reference does NOT solve this with a retry loop (DESIGN_PRINCIPLES §3
-// forbids one, and LXMRouter has none). It uses three pieces, ported here:
+// It is not solved with a retry loop (DESIGN_PRINCIPLES §3 forbids one).
+// Three pieces do it, as LXMF's own propagation client does it:
 //
-//   1. A state per link, not a silent boolean. LXMRouter.PR_* —
-//      PR_LINK_ESTABLISHING / PR_LINK_ESTABLISHED / PR_LINK_FAILED /
-//      PR_NO_PATH — so a failure is an inspectable state rather than a
-//      swallowed rejection. RFED_LINK_* below are the same states.
+//   1. A state per link, not a silent boolean (RFED_LINK_* below: being
+//      established, established, failed, no path), so a failure is an
+//      inspectable state rather than a swallowed rejection.
 //
-//   2. A janitor that clears a CLOSED link so the next attempt starts clean:
-//      LXMRouter.jobs() — `if outbound_propagation_link.status == CLOSED:
-//      outbound_propagation_link = None` plus acknowledge_sync_completion(
-//      failure_state=PR_LINK_FAILED). Our link close handler does the same.
+//   2. A closed link is cleared, so the next attempt starts clean, and what
+//      needed it is marked failed. The link close handler does this.
 //
-//   3. Re-entry driven by an EVENT, never a timer. The reference records what
-//      it wanted (wants_download_on_path_available_from/to, with
-//      PR_PATH_TIMEOUT) and re-calls request_messages_from_propagation_node()
-//      when the path appears — __request_messages_path_job. Our equivalent
-//      event is the service announce, which proves the destination is
-//      reachable again. _rfedPending records the wanted operation;
-//      _markRfedServiceReady re-drives it. rfed re-announces its services
-//      only every 6 hours (RFed-rust destinations.rs
-//      SERVICE_REFRESH_INTERVAL_SECS, since b5ba134 on 2026-09-23; it was
-//      15 minutes before), so an intent is re-driven by an announce only when
-//      one comes early (rfed restarting) and otherwise expires
-//      (RFED_PENDING_TIMEOUT_MS). The persistent links do not rely on it: the
-//      exchange coming back and the page events re-drive them
+//   3. Re-entry driven by an EVENT, never a timer: what was wanted is
+//      recorded, and done again once the destination is shown to be
+//      reachable. Here that event is the service announce: _rfedPending
+//      records the wanted operation, and _markRfedServiceReady re-drives it.
+//      rfed re-announces its services only every 6 hours (since 2026-09-23;
+//      it was 15 minutes before), so an intent is re-driven by an announce
+//      only when one comes early (rfed restarting) and otherwise expires
+//      (RFED_PENDING_TIMEOUT_MS). The persistent links do not rely on it:
+//      the exchange coming back and the page events re-drive them
 //      (_onPageResume).
 //
-// So nothing re-attempts on a schedule. A failed operation waits for evidence
-// that the service is back, exactly like the reference waits for a path.
+// So nothing re-attempts on a schedule. A failed operation waits for
+// evidence that the service is back.
 // ── rfed.link: one link for all of RFed (RFed version 3) ─────────────────
 //
 // RFed-spec-next RFed.md, version 3, "the standard" (§ numbers are its):
@@ -258,16 +247,16 @@ const RFED_HELLO_PULL_PAGES = 8;
 // the default"; the apps' own words).
 const RFED_OLD_VERSION_NOTICE = "Your RFed node runs an older version, so Retichat now uses its default node";
 
-// The largest request rfed.link takes from the node: RNS
-// Destination.max_request_size, which this link checks against a request
-// Resource's advertised data size d (Link.maxRequestSize; RNS/Link.py:1036-1042).
+// The largest request rfed.link takes from the node: the destination's
+// largest request (lib/reticulum's maxRequestSize, RETICULUM_BEHAVIOUR.md
+// §9), checked against a request Resource's advertised data size d.
 // A push is the only request the node sends here (§3.3, node to device),
 // and the largest one a device must take is an /lxmf/delivery carrying a
 // message at LXMF's delivery limit, as a msgpack bin: the message as LXMF
 // stores it (dest(16) | the encrypted part, the stamp taken off), inside
-// the request Reticulum builds (RNS/Link.py request()):
+// the request Reticulum builds (RETICULUM_BEHAVIOUR.md §9.1):
 //
-//   packed LXMF at LXMF's delivery limit (LXMRouter.DELIVERY_LIMIT KB)   1,000,000 B
+//   packed LXMF at LXMF's delivery limit (DELIVERY_LIMIT_BYTES)          1,000,000 B
 //   propagation form: dest(16) | Identity.encrypt(packed[16:]), so        +     96 B
 //     ephemeral X25519 key 32 + Token IV 16 + HMAC 32
 //     + PKCS7 padding, at most 16
@@ -331,8 +320,8 @@ const RFED_LINK_FAILED = "link_failed";
 // and a refusal would become an establish, refuse, close loop.
 const RFED_PERSISTENT_KEYS = ["link"];
 
-// How long a pending operation stays eligible for re-driving, mirroring
-// LXMRouter.PR_PATH_TIMEOUT, then it gives up rather than firing against a
+// How long a pending operation stays eligible for re-driving, as long as
+// LXMF's own propagation client waits for a path, then it gives up rather than firing against a
 // node that has genuinely gone away. Written when services re-announced
 // every 15 min, so it spanned a few announce cycles; since 2026-09-23 they
 // re-announce every 6 h (RFed-rust destinations.rs
@@ -526,7 +515,7 @@ function lxmfStore(ownDest) {
                 }
                 case "lxmf.ratchets": {
                     const blob = OwnRatchets.store(ownDest).load();
-                    return blob ? toHex(blob) : null;
+                    return blob ? toHex(asLibraryRatchetStore(blob)) : null;
                 }
                 case "lxmf.node": return sGet("lxmf_node");
                 default: return sGet(`lxmf_${key}`);
@@ -543,7 +532,7 @@ function lxmfStore(ownDest) {
                     return;
                 }
                 case "lxmf.ratchets": {
-                    if (!OwnRatchets.store(ownDest).save(fromHex(value))) throw new Error("the ratchets could not be stored (storage full?)");
+                    if (!OwnRatchets.store(ownDest).save(asStockRatchetFile(fromHex(value)))) throw new Error("the ratchets could not be stored (storage full?)");
                     return;
                 }
                 case "lxmf.node": sSet("lxmf_node", value); return;
@@ -797,9 +786,9 @@ function ownLxmfDestinationHash() {
  *     member of a group the user has joined).
  * Every rule above that turns on who the source is needs the source to be
  * the one that signed the message (`signature`, the LXMF signature check,
- * LXMessage.signatureState). The source field is not authenticated by
+ * the record's signatureState). The source field is not authenticated by
  * itself: anyone who knows a group id and a member's hash can put that hash
- * there, and the router keeps a message whose signature fails, as the
+ * there, and the LXMF client keeps a message whose signature fails, as the
  * reference and the phones keep it. So:
  *   - "invalid" (the source's key is held here and does not verify the
  *     message): it is not the source's, and no group action is taken from
@@ -808,7 +797,7 @@ function ownLxmfDestinationHash() {
  *     (PrivacyFilter.groupMember).
  *   - "unknown" (no key for the source here yet, and none carried that
  *     binds: an accept or leave carries its sender's own key, and
- *     LXMessage.fromBytes checks it under that key when none is held, so a
+ *     RnsClient._recordOf checks it under that key when none is held, so a
  *     message that carries one is "validated" or "invalid", never
  *     "unknown"): an invite is taken (the inviter's key travels in one of
  *     the invite's own messages, and the filter decides by source, as on
@@ -846,7 +835,7 @@ function ownLxmfDestinationHash() {
  * @param {boolean} groupClosed  the user declined or left this group
  *   (GroupStore.isClosed)
  * @param {"validated"|"unknown"|"invalid"|null} signature  the message's
- *   signature check (LXMessage.signatureState); null when not checked yet
+ *   signature check (the record's signatureState); null when not checked yet
  * @param {boolean} sourceIsCreator  the packet's source is the group's
  *   creator, the invite's source (GroupStore: `creator`); asked of a
  *   `status` only. False for a group whose creator is not recorded (one held
@@ -1493,9 +1482,8 @@ DistroSeen.init();
 //  timestamp, title, content and fields, so the same message hash — from
 //  every client (_propagateMessage here, LXMF-rust propagated_copy on
 //  Android and iOS). A recipient can get both: direct, then from the node
-//  on its next fetch. LXMF keeps one (LXMRouter.py has_message, LXMF-rust
-//  lxmf_delivery), and so does this client: every message the router hands
-//  over is keyed on its hash. Persisted, because the propagated copy of a
+//  on its next fetch. LXMF keeps one, and so does this client: every
+//  message is keyed on its hash. Persisted, because the propagated copy of a
 //  message received before a reload is still waiting on the node after it.
 //  Bounded: the oldest hashes are dropped past LIMIT.
 // =========================================================================
@@ -1506,63 +1494,22 @@ DistroSeen.init();
 // =========================================================================
 //  PROPAGATED MESSAGES THIS CLIENT HAS TAKEN
 //
-//  The transient ids (hex SHA-256 of the lxmf_data a propagation node stores:
-//  destination | encrypted, the bytes /get returns and rfed.link pushes) of
-//  the propagated messages this client is done with: each one a /get
-//  returned, and each one rfed pushed live on rfed.link that was read (kept,
-//  or dropped by the privacy filter). LXMF's locally_delivered_transient_ids
-//  (LXMRouter.py lxmf_propagation records it; has_message reads it): a
-//  listed id held here goes into the haves of the next /get, so the node
-//  purges it, and it is never downloaded again. rfed keeps a message it
-//  pushed live in its messagestore whatever the push's answer
-//  (lxmf_propagation.rs dispatch_live_or_notify; RFed-spec LXMFProp.md
-//  §10.4), so without this a photo received live crossed the relay a second
-//  time on the next /get (round 3 staging, 2026-10-01). Persisted, as LXMF
-//  saves its list, because a message taken before a reload is still listed
-//  after it. Bounded: the oldest ids are dropped past LIMIT, and one dropped
-//  is at worst downloaded again and kept once (LxmfSeen).
+//  The transient ids of the propagated messages this client is done with
+//  (each one a /get returned, and each one rfed pushed live on rfed.link
+//  that was read) go into the haves of the next /get, so the node purges
+//  them and they are never downloaded again (LXMF_BEHAVIOUR.md §7.5). rfed
+//  keeps a message it pushed live whatever the push's answer, so without
+//  this a photo received live crossed the relay a second time on the next
+//  /get (round 3 staging, 2026-10-01). lib/lxmf's client keeps these ids
+//  now, in "propagated_held" as this client always kept them (lxmfStore).
 // =========================================================================
-const PropagatedHeld = {
-    _keys: new Set(),
-    _order: [],
-    LIMIT: 2000,
-
-    init() {
-        const stored = sGet("propagated_held");
-        if (Array.isArray(stored)) {
-            this._order = stored.slice(-this.LIMIT);
-            this._keys = new Set(this._order);
-        }
-    },
-
-    /** True if transient id `tidHex` is one this client has taken. */
-    has(tidHex) {
-        return this._keys.has(tidHex);
-    },
-
-    /** Record transient id `tidHex` as taken. */
-    add(tidHex) {
-        if (this._keys.has(tidHex)) return;
-        this._keys.add(tidHex);
-        this._order.push(tidHex);
-        if (this._order.length > this.LIMIT) {
-            for (const k of this._order.splice(0, this._order.length - this.LIMIT)) {
-                this._keys.delete(k);
-            }
-        }
-        sSet("propagated_held", this._order);
-    },
-};
-PropagatedHeld.init();
 
 // =========================================================================
 //  OUTBOUND TICKETS
 //
-//  The tickets senders gave this client (LXMF include_ticket: [expires,
-//  ticket]), one per source, as the router remembers them
-//  (LXMRouter.rememberTicket; LXMF available_tickets["outbound"]).
-//  Persisted, as LXMF saves available_tickets; an expired one is dropped
-//  when the page loads (LXMRouter.py clean_available_tickets).
+//  The tickets senders gave this client (LXMF's [expires, ticket] in field
+//  0x0C), one per source (LXMF_BEHAVIOUR.md §8.2). Persisted, as LXMF keeps
+//  them; an expired one is dropped.
 // =========================================================================
 // lib/lxmf's client keeps these tickets now, in "outbound_tickets" as this
 // client always kept them (lxmfStore; LXMF_BEHAVIOUR.md §8.2), and drops an
@@ -1571,27 +1518,26 @@ PropagatedHeld.init();
 // =========================================================================
 //  RATCHETS
 //
-//  PeerRatchets: the ratchets other destinations announced, as Identity
-//  remembers them (Identity.rememberRatchet; RNS Identity._remember_ratchet),
-//  kept across page loads for some destinations. Identity holds every
-//  announced ratchet in memory, as RNS does. RNS also writes every one to
-//  disk; here that would be one entry per announcer heard, in the
+//  PeerRatchets: the ratchets other destinations announced, as the endpoint
+//  remembers them (lib/reticulum, RETICULUM_BEHAVIOUR.md §6.3), kept across
+//  page loads for some destinations. The endpoint holds every announced
+//  ratchet in memory. Stock RNS also writes every one to disk; here that
+//  would be one entry per announcer heard, in the
 //  localStorage the messages share, whose writes sSet drops silently once it
 //  is full. So only these are kept: a destination this page encrypted to
 //  with its ratchet, a peer ContactStore has a row for (listed or hidden;
 //  a row made after the announce keeps the ratchet then, rowAdded), and one
 //  kept already. One key, {destination hash (hex): [ratchet (hex),
 //  received (s)]}, written only when it changes; an entry received more
-//  than Identity.RATCHET_EXPIRY ago is dropped when the page loads (RNS
-//  Identity._clean_ratchets). Which ones are kept is this page's own
+//  than 30 days ago (EXPIRY_S, the age at which a ratchet stops counting)
+//  is dropped when the page loads. Which ones are kept is this page's own
 //  choice: nothing on the wire shows it.
 //
-//  OwnRatchets: the ratchet keys of this identity's lxmf.delivery
-//  (LXMRouter enables them on it), RNS 1.5.2's ratchet file byte for byte
-//  (Destination.packRatchets) as base64, one key per destination,
-//  `ratchets_<destination hash (hex)>`. A stored blob that is not one, or
-//  not signed by the identity, is refused and left in place
-//  (Destination.reloadRatchets).
+//  OwnRatchets: the ratchet keys of this identity's lxmf.delivery (lib/lxmf
+//  enables them on it), RNS 1.5.2's ratchet file byte for byte as base64
+//  (lib/ratchet_store.js), one key per destination, `ratchets_<destination
+//  hash (hex)>`. A stored blob that is not one, or not signed by the
+//  identity, is refused and left in place (lib/reticulum ratchets.js).
 //
 //  IdMgr removes both when the identity is forgotten or replaced.
 // =========================================================================
@@ -1654,9 +1600,9 @@ PeerRatchets.init();
 
 const OwnRatchets = {
     key(dest) { return `ratchets_${dest}`; },
-    /** The store LXMRouter enables the delivery destination's ratchets with
-     *  (Destination.enableRatchets): load() is null when none is stored, and
-     *  throws on something stored that is not a blob. */
+    /** Where the delivery address's ratchets are kept (lxmfStore,
+     *  "lxmf.ratchets"): load() is null when none is stored, and throws on
+     *  something stored that is not a blob. */
     store(dest) {
         return {
             load: () => {
@@ -2097,16 +2043,16 @@ GroupStore.init();
 //  ChatRepository.kt:1436-1437), and _handleDistroBlob does not ask.
 //
 //  Where the decision is made differs from the phones, on purpose ("drop
-//  costs nothing", James 2026-09-30): the LXMF router asks this filter
-//  before it spends anything on a message (lib/rns/lxmf/lxmf_router.js
-//  acceptsSource / acceptsMessage):
-//    1. acceptsSource, on the decrypted bytes, before the proof and the
-//       parse. A source that is allowlisted or a member of a group this
+//  costs nothing", James 2026-09-30): lib/lxmf's client asks this filter
+//  before it spends anything on a message (its `filter` and `accept` hooks,
+//  LXMF_BEHAVIOUR.md §7.4; lxmfFilter and lxmfAccept below):
+//    1. acceptsSource (the `filter` hook), on the decrypted bytes, before
+//       the proof and the parse. A source that is allowlisted or a member of a group this
 //       client holds is let through on its hash alone, nothing read. Any
 //       other source is a stranger: its message is read just far enough to
 //       see whether it is a group message for a group held here (the
-//       router's peekGroup, LXMessage.peekGroupFields: the group id and
-//       action, nothing else decoded), the one thing iOS keeps from a
+//       client's peekFields, read as groupInfoOf reads them: the group id
+//       and action), the one thing iOS keeps from a
 //       source it has not allowlisted (groupMessagePolicy asks only whether
 //       the group exists; James, 2026-09-30: keep it, like iOS), and only a
 //       plain one, with no action, unless the source is on that group's
@@ -2114,12 +2060,13 @@ GroupStore.init();
 //       is dropped there, and costs no proof, no full parse, no signature
 //       check, no ticket reply and no write. With the filter off every
 //       source is let through here, and step 2 holds the group model.
-//    2. acceptsMessage, after the parse and before the proof: the whole
-//       rule above, for the messages step 1 let through. First of all it
-//       drops a distro sent copy (RFed SPEC §17.11), which belongs to the
-//       fan-out and never to this router, whoever sent it and filter on or
-//       off, as iOS handleIncomingMessage does before its group policy.
-//  A dropped message is never proved and never reaches the router's
+//    2. acceptsMessage (the `accept` hook), after the parse and before the
+//       proof: the whole rule above, for the messages step 1 let through.
+//       First of all it drops a distro sent copy (RFed SPEC §17.11), which
+//       belongs to the fan-out and never to the device's own address,
+//       whoever sent it and filter on or off, as iOS handleIncomingMessage
+//       does before its group policy.
+//  A dropped message is never proved and never reaches the client's
 //  listeners, so it records nothing, its 0xD1 name included (iOS applies
 //  the name only once its policy accepts the message). A link Resource is
 //  the exception to "no proof": the Resource protocol proves it on
@@ -2199,8 +2146,8 @@ const PrivacyFilter = {
      *  `group` ({groupId, groupAction, groupSender?}: step 1's look carries
      *  no GROUP_SENDER): held here means pending or active (iOS: a group
      *  ChatEntity, which a pending invite creates). `signature` is the
-     *  message's LXMessage.signatureState, null at step 1's look (not
-     *  checked yet). */
+     *  message's signature state (messageRecord), null at step 1's look
+     *  (not checked yet). */
     groupAccepts(group, src, signature = null) {
         const s = this._groupStanding(group.groupId, src);
         const named = group.groupSender ? String(group.groupSender).toLowerCase() : src;
@@ -2234,11 +2181,11 @@ const PrivacyFilter = {
             && GroupStore.memberStatus(group.groupId, named) !== undefined ? named : src;
     },
 
-    /** Step 1, for the router (LXMRouter.acceptsSource): may a message from
+    /** Step 1, for lib/lxmf's `filter` hook (lxmfFilter): may a message from
      *  `sourceHash` (16 bytes, straight from the decrypted plaintext) be
      *  kept by any rule? A stranger's only as a group message for a group
-     *  held here: `peekGroup()` is the router's look at its group id and
-     *  action (LXMessage.peekGroupFields), asked for nobody else. Then the
+     *  held here: `peekGroup()` is the client's look at its group id and
+     *  action (peekFields, read by groupInfoOf), asked for nobody else. Then the
      *  rule is the group rule, as in step 2 (groupAccepts): an invite needs
      *  an allowlisted source, and any other action a source on that group's
      *  member list, which a stranger is not; so only a plain group message,
@@ -2285,13 +2232,13 @@ const PrivacyFilter = {
         return this.acceptsMessage(record, method);
     },
 
-    /** Step 2, for the router (LXMRouter.acceptsMessage): is this parsed
-     *  message kept? */
+    /** Step 2, for lib/lxmf's `accept` hook (lxmfAccept): is this read
+     *  message, as its record (messageRecord), kept? */
     acceptsMessage(lxmfMsg, path) {
         const src = Buffer.from(lxmfMsg.sourceHash ?? []).toString("hex");
         // A distro sent copy (RFed SPEC §17.11) is addressed to the distro
         // and reaches this client only as fan-out (_handleDistroBlob, never
-        // this router, which serves the device's own address). One that
+        // lib/lxmf's client, which serves the device's own address). One that
         // arrives here is forged or misrouted, and kept it would show the
         // user's own message as someone's incoming one, or put it in a
         // group. So it is dropped first, whoever sent it and filter on or
@@ -2776,7 +2723,7 @@ const RnsClient = {
     // The Resources an outgoing message waits on: its progress (0.10 + 0.90
     // x fraction) and the send ceiling's deferral while one moves
     // (lib/send_progress.js). The §1 watch for bulk transfers is each
-    // Resource's own (lib/rns/resource.js).
+    // Resource's own (lib/reticulum).
     _sendTransfers: new SendTransfers(),
     _onSendProgress: [],      // (convHash, msgId, progress)
     _onAttachmentState: [],   // (convHash, msgId): an attachment's `stored` changed
@@ -2942,8 +2889,8 @@ const RnsClient = {
     },
 
     /**
-     * §3, every receive path: a received reaction (lib/rns/lxmf/lxmf.js
-     * readReaction's reading, not null and not `notAMap`) applied, or dropped with one
+     * §3, every receive path: a received reaction (lib/retichat_message.js
+     * reactionOf's reading, not null and not `notAMap`) applied, or dropped with one
      * line. `chat` says where it arrived: { store, convHash, reactor, at
      * (ms), where (for the log), byPostId (a Group: REACTION_TO is the 16
      * bytes of the post's id, else the 32 of a message's LXMF hash) }. The
@@ -3071,7 +3018,7 @@ const RnsClient = {
      * Keep the attachments a received (or sent) message carries: each one's
      * bytes go to the attachment store under "<msgId>:<index>", and the record
      * gets {key, name, mime, size, sha256, field, stored}. `found` is
-     * LXMF.attachmentsFromFields's list (its `skipped` count of entries that
+     * lib/retichat_message.js attachmentsOf's list (its `skipped` count of entries that
      * could not be read is kept too, and so is `fieldsUnreadable`, a fields
      * map that could not be decoded at all: the bubble says so). Called right
      * after the record is added and before anyone is told of it. `stored`
@@ -3797,7 +3744,7 @@ const RnsClient = {
         // The key an announce brings may be one a held accept or leave
         // waits for (_holdGroupStatusChange).
         if (GroupStore.heldChanges().some(e => e.src === hash)) this._decideHeldGroupChanges();
-        this._markGroupPeerReady(hash);
+        this._markGroupPeerReady(hash, { fresh: !announce.pathResponse });
     },
 
     /**
@@ -3943,9 +3890,9 @@ const RnsClient = {
 
     /**
      * The transfer limits in the propagation node's announce, in KB of
-     * 1000 B: [3] per-transfer and [4] per-sync (LXMF/LXMRouter.py
-     * get_propagation_node_app_data; LXMF.pn_announce_data_is_valid takes
-     * int() of each). Returns {perTransferKb, perSyncKb} or null when the
+     * 1000 B: [3] per-transfer and [4] per-sync (lib/lxmf
+     * readPropagationAppData, LXMF_BEHAVIOUR.md §4; the whole part of
+     * each). Returns {perTransferKb, perSyncKb} or null when the
      * data is not a valid propagation-node announce. What they bind is in
      * lib/attachment_limits.js: the node refuses an upload over per-sync.
      */
@@ -5621,7 +5568,7 @@ const RnsClient = {
 
     /**
      * A group sync G unwrapped from the distro (GROUPS-DISTRO-DESIGN.md §11,
-     * SPEC §17.14): `read` is LXMF.distroGroupSyncFromPayload's; `facts`
+     * SPEC §17.14): `read` is group_sync.js readGroupSync's; `facts`
      * { hash (its LXMF hash), fromDistro, signedByDistro() (rule 2's check),
      * signature (hex), blob (as received) }. Rule 0, the repeat, on
      * gsync:<hash>; rules 1-4 (lib/group_sync.js groupSyncDisposition); the
@@ -5873,7 +5820,7 @@ const RnsClient = {
 
     /**
      * A membership message C unwrapped from the distro (§17.12 "Receiving"):
-     * `marker` is LXMF.distroChannelSyncFromPayload's; `facts` holds
+     * `marker` is channel_sync.js readChannelSync's; `facts` holds
      * `fromDistro` and `signedByDistro`, rules 1 and 2's facts. Rules 1-5
      * (lib/channel_sync.js channelSyncDisposition), then rule 6
      * (_applyDistroChannelSync). Returns true when C is held (applied, this
@@ -6172,8 +6119,8 @@ const RnsClient = {
     },
 
     /** Handle an incoming group message (detected by its group id, key 1 of
-     *  0xD1 or the old 0xA0: LXMessage.extractGroupFields), from the router
-     *  (the direct path, `arrival` null) or from the distro path
+     *  0xD1 or the old 0xA0: lib/retichat_message.js groupInfoOf), from
+     *  lib/lxmf's client (the direct path, `arrival` null) or from the distro path
      *  (_handleDistroBlob: `arrival` { via: "distro", blob }, the fan-out
      *  blob as received, held as it came when its group is not joined here,
      *  GROUPS-DISTRO-DESIGN.md §6.5). Returns "kept" (processed), "dropped"
@@ -6307,7 +6254,7 @@ const RnsClient = {
             return applied ? "kept" : "dropped";
         }
         // An accept or leave carries its sender's own key (RFed-spec Group.md,
-        // "Member statuses and keys"; LXMessage.fromBytes bound it, and
+        // "Member statuses and keys"; messageRecord bound it, and _recordOf
         // checked the signature under it when no key was held). It is
         // remembered as an invite chunk's key is, before anything below looks
         // for the key: an accept or leave of this member's held for it is
@@ -6593,7 +6540,7 @@ const RnsClient = {
      *  leave, from a source that is a member listed for the group and has
      *  not left, naming nobody else, and not about the user (`mine`, the
      *  group's self set, GROUPS-DISTRO-DESIGN.md §9.2). Its
-     *  signature is checked as any message's is (LXMessage.fromBytes: under a
+     *  signature is checked as any message's is (_recordOfRead: under a
      *  key held here, or the one it carries once bound), and the group rule
      *  and the verdict are those of the message arriving directly
      *  (PrivacyFilter.groupAccepts, _takeGroupStatusChange). Its destination
@@ -6635,7 +6582,7 @@ const RnsClient = {
     },
 
     /** An accept or leave from member `src` whose signature could not be
-     *  checked: no key for `src` is here yet (LXMessage "source unknown").
+     *  checked: no key for `src` is here yet (lib/lxmf's "source unknown").
      *  The LXMF source field alone is anyone's to write, so it does not
      *  count yet: it is held (GroupStore.hold, persisted and bounded) with
      *  what its signature covers, and decided once the key is here
@@ -7228,10 +7175,14 @@ const RnsClient = {
         return verified;
     },
 
-    _markGroupPeerReady(memberHash) {
+    _markGroupPeerReady(memberHash, { fresh = true } = {}) {
         // A fresh announce: a link held to the member from before may be to a
         // node that has since restarted; the next message opens a new one.
-        if (this._lxmf && this._groupPeerReady.has(memberHash)) {
+        // An answer to a path request is no such sign (lib/reticulum's
+        // `pathResponse`): it is the member's announce kept on the way, and
+        // most often answers this client's own request, made while a message
+        // to the member may already be on its link.
+        if (fresh && this._lxmf && this._groupPeerReady.has(memberHash)) {
             this._lxmf.closeLinkTo(fromHex(memberHash)).catch(() => {});
         }
         this._groupPeerReady.add(memberHash);
@@ -7567,11 +7518,9 @@ const RnsClient = {
      * Record an operation that could not run because its RFed link failed,
      * so the next announce for that service can re-drive it.
      *
-     * This is the reference's wants_download_on_path_available_from/to/timeout
-     * (LXMRouter.request_messages_from_propagation_node), which parks the
-     * intent and lets __request_messages_path_job re-call the entry point once
-     * a path exists. Same shape, different event: an announce is our proof
-     * of reachability. rfed re-announces its services every 6 hours (15
+     * LXMF's own propagation client parks what it wanted in the same way,
+     * and does it once a path exists. Same shape, different event: an
+     * announce is our proof of reachability. rfed re-announces its services every 6 hours (15
      * minutes until 2026-09-23), so an intent outlives RFED_PENDING_TIMEOUT_MS
      * only when an announce comes early; the persistent links are re-driven
      * by the exchange and the page coming back as well (_onPageResume).
@@ -7699,9 +7648,9 @@ const RnsClient = {
                 this._sendDistroOutbox(link, "recovered");
             });
             link.on("closed", () => {
-                // The janitor, mirroring LXMRouter.jobs(): a CLOSED link is
-                // cleared so the next attempt starts from scratch, and the
-                // outcome is recorded as a state rather than vanishing.
+                // A CLOSED link is cleared so the next attempt starts from
+                // scratch, and the outcome is recorded as a state rather
+                // than vanishing.
                 const current = this._rfedLinks.get(key) === link;
                 if (current) this._rfedLinks.delete(key);
                 if (this._rfedHello?.link === link) this._rfedHello = null;
@@ -11779,7 +11728,7 @@ const App = {
                     h("div", { className: "pending-text" }, "You've been invited to this group"),
                     h("div", { style: { display: "flex", gap: "8px" } },
                         h("button", { className: "btn btn-primary btn-sm", "data-group-action": "", disabled: greyed,
-                            onClick: () => this._acceptGroupInvite(g.groupId) }, "Accept"),
+                            onClick: () => this._acceptGroupInvite(g.groupId).catch((e) => console.error(`[retichat] 👥 Accepting group ${g.groupId.slice(0,8)} failed: ${e?.stack ?? e}`)) }, "Accept"),
                         h("button", { className: "btn btn-danger btn-sm", "data-group-action": "", disabled: greyed,
                             onClick: () => this._declineGroupInvite(g.groupId) }, "Decline"),
                     ),
@@ -14091,7 +14040,7 @@ const App = {
             body.appendChild(
                 h("div", { className: "btn-row", style: { marginBottom: "16px" } },
                     h("button", { className: "btn btn-primary", "data-group-action": "", disabled: greyed,
-                        onClick: () => { this.state.showGroupInfo = false; this.render(); this._acceptGroupInvite(g.groupId); } },
+                        onClick: () => { this.state.showGroupInfo = false; this.render(); this._acceptGroupInvite(g.groupId).catch((e) => console.error(`[retichat] 👥 Accepting group ${g.groupId.slice(0,8)} failed: ${e?.stack ?? e}`)); } },
                         "✅ Accept Invite"),
                     h("button", { className: "btn btn-danger", "data-group-action": "", disabled: greyed,
                         onClick: () => { this.state.showGroupInfo = false; this.render(); this._declineGroupInvite(g.groupId); } },
@@ -14519,12 +14468,12 @@ window.RetichatTest = {
         };
     },
     async adoptDistro(privHex) {
-        DistroManager.importHex(privHex);
+        await DistroManager.importHex(privHex);
         await RnsClient._registerDistro();
         return this.distro();
     },
     async generateDistro() {
-        const hash = DistroManager.generate();
+        const hash = await DistroManager.generate();
         await RnsClient._registerDistro();
         return { hash, privHex: DistroManager.exportHex(), ...this.distro() };
     },
@@ -14600,7 +14549,7 @@ RetichatTest commands:
   .messages(hash) — show messages for contact (or all if no hash)
   .send(hash,msg) — send a test message to contact hash
   .ping(hash)     — check if contact has public key
-  .raw()          — dump raw RNS/LXMF internals
+  .raw()          — the endpoint's, the interface's and LXMF's own state
 
 Harness (headless):
   .ready          — promise resolving when the interface is online
@@ -14636,8 +14585,8 @@ Harness (headless):
             tab: ActiveTab.held ? "active" : "inactive",
             contacts: ContactStore.getAll().length,
             // Link state per RFed aspect, and anything parked waiting for the
-            // next announce. A failed link used to be invisible; this is the
-            // reference's PR_* state made inspectable.
+            // next announce. A failed link used to be invisible; its state is
+            // shown here.
             rfedLinks: Object.fromEntries(RnsClient._rfedLinkState),
             rfedPending: [...RnsClient._rfedPending.keys()],
         };
@@ -14710,22 +14659,22 @@ Harness (headless):
     },
 
     raw() {
-        const rns = RnsClient._endpoint;
-        const lxmf = RnsClient._lxmf;
-        const iface = rns?.interfaces?.[0];
-        const dests = rns?._destinations ? [...rns._destinations.keys()].map(k => k.slice(0,12) + '...') : [];
-        console.log({
+        const endpoint = RnsClient._endpoint;
+        const iface = RnsClient._iface;
+        const links = endpoint ? endpoint.links() : [];
+        const raw = {
             ownHash: RnsClient.ownHash,
-            lxmfDestHash: lxmf?.destination?.hash?.toString("hex")?.slice(0,12) + '...',
-            lxmfDestType: lxmf?.destination?.type,
-            lxmfDestDirection: lxmf?.destination?.direction,
-            interfaceId: iface?._interfaceId?.slice(0,12) + '...',
-            interfaceRegistered: iface?.isRegistered,
-            pollIntervalMs: iface?._pollIntervalMs,
-            outboundQueueLen: iface?._outboundQueue?.length ?? 0,
-            registeredDests: dests.length,
-            destHashes: dests.slice(0, 10),
-        });
+            lxmfAddress: RnsClient._lxmf?.addressHex ?? null,
+            interfaceId: iface?.interfaceId ?? null,
+            interfaceRegistered: iface?.isRegistered ?? false,
+            interfaceUp: iface?.isUp ?? false,
+            interfaceDown: iface?.isDown ?? false,
+            interfaceStopped: iface?.stoppedReason ?? null,
+            lastSend: iface?.lastSend ?? null,
+            links: links.map((link) => ({ id: toHex(link.id ?? []).slice(0, 12), state: link.state, rtt: link.rtt ?? null })),
+        };
+        console.log(raw);
+        return raw;
     },
 };
 console.log('[retichat] 🧪 RetichatTest helpers loaded. Type RetichatTest.help()');
