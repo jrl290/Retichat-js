@@ -1,0 +1,73 @@
+# lib/lxmf: the web client's LXMF code
+
+Written from `LXMF_BEHAVIOUR.md` (§ numbers below are its sections) on the
+browser's Reticulum library in `lib/reticulum/`. ES modules on WebCrypto; no
+build step. Import from `lib/lxmf/index.js`.
+
+```js
+import { Endpoint, Identity } from '../reticulum/index.js';
+import { PostInterface } from '../post/post_interface.js';
+import { LxmfClient } from './index.js';
+
+const endpoint = new Endpoint();
+const iface = new PostInterface({ url, identity });
+endpoint.attach(iface);
+const lxmf = new LxmfClient({ endpoint, identity, store, filter, accept });
+await lxmf.start();                 // the user's lxmf.delivery, with ratchets
+lxmf.announceWith(iface);           // on each registration, then every 300 s while up
+iface.start();
+
+lxmf.on('message', ({ message, validity, method }) => { /* message.text, message.fields */ });
+const message = await lxmf.compose({ to: contactAddress, content: 'Hello' });
+const outgoing = lxmf.send(message);            // the web client's plan (§6.4, §6.3)
+outgoing.on('delivered', (how) => { /* 'opportunistic', 'direct' or 'notification' */ });
+
+await lxmf.setPropagationNode(rfedNodeAddress);  // its lxmf.propagation
+await lxmf.fetch();                               // /get, the web client's way (§7.5)
+```
+
+## LxmfClient
+
+Options: `endpoint`, `identity` (with its private key), `store` (`{ get(key),
+set(key, value) }`, async, kept across reloads: the seen hashes, the
+transient ids held, the tickets, the node's costs, the ratchets), `filter`
+(the privacy filter of §7.4, asked first with `{ source, sourceHex, method,
+peekFields }`: 'source' keeps the source, 'group' lets a Group message in,
+false drops the message unread and unproved), `accept` (`({ message,
+validity, method, kept })`: false refuses a message before its proof),
+`displayName` (the Announce Display Name; empty by default).
+
+| Member | What it does |
+|---|---|
+| `start()` | Adds `lxmf.delivery` (ratchets; links taken; message Resources up to 1,000,000 bytes, §7.2) and loads what is kept. |
+| `announce()`, `announceWith(postInterface)` | `[name or nil, nil, []]` (§4.1); with the interface, on each registration and every 300 s while up. |
+| `compose({ to, content, title, fields, notify, timestamp })` | A Message; with `notify` (the default) field 0c carries a new delivery-notification ticket (§9). |
+| `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. |
+| `setPropagationNode(hash)` | The node the client uploads to and fetches from; its announce sets the stamp cost (§8.3). |
+| `fetch()` | `/get`: the list, one message at a time, held ones skipped, one purge at the end (§7.5). |
+| `receivePropagated(data)` | A message the RFed node pushed (an LXMF data), taken once. |
+| `ticketFor(source)` | The ticket remembered for a source (§8.2). |
+| `idle()` | Settles once nothing the client started is in flight (tests). |
+
+Events: `message` (`{ message, validity, method, transientId }`; `validity`
+is 'validated', 'invalid' or 'source unknown'), `notification` (a delivery
+notification, never a message), `node` (the node's announced costs).
+
+`OutgoingMessage`: `state` (queued, sending, sent, delivered, failed),
+`methods`, `delivered` (a promise), `deliveredBy`, `transientId`, events
+`sent` (the node took the propagated copy), `delivered`, `failed`.
+
+## The codecs
+
+`packMessage`, `readMessage`, `validityOf` (§5); `deliveryAppData`,
+`distroAppData`, `readDeliveryAppData`, `readPropagationAppData` (§4);
+`workblock`, `stampValue`, `findStamp`, `ticketStamp` (§8); `lxmfData`,
+`transientIdOf`, `stampCostFor`, `propagationStamp`, `packUpload`,
+`openLxmfData` (§6.3, §7.3); `checkPayload` (§2's refusals); the field
+helpers of §9 in `fields.js`.
+
+## Tests
+
+From the repository root: `node --test --test-force-exit lxmf-tests/*.test.js`
+(the vectors, byte for byte, and the rules they do not pin).
+`lxmf-tests/refresh-reticulum.sh` copies the Reticulum library in again.
