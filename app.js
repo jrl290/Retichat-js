@@ -39,14 +39,14 @@ import {
     DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, attachmentsOf, carriesAttachment, setAttachmentFields, outgoingImage,
     mimeForName, isImageAttachment, sentHashOf, outgoingReaction, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
 } from "./lib/retichat_message.js";
-import { channelIdentity, channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
+import { channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
 import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
+import { isRefusal, refuseAsPython } from "./lib/msgpack_keys.js";
 import DistroManager from "./lib/distro.js";
 import { TabLock } from "./lib/tab_lock.js";
 import {
     clean as cleanDisplayName,
     cleanAnnounce as cleanAnnounceName,
-    decodePayload as decodeDisplayName,
     applyToFields as applyDisplayName,
     acceptMessageNameAt,
     contactName,
@@ -56,7 +56,7 @@ import {
     migrateOwnDisplayName,
 } from "./lib/display_name.js";
 import { NameLedger, ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
-import { ChannelMembership, channelSyncDisposition, channelSyncFields } from "./lib/channel_sync.js";
+import { ChannelMembership, channelSyncDisposition, channelSyncFields, readChannelSync } from "./lib/channel_sync.js";
 import { applyGroupFields, GROUP_ENTRIES_IN_RETICHAT_FIELD, setSentHash } from "./lib/retichat_field.js";
 import { senderKeyEntry, statusChangeVerdict, packedMessage, packedHeld } from "./lib/group_status.js";
 import { AttachmentStore, attachmentKey, keysOf } from "./lib/attachment_store.js";
@@ -66,7 +66,7 @@ import * as Rfed from "./lib/rfed.js";
 import { BackupState, NodesHeard, OneRunAtATime, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
-import { groupSyncFields, groupSyncDisposition, inviteMembers } from "./lib/group_sync.js";
+import { groupSyncFields, groupSyncDisposition, inviteMembers, readGroupSync, groupEntriesOfPayload } from "./lib/group_sync.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import { HeldGroupArrivals, FilteredInvites, DistroLeftGroups, KnownSiblings } from "./lib/group_distro.js";
 import { MAX_ATTACHMENTS, attachmentRefusal, estimatePackedSize, formatSize } from "./lib/attachment_limits.js";
@@ -2662,6 +2662,8 @@ const RnsClient = {
     _homeLinks: new WeakSet(),
     // Received messages are taken one after another (connect).
     _messageChain: Promise.resolve(),
+    // Distro blobs are handled one after another (_handleDistroBlob).
+    _distroBlobs: Promise.resolve(),
     // The held accepts and leaves are decided one run at a time.
     _heldDecisions: Promise.resolve(),
     // The links of their own open now (_rfedVisit), closed by disconnect().
@@ -3706,6 +3708,16 @@ const RnsClient = {
             record.signatureValidated = validity === Validity.VALIDATED;
         }
         return record;
+    },
+
+    /** The record (_recordOf) of a message read off lib/lxmf's own paths
+     *  (a Distro blob, a Group status element): its signature checked under
+     *  the key held for its source, as lib/lxmf checks the messages it
+     *  receives, and for an accept or a leave the key it carries. */
+    async _recordOfRead(message, method) {
+        const known = this._knownIdentity(toHex(message.sourceHash));
+        const validity = known ? await validityOf(message, known) : Validity.SOURCE_UNKNOWN;
+        return this._recordOf({ message, validity, method });
     },
 
     /** The identity lib/lxmf checks a source's signatures with: the key the
@@ -5868,11 +5880,20 @@ const RnsClient = {
      * device's own echo, or stale: each recorded as seen), false when it is
      * dropped (rules 1, 2 and 4, each with a log line).
      */
-    _handleDistroChannelSync(marker, facts) {
+    async _handleDistroChannelSync(marker, facts) {
+        // The rules ask for the channel hash at once, and the Channel
+        // identity is worked out asynchronously (rfed_channel.js): worked
+        // out first, only for a message D signed (rules 1 and 2) that names
+        // a channel, so nobody else's message makes this device work one out.
+        const named = facts.fromDistro && facts.signedByDistro ? marker.sync?.name ?? null : null;
+        const namedHash = named ? toHex(await channelHash(named)) : null;
         const disposition = channelSyncDisposition(marker, {
             fromDistro: facts.fromDistro, signedByDistro: facts.signedByDistro,
             ownDeviceHex: this.ownHash ?? ownLxmfDestinationHash(),
-            channelHashOf: (name) => channelIdentity(name).hash.toString("hex"),
+            channelHashOf: (name) => {
+                if (name !== named) throw new Error(`the channel hash of #${name} was not worked out`);
+                return namedHash;
+            },
             recordOf: (channelHash) => ChannelMembershipStore.get(channelHash),
         });
         const { verdict } = disposition;
@@ -6594,8 +6615,7 @@ const RnsClient = {
             read = null;
         }
         if (!read) return "not an LXMF message";
-        const known = this._knownIdentity(toHex(read.sourceHash));
-        const message = await this._recordOf({ message: read, validity: known ? await validityOf(read, known) : Validity.SOURCE_UNKNOWN, method: "status" });
+        const message = await this._recordOfRead(read, "status");
         const info = message.groupInfo;
         if (!info) return "no group id";
         if (info.groupId !== groupId) return "about another group";
@@ -6850,7 +6870,7 @@ const RnsClient = {
      *  device of D sent it. */
     _ownGroupMemberKey(signer = null) {
         if (signer?.isDistro) {
-            const publicKey = signer.identity?.getPublicKey()?.toString("hex");
+            const publicKey = signer.identity?.publicKey ? toHex(signer.identity.publicKey) : null;
             if (!publicKey || !/^[0-9a-f]{128}$/i.test(publicKey)) throw new Error("The distro's own key is not available");
             return senderKeyEntry(signer.hash, publicKey);
         }
@@ -7430,7 +7450,7 @@ const RnsClient = {
      * either, and the log says so.
      */
     _onRfedLinkAnnounce(event) {
-        const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
+        const identityHash = event.announce.identity?.hashHex ?? "";
         if (!this._cfg.rfedNodeHash || !identityHash) return;
         const announce = Rfed.readNodeAnnounce(event.announce.appData);
         if (announce) this._onNodeHeard(identityHash, announce, event);
@@ -7501,7 +7521,7 @@ const RnsClient = {
     },
 
     _markRfedServiceReady(aspects, event) {
-        const identityHash = event.announce.identity?.hash?.toString("hex") ?? "";
+        const identityHash = event.announce.identity?.hashHex ?? "";
         if (identityHash !== this._rfedNodeInUse()) return;
         // Harvest the RFed public key from the announce.
         //
@@ -8442,9 +8462,9 @@ const RnsClient = {
      */
     _onNodeHeard(node, announce, event) {
         const usable = Rfed.nodeUsable(announce);
-        const key = event.announce.identity?.getPublicKey?.()?.toString("hex") ?? null;
+        const key = event.announce.publicKey ? toHex(event.announce.publicKey) : null;
         const known = this._nodesHeard.get(node);
-        this._nodesHeard.hear(node, { announce, usable, hops: Number.isInteger(event.hops) ? event.hops : null, key, event });
+        this._nodesHeard.hear(node, { announce, usable, hops: Number.isInteger(event.announce.hops) ? event.announce.hops : null, key, event });
         if (announce.backup) this._backupRefused.delete(node);
         if (node === this._cfg.rfedNodeHash) {
             if (!usable) return;
@@ -8457,7 +8477,7 @@ const RnsClient = {
             this._takeNamedBackup(this._nodesHeard.get(node));
         }
         if (!usable) return;
-        if (!known) console.log(`[retichat] 🛟 RFed node "${announce.name}" ${node.slice(0,8)} heard, ${event.hops ?? "?"} hop(s) away${announce.backup ? ", takes backups" : ""}`);
+        if (!known) console.log(`[retichat] 🛟 RFed node "${announce.name}" ${node.slice(0,8)} heard, ${event.announce.hops ?? "?"} hop(s) away${announce.backup ? ", takes backups" : ""}`);
         const backup = this._backupNode();
         if (node === backup) {
             if (key) this._backup.setPublicKey(node, key);
@@ -8867,8 +8887,8 @@ const RnsClient = {
             const appData = this._distroAppData();
             let due = null;
             if (after.registerDistros.includes(mine)) {
-                const signature = Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.getPublicKey());
-                if (await ask(Rfed.PATH.DISTRO_REGISTER, Rfed.distroRegister(DistroManager.identity.getPublicKey(), signature), "the Distro registered")) {
+                const signature = await Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.publicKey);
+                if (await ask(Rfed.PATH.DISTRO_REGISTER, Rfed.distroRegister(DistroManager.identity.publicKey, signature), "the Distro registered")) {
                     due = "registered: the node holds none";
                 }
             } else if (after.announceDistros.includes(mine)) {
@@ -8877,7 +8897,7 @@ const RnsClient = {
                 due = this._backup.distroAnnounceDue(backup, mine, appData.toString("hex"), RFED_DISTRO_ANNOUNCE_AGAIN_MS);
             }
             if (due) {
-                const announce = Rfed.distroAnnounceData(DistroManager.identity, { appData });
+                const announce = await Rfed.distroAnnounceData(DistroManager.identity, { appData });
                 if (await ask(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false), `the Distro's announce (${due})`)) {
                     this._backup.setDistroAnnounced(backup, mine, appData.toString("hex"));
                 }
@@ -9103,7 +9123,7 @@ const RnsClient = {
                     console.warn(`[distro] 📬 PULL at ${at} not answered with a page (${Rfed.describe(page)})`);
                     break;
                 }
-                for (const message of page.items) this._handleDistroBlob(message.subarray(0, 16), message);
+                for (const message of page.items) await this._handleDistroBlob(message.subarray(0, 16), message);
                 items += page.items.length;
                 more = page.more && page.items.length > 0;
             }
@@ -9394,8 +9414,8 @@ const RnsClient = {
         let inFlight = null;
         inFlight = (async () => {
             try {
-                const distroPubKey = DistroManager.identity.getPublicKey();
-                const signature = Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.getPublicKey());
+                const distroPubKey = DistroManager.identity.publicKey;
+                const signature = await Rfed.distroRegistrationSignature(DistroManager.identity, IdMgr.id.publicKey);
                 const read = await this._rfedAsk(Rfed.PATH.DISTRO_REGISTER, Rfed.distroRegister(distroPubKey, signature));
                 // Answered after disconnect(): the stopped connection's answer
                 // decides nothing for the next one.
@@ -9467,11 +9487,7 @@ const RnsClient = {
      *  cost; the SF_RFED_DISTRO flag, by which every reader recognises a
      *  distro address. */
     _distroAppData() {
-        return MsgPack.pack([
-            OwnNames.announce ? Buffer.from(OwnNames.announce, "utf8") : null,
-            null,
-            [LXMF.SF_RFED_DISTRO],
-        ]);
+        return Buffer.from(distroAppData(OwnNames.announce || null));
     },
 
     /** Why the distro `distro`'s announce is due at this node although the
@@ -9506,7 +9522,7 @@ const RnsClient = {
         const endpoint = this._endpoint;
         try {
             const appData = this._distroAppData();
-            const announce = Rfed.distroAnnounceData(DistroManager.identity, { appData });
+            const announce = await Rfed.distroAnnounceData(DistroManager.identity, { appData });
             const read = await this._rfedAsk(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false));
             if (this._endpoint !== endpoint) {
                 // disconnect() closed the link under it: cancelled, not failed.
@@ -9600,7 +9616,7 @@ const RnsClient = {
                 }
                 console.log(`[distro] 📬 PULL returned ${page.items.length} message(s), more=${page.more}`);
                 for (const message of page.items) {
-                    this._handleDistroBlob(message.subarray(0, 16), message);
+                    await this._handleDistroBlob(message.subarray(0, 16), message);
                 }
                 got.push(...page.items);
                 outcome.blobs += page.items.length;
@@ -9713,82 +9729,109 @@ const RnsClient = {
 
     /**
      * GROUPS-DISTRO-DESIGN.md §6.1 step 2 on the distro path: a group
-     * message (`entries` from LXMF.groupEntriesOfPayload: a GROUP_ID entry in
-     * either form, of any type, and no distro marker). It is keyed by its
-     * LXMF hash (§6.2: same-millisecond invite chunks share their src:ts),
-     * and handed to the group handler the direct path uses, with the
-     * signature verdict the receipt gives (LXMessage.fromBytes: the carried
-     * key bound, §7), or held (§6.5). It never reaches the DM path: no
+     * message (`entries` from group_sync.js groupEntriesOfPayload: a GROUP_ID
+     * entry in either form, of any type, and no distro marker). It is keyed
+     * by its LXMF hash (§6.2: same-millisecond invite chunks share their
+     * src:ts), and handed to the group handler the direct path uses, as the
+     * same record (`record`, _recordOfRead: the carried key bound, §7), or
+     * held (§6.5). It never reaches the DM path: no
      * contact, chat, DM message or DM notification is made for it. Its key
      * is recorded only when it is kept; dropped or held, it is forgotten
      * (§6.2). Returns true when kept or held here (the rfed.link
      * acknowledgement), false when dropped.
      */
-    _handleDistroGroupMessage(data, destHash, decrypted, srcHex, entries) {
+    _handleDistroGroupMessage(data, record, srcHex, entries) {
         if (!entries.group_id) {
             console.log(`[distro] 👥 Dropped a group message from ${srcHex.slice(0,12)}: its GROUP_ID is not 32 hex characters (§6.1)`);
             return false;
         }
-        const lxmfMsg = LXMessage.fromBytes(decrypted, destHash);
-        // The entries the classification read (groupEntriesOfPayload), from
-        // the same bytes by the same rule (LXMessage.groupInfo; RFed SPEC
-        // §17.14 "Repeated keys"). Until 2026-10-11 they came from msgpackr's
-        // map: a repeated GROUP_ACTION was classified by its first entry and
-        // acted on by its last, and a group message beside an unknown ext
-        // was dropped here as unreadable.
-        const info = lxmfMsg ? LXMessage.groupInfo(lxmfMsg) : null;
-        if (!lxmfMsg || !lxmfMsg.hash || !info) {
+        // The entries the classification read (groupEntriesOfPayload), by
+        // the same rule from the fields as the phones key them (RFed SPEC
+        // §17.14 "Repeated keys"; lib/retichat_message.js groupInfoOf).
+        // Until 2026-10-11 they came from msgpackr's map: a repeated
+        // GROUP_ACTION was classified by its first entry and acted on by its
+        // last, and a group message beside an unknown ext was dropped here
+        // as unreadable.
+        const info = record.groupInfo;
+        if (!info) {
             console.log(`[distro] 👥 Dropped a group message for group ${entries.group_id.slice(0,8)} from ${srcHex.slice(0,12)}: it cannot be read`);
             return false;
         }
-        const hash = Buffer.from(lxmfMsg.hash).toString("hex");
+        const hash = toHex(record.hash);
         const key = `grp:${hash}`;
         if (DistroSeen.check(key)) {
             Harness.event("distro-dup", { src: srcHex.slice(0, 12), group: entries.group_id.slice(0, 8) });
             console.log(`[distro] ↩︎ duplicate group message, ignoring (${srcHex.slice(0,12)} ${hash.slice(0,12)})`);
             return true;
         }
-        const verdict = this._handleGroupMessage(lxmfMsg, srcHex, lxmfMsg.content, { ...info, groupId: entries.group_id },
+        const verdict = this._handleGroupMessage(record, srcHex, record.content.toString(), { ...info, groupId: entries.group_id },
             { via: "distro", blob: data, hash });
         if (verdict === "kept") return true;
         DistroSeen.forget(key);
         return verdict === "held";
     },
 
+    /** A blob the distro's node handed over (fan-out, PULL, or a held
+     *  arrival replayed): handled after every blob before it, one at a time
+     *  and in the order they came (_handleDistroBlobNow), as the synchronous
+     *  handler took them. Resolves to whether it was kept or held here. */
     _handleDistroBlob(distroHash, blob) {
+        const turn = this._distroBlobs.then(() => this._handleDistroBlobNow(distroHash, blob));
+        this._distroBlobs = turn.catch(() => false);
+        return turn;
+    },
+
+    async _handleDistroBlobNow(distroHash, blob) {
         try {
             const data = Buffer.from(blob);
             if (data.length < 48) return false;
             // blob format: [dest_hash(16) | EC_encrypted(lxmf_data)]
-            const destHash = data.slice(0, 16);
+            const destHash = data.subarray(0, 16);
             const myLxmfHash = DistroManager.lxmfDeliveryHash;
             if (!destHash.equals(Buffer.from(myLxmfHash, "hex"))) {
                 console.log(`[distro] Blob not for us: ${destHash.toString("hex").slice(0,12)}`);
                 return false;
             }
             // Decrypt with distro identity
-            const decrypted = DistroManager.identity.decrypt(data.slice(16));
+            const opened = await DistroManager.identity.decrypt(data.subarray(16));
+            const decrypted = opened ? Buffer.from(opened.plaintext) : null;
             if (!decrypted || decrypted.length < 80) return false;
-            const srcHash = decrypted.slice(0, 16);
-            const payloadBytes = decrypted.slice(80);
-            // LXMessage.decodePayload: a payload that repeats a key, has a
-            // key Python cannot hash or nests past depth 493 is refused
-            // whole here, before any field is read, with one line, as Python
-            // LXMF refuses it (RFed SPEC §17.14 "Repeated keys", "Unhashable
-            // keys", "Nesting"; the catch below adds none); a fields map that cannot be
-            // decoded costs the fields (and so the attachments), never the
-            // message (Android 702e5fb: such a map from a stranger lost the
-            // text for good, and every later copy was deduped as seen).
-            const payload = LXMessage.decodePayload(payloadBytes, `distro message from ${srcHash.toString("hex").slice(0, 12)}`);
-            const { timestamp: ts, content: contentBin, fields: fieldsMap } = payload;
-            const content = Buffer.from(contentBin || []).toString();
+            const srcHash = decrypted.subarray(0, 16);
             const srcHashHex = srcHash.toString("hex");
-            const found = payload.attachments;
-            const unreadable = found.skipped || payload.fieldsUnreadable;
+            const payloadBytes = decrypted.subarray(80);
+            // A payload that repeats a key, has a key Python cannot hash or
+            // nests past depth 493 is refused whole here, before any field
+            // is read, with one line, as Python LXMF refuses it (RFed SPEC
+            // §17.14 "Repeated keys", "Unhashable keys", "Nesting";
+            // msgpack_keys.js refuseAsPython; the catch below adds none).
+            // Then lib/lxmf reads it, its fields keyed as the phones key
+            // them; an ext it does not know is kept as read, so the fields
+            // (and the attachments) are never lost to one (Android 702e5fb:
+            // such a map from a stranger lost the text for good, and every
+            // later copy was deduped as seen).
+            refuseAsPython(payloadBytes, `distro message from ${srcHashHex.slice(0, 12)}`);
+            const message = await readMessage(Uint8Array.from(Buffer.concat([destHash, decrypted])));
+            if (!message) {
+                console.log(`[distro] A message from ${srcHashHex.slice(0,12)} is no LXMF message — dropped`);
+                return false;
+            }
+            const record = await this._recordOfRead(message, "distro");
+            const { fields } = record;
+            const routing = routingFieldsOf(fields);
+            const ts = record.timestamp;
+            const content = record.content.toString();
+            const found = record.attachments;
+            const unreadable = found.skipped || record.fieldsUnreadable;
+            // Whether D signed it, not just addressed it from D: anyone can
+            // encrypt to D's announced public key and claim source D. Its
+            // LXMF signature checked under D's own key, over the payload as
+            // signed (a stamp left out: lib/lxmf validityOf). §17.11 rule 2,
+            // §17.12 rule 2, §11.1 rule 2.
+            const distroSigned = (await validityOf(message, DistroManager.identity)) === Validity.VALIDATED;
 
             // RFed SPEC §17.12: a channel membership message from another
             // device of this distro (handled below, after the §17.11 copy).
-            const channelSync = LXMF.distroChannelSyncFromPayload(payloadBytes);
+            const channelSync = readChannelSync(payloadBytes);
 
             // GROUPS-DISTRO-DESIGN.md §6.1 step 2, ahead of the src:ts key: a
             // group message goes to the group handler, never to the DM path
@@ -9798,26 +9841,25 @@ const RnsClient = {
             // §11), beside the §17.12 one and ahead of the src:ts key: judged
             // on its LXMF hash (gsync:<hash>), its rules and its apply table
             // (_handleDistroGroupSync).
-            const groupSync = channelSync ? null : LXMF.distroGroupSyncFromPayload(payloadBytes, myLxmfHash);
+            const groupSync = channelSync ? null : readGroupSync(payloadBytes, myLxmfHash);
             if (groupSync) {
-                const hashedPart = Buffer.concat([destHash, srcHash, LXMessage.signedPayload(payloadBytes)]);
                 return this._handleDistroGroupSync(groupSync, {
-                    hash: Cryptography.fullHash(hashedPart).toString("hex"),
+                    hash: toHex(message.hash),
                     fromDistro: srcHashHex === myLxmfHash,
-                    signedByDistro: () => DistroManager.identity.validate(decrypted.slice(16, 80), Buffer.concat([hashedPart, Cryptography.fullHash(hashedPart)])),
-                    signature: decrypted.slice(16, 80).toString("hex"),
+                    signedByDistro: () => distroSigned,
+                    signature: toHex(message.signature),
                     blob: data,
                 });
             }
             // Read from the payload's bytes, as the phones' unwrap reads them
-            // (LXMF.groupEntriesOfPayload): a fields map msgpackr cannot
-            // decode (an ext type it does not know) still shows its group,
-            // and the message is dropped in the group branch, said, never
-            // filed as a DM (§6.4). Until the review of 96fffd9 it was read
-            // from the decoded map, empty for such a message, and the
+            // (group_sync.js groupEntriesOfPayload): a fields map msgpackr
+            // could not decode (an ext type it did not know) still shows its
+            // group, and the message is dropped in the group branch, said,
+            // never filed as a DM (§6.4). Until the review of 96fffd9 it was
+            // read from the decoded map, empty for such a message, and the
             // message went down the DM path.
-            const groupEntries = channelSync ? null : LXMF.groupEntriesOfPayload(payloadBytes);
-            if (groupEntries?.has_group_id) return this._handleDistroGroupMessage(data, destHash, decrypted, srcHashHex, groupEntries);
+            const groupEntries = channelSync ? null : groupEntriesOfPayload(payloadBytes);
+            if (groupEntries?.has_group_id) return this._handleDistroGroupMessage(data, record, srcHashHex, groupEntries);
 
             // Idempotency: the same blob is delivered more than once (see
             // DistroSeen). Drop repeats before they reach the store, or the
@@ -9828,7 +9870,7 @@ const RnsClient = {
             // millisecond would otherwise be one, and the devices would end
             // in different states (§17.12 rule 5).
             const dedupKey = channelSync
-                ? `${srcHashHex}:${ts}:${Cryptography.fullHash(Buffer.concat([destHash, srcHash, LXMessage.signedPayload(payloadBytes)])).toString("hex").slice(0, 16)}`
+                ? `${srcHashHex}:${ts}:${toHex(message.hash).slice(0, 16)}`
                 : `${srcHashHex}:${ts}`;
             if (DistroSeen.check(dedupKey)) {
                 Harness.event("distro-dup", { src: srcHashHex.slice(0, 12), ts });
@@ -9838,18 +9880,6 @@ const RnsClient = {
             // Nothing kept: un-record it, so a later copy is not answered
             // "already held" (see above), and tell the caller.
             const dropped = () => { DistroSeen.forget(dedupKey); return false; };
-            // Whether the message is signed by D's key, not just addressed
-            // from D: anyone can encrypt to D's announced public key and claim
-            // source D. LXMF signs dest | src | payload | SHA-256(dest | src |
-            // payload) over the four-element payload; a fifth element (a
-            // stamp) is appended after signing, so it is left out here as
-            // LXMessage.unpack_from_bytes leaves it out (LXMessage.signedPayload,
-            // from the received bytes). §17.11 rule 2 and §17.12 rule 2.
-            const signedByDistro = () => {
-                const hashedPart = Buffer.concat([destHash, srcHash, LXMessage.signedPayload(payloadBytes)]);
-                const signature = decrypted.slice(16, 80);
-                return DistroManager.identity.validate(signature, Buffer.concat([hashedPart, Cryptography.fullHash(hashedPart)]));
-            };
 
             // RFed SPEC §17.11 sent-message sync: another device of this
             // distro sent a message as the distro and propagated a copy here.
@@ -9860,13 +9890,12 @@ const RnsClient = {
             // Dedupe above already recorded it (same src:ts key as every
             // fan-out message), so a copy that arrives by stream and by PULL
             // is stored once, and an own echo stays dropped on re-delivery.
-            // Read from the payload's bytes under integer keys only, a str
-            // or bin each (LXMessage.groupFieldsOfPayload, LXMF.customText),
-            // as distro.rs sent_marker_from_fields reads it for the phones
-            // (as_u64 keys), never from msgpackr's map: until 2026-10-11 an
-            // array [R] in 0xFC was R here, a float key 251.0 the marker.
-            const entryFields = LXMessage.groupFieldsOfPayload(payloadBytes);
-            const sentCopy = LXMF.distroSentCopyFromFields(entryFields);
+            // Read from the fields as the phones key them (integer keys of
+            // any width, a float key no field: lib/lxmf), a str or bin each
+            // (lib/retichat_message.js customText), never from msgpackr's
+            // map: until 2026-10-11 an array [R] in 0xFC was R here, a float
+            // key 251.0 the marker.
+            const sentCopy = distroSentCopy(routing);
             if (sentCopy) {
                 // SPEC §17.11 receive rules, in order; the first drop ends it.
                 // Rule 1, source.
@@ -9876,7 +9905,7 @@ const RnsClient = {
                 }
                 // Rule 2, signature. Stored as "me", so the source must really
                 // be the distro's key, not just its address (signedByDistro).
-                if (!signedByDistro()) {
+                if (!distroSigned) {
                     console.warn(`[distro] ⚠️ Sent-copy for ${sentCopy.toHex?.slice(0,12) ?? "?"} fails the distro signature — dropped (§17.11 rule 2)`);
                     return dropped();
                 }
@@ -9899,7 +9928,7 @@ const RnsClient = {
                 // made as the distro, in the chat with the recipient: applied
                 // there as the distro's reaction, by M's REACTION_TO, and no
                 // bubble, row or chat is made for it.
-                const reaction = LXMF.reactionOfPayload(payloadBytes);
+                const reaction = record.reaction;
                 if (reaction && !reaction.notAMap) {
                     this._learnDistroSibling(myLxmfHash, sentCopy.byHex, "a sent-copy");
                     const applied = this._takeReaction(reaction, { store: MsgStore, convHash: recipientHex, reactor: myLxmfHash,
@@ -9924,16 +9953,16 @@ const RnsClient = {
                 const placeholder = !content.trim() && !found.length && !unreadable;
                 // M's LXMF hash, when the copy names it (key 12): a
                 // reaction to M then finds it here (§5.2).
-                const sentHash = LXMF.sentHashFromFields(entryFields);
-                const record = MsgStore.add(recipientHex, {
+                const sentHash = sentHashOf(fields);
+                const row = MsgStore.add(recipientHex, {
                     dir: "out", content: placeholder ? DISTRO_ATTACHMENT_PLACEHOLDER : content, status: "sent",
                     srcHash: myLxmfHash, destHash: recipientHex, via: "distro",
                     timestamp: sentTimeMs(ts),
                     ...(sentHash ? { lxmfHash: sentHash } : {}),
                 });
                 const stored = found.length || unreadable
-                    ? this._keepAttachments(MsgStore, recipientHex, record, found, payload.fieldsUnreadable)
-                    : record;
+                    ? this._keepAttachments(MsgStore, recipientHex, row, found, record.fieldsUnreadable)
+                    : row;
                 ContactStore.touch(recipientHex);
                 console.log(`[distro] 📤 Synced sent message to ${recipientHex.slice(0,12)} from device ${sentCopy.byHex.slice(0,12)}: "${content.slice(0,60)}"`);
                 // §9.1 (GROUPS-DISTRO-DESIGN.md): its 0xFD is a device of D.
@@ -9948,10 +9977,10 @@ const RnsClient = {
             // test below, which C also passes: it carries an empty 0x0C and no
             // content so that clients older than §17.12 drop it.
             if (channelSync) {
-                return this._handleDistroChannelSync(channelSync, {
+                return (await this._handleDistroChannelSync(channelSync, {
                     fromDistro: srcHashHex === myLxmfHash,
-                    signedByDistro: srcHashHex === myLxmfHash && signedByDistro(),
-                }) ? true : dropped();
+                    signedByDistro: srcHashHex === myLxmfHash && distroSigned,
+                })) ? true : dropped();
             }
 
             // A Distro control message this build does not act on (a kind a
@@ -9959,7 +9988,7 @@ const RnsClient = {
             // Address) is no message: until 2026-10-24 it was stored as one,
             // "[Attachment not available …]" from the Distro Address in the
             // chat list (James: none of our sync packets may make a chat).
-            const distroType = LXMF.distroControlType(entryFields);
+            const distroType = distroControlType(routing);
             if (distroType !== null) {
                 console.log(`[distro] Distro control message ${distroType} from ${srcHashHex.slice(0,12)} is no kind this build acts on — dropped, not a message`);
                 return dropped();
@@ -9972,12 +10001,11 @@ const RnsClient = {
             // which a ticketed reaction (no content) would pass. One whose
             // signature fails is not its source's. A 0x40 that is no map is
             // no reaction: the message goes on as it always did.
-            const reaction = LXMF.reactionOfPayload(payloadBytes);
+            const reaction = record.reaction;
             if (reaction?.notAMap) {
                 console.log(`[distro] Message from ${srcHashHex.slice(0,12)}: ${reaction.problem}; read as a message, not a reaction`);
             } else if (reaction) {
-                const verified = LXMessage.verify(destHash, srcHash, decrypted.slice(16, 80), payloadBytes);
-                if (!verified.validated && verified.unverifiedReason !== LXMessage.SOURCE_UNKNOWN) {
+                if (record.signatureState === "invalid") {
                     console.log(`[retichat] reaction dropped: its signature does not verify, so it is not ${srcHashHex.slice(0,12)}'s (Distro Fanout)`);
                     return dropped();
                 }
@@ -9990,11 +10018,12 @@ const RnsClient = {
             // distro, the recipient's ticket reply is addressed to the distro
             // and reaches us fanned out rather than direct. It carries a ticket
             // and no content; storing it would post an empty bubble. One that
-            // carries an attachment is a message (LXMF.isDeliveryNotification,
-            // LXMF-rust 06c40e1), and only a ticket of ours is looked up
-            // (LXMF.webTicket: the reference's [expires, ticket] never is).
-            if (LXMF.isDeliveryNotification(fieldsMap, content)) {
-                const ticket = LXMF.webTicket(fieldsMap);
+            // carries an attachment is a message, and only a ticket of ours
+            // counts: the reference's [expires, ticket] never does
+            // (LXMF_BEHAVIOUR.md §9, lib/lxmf isDeliveryNotification, as on
+            // the direct path).
+            if (isDeliveryNotification(message)) {
+                const ticket = notificationTicketOf(fields);
                 const pending = ticket ? this._pendingTickets.get(ticket) : null;
                 if (pending) {
                     this._pendingTickets.delete(ticket);
@@ -10021,23 +10050,21 @@ const RnsClient = {
             ContactStore.keep(srcHashHex);
             // DISPLAY_NAMES.md §5.2 on the distro path too: the sender's 0xD1,
             // taken according to the LXMF signature, checked here exactly as
-            // the router checks the direct paths (LXMessage.verify).
-            const signature = LXMessage.verify(destHash, srcHash, decrypted.slice(16, 80), payloadBytes);
-            const signatureState = signature.validated ? "validated"
-                : signature.unverifiedReason === LXMessage.SOURCE_UNKNOWN ? "unknown" : "invalid";
-            if (!signature.validated) console.log(`[distro] Message from ${srcHashHex.slice(0,12)}: signature ${signatureState}`);
-            ContactStore.acceptMessageName(srcHashHex, decodeDisplayName(payloadBytes), signatureState, ts);
+            // on the direct paths (_recordOfRead).
+            const signatureState = record.signatureState;
+            if (signatureState !== "validated") console.log(`[distro] Message from ${srcHashHex.slice(0,12)}: signature ${signatureState}`);
+            ContactStore.acceptMessageName(srcHashHex, record.displayName, signatureState, ts);
             // Its attachments, as on the direct path. With neither text nor
             // an attachment to show, iOS's placeholder stands in
             // (RfedDistroClient.swift DistroMessageStore.stored), not an
             // empty bubble.
             const placeholder = !content.trim() && !found.length && !unreadable;
-            const record = MsgStore.add(srcHashHex, { dir: "in", content: placeholder ? DISTRO_ATTACHMENT_PLACEHOLDER : content,
-                status: "delivered", srcHash: srcHashHex, via: "distro", lxmfHash: signature.hash.toString("hex"),
+            const row = MsgStore.add(srcHashHex, { dir: "in", content: placeholder ? DISTRO_ATTACHMENT_PLACEHOLDER : content,
+                status: "delivered", srcHash: srcHashHex, via: "distro", lxmfHash: toHex(message.hash),
                 timestamp: sentTimeMs(ts) });
             const stored = found.length || unreadable
-                ? this._keepAttachments(MsgStore, srcHashHex, record, found, payload.fieldsUnreadable)
-                : record;
+                ? this._keepAttachments(MsgStore, srcHashHex, row, found, record.fieldsUnreadable)
+                : row;
             ContactStore.touch(srcHashHex);
             // Pass the stored message, not null: listeners read a null `msg` as
             // a proof-only event and only repaint status ticks, so a distro
@@ -10046,7 +10073,7 @@ const RnsClient = {
             return true;
         } catch(e) {
             // A refused payload was said where it was refused, once.
-            if (!LXMessage.isRefusal(e)) console.error(`[distro] Failed to handle blob:`, e);
+            if (!isRefusal(e) && !(e instanceof PayloadRefused)) console.error(`[distro] Failed to handle blob:`, e);
             return false;
         }
     },
