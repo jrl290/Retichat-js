@@ -30,14 +30,14 @@ import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import {
     LxmfClient, Field, Validity, packMessage, readMessage, readDeliveryAppData, deliveryAppData, distroAppData,
-    DISTRO_MARK, isDeliveryNotification, notificationTicketOf, reactionField, transientIdOf, openLxmfData,
-    readPropagationAppData,
+    DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, reactionField, transientIdOf, openLxmfData,
+    readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
 import { addressHexOf, addressOf, destinationHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
 import {
     messageRecord, groupInfoOf, routingFieldsOf, distroTransferKey, distroSentCopy, distroControlType,
     DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, attachmentsOf, carriesAttachment, setAttachmentFields, outgoingImage,
-    mimeForName, isImageAttachment, sentHashOf, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
+    mimeForName, isImageAttachment, sentHashOf, outgoingReaction, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
 } from "./lib/retichat_message.js";
 import { channelIdentity, channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
 import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
@@ -284,7 +284,7 @@ const RFED_OLD_VERSION_NOTICE = "Your RFed node runs an older version, so Retich
 // it comes as a response, which this limit does not bound.
 const LXMF_PROPAGATION_FORM_OVERHEAD = 32 + 16 + 32 + 16;
 const RFED_PUSH_REQUEST_ENVELOPE = 1 + 9 + 2 + 16 + 5;
-const RFED_LINK_MAX_REQUEST_SIZE = LXMRouter.DELIVERY_LIMIT * 1000
+const RFED_LINK_MAX_REQUEST_SIZE = DELIVERY_LIMIT_BYTES
     + LXMF_PROPAGATION_FORM_OVERHEAD + RFED_PUSH_REQUEST_ENVELOPE;
 
 const RFED_LINK_IDLE = "idle";
@@ -1496,34 +1496,9 @@ DistroSeen.init();
 //  message received before a reload is still waiting on the node after it.
 //  Bounded: the oldest hashes are dropped past LIMIT.
 // =========================================================================
-const LxmfSeen = {
-    _keys: new Set(),
-    _order: [],
-    LIMIT: 2000,
-
-    init() {
-        const stored = sGet("lxmf_seen");
-        if (Array.isArray(stored)) {
-            this._order = stored.slice(-this.LIMIT);
-            this._keys = new Set(this._order);
-        }
-    },
-
-    /** True if the message hash `hashHex` has been handled before. Records it either way. */
-    check(hashHex) {
-        if (this._keys.has(hashHex)) return true;
-        this._keys.add(hashHex);
-        this._order.push(hashHex);
-        if (this._order.length > this.LIMIT) {
-            for (const k of this._order.splice(0, this._order.length - this.LIMIT)) {
-                this._keys.delete(k);
-            }
-        }
-        sSet("lxmf_seen", this._order);
-        return false;
-    },
-};
-LxmfSeen.init();
+// lib/lxmf's client keeps these hashes now, in "lxmf_seen" as this client
+// always kept them (lxmfStore), and drops a message seen before it before
+// anything reads it (LXMF_BEHAVIOUR.md §7.4 step 5).
 
 // =========================================================================
 //  PROPAGATED MESSAGES THIS CLIENT HAS TAKEN
@@ -1586,24 +1561,9 @@ PropagatedHeld.init();
 //  Persisted, as LXMF saves available_tickets; an expired one is dropped
 //  when the page loads (LXMRouter.py clean_available_tickets).
 // =========================================================================
-const OutboundTickets = {
-    _entries: new Map(), // source hash (hex) → [expires (s), ticket (hex)]
-
-    init() {
-        const stored = sGet("outbound_tickets");
-        const now = Date.now() / 1000;
-        if (stored && typeof stored === "object") {
-            for (const [source, entry] of Object.entries(stored)) {
-                if (Array.isArray(entry) && entry[0] > now && typeof entry[1] === "string") this._entries.set(source, entry);
-            }
-        }
-        this._save();
-    },
-    get(source) { return this._entries.get(source); },
-    set(source, entry) { this._entries.set(source, entry); this._save(); },
-    _save() { sSet("outbound_tickets", Object.fromEntries(this._entries)); },
-};
-OutboundTickets.init();
+// lib/lxmf's client keeps these tickets now, in "outbound_tickets" as this
+// client always kept them (lxmfStore; LXMF_BEHAVIOUR.md §8.2), and drops an
+// expired one when it reads them.
 
 // =========================================================================
 //  RATCHETS
@@ -1634,20 +1594,22 @@ OutboundTickets.init();
 // =========================================================================
 const PeerRatchets = {
     KEY: "ratchets_known_v1",
+    /** A ratchet another destination announced is used only while it is
+     *  less than 30 days old, counted from when it was received
+     *  (RETICULUM_BEHAVIOUR.md §3.2, §16). */
+    EXPIRY_S: 30 * 24 * 60 * 60,
+    /** An X25519 public key. */
+    SIZE: 32,
     _entries: new Map(), // destination hash (hex) → [ratchet (hex), received (s)]
 
     init() {
-        // An Identity older than ratchets (a cached or restored lib) has no
-        // RATCHET_EXPIRY: every entry would look expired, and the map be
-        // written back empty. Nothing reads it there; it is left as it is.
-        if (typeof Identity.RATCHET_EXPIRY !== "number") return;
         const stored = sGet(this.KEY);
         const now = Date.now() / 1000;
         let dropped = false;
         if (stored && typeof stored === "object") {
             for (const [dest, entry] of Object.entries(stored)) {
-                if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].length === 2 * Identity.RATCHETSIZE_IN_BYTES
-                    && typeof entry[1] === "number" && now < entry[1] + Identity.RATCHET_EXPIRY) {
+                if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].length === 2 * this.SIZE
+                    && typeof entry[1] === "number" && now < entry[1] + this.EXPIRY_S) {
                     this._entries.set(dest, entry);
                 } else {
                     dropped = true;
@@ -1665,10 +1627,10 @@ const PeerRatchets = {
         if (this._entries.has(dest) || ContactStore.known(dest)) this._keep(dest, entry);
     },
     /** ContactStore made a row for `dest`: the ratchet it announced before
-     *  that, held in memory only until now, is kept as a contact's is. */
+     *  that, held by the endpoint only until now, is kept as a contact's is. */
     rowAdded(dest) {
-        const entry = Identity.knownRatchets?.get(dest);
-        if (entry) this._keep(dest, entry);
+        const known = RnsClient._endpoint?.known(fromHex(dest));
+        if (known?.ratchet) this._keep(dest, { ratchet: known.ratchet.publicKey, received: known.ratchet.receivedAt });
     },
     /** This page encrypted to that ratchet. */
     encryptedTo(dest, entry) { this._keep(dest, entry); },
@@ -1686,7 +1648,6 @@ const PeerRatchets = {
     _save() { sSet(this.KEY, Object.fromEntries(this._entries)); },
 };
 PeerRatchets.init();
-Identity.ratchetStore = PeerRatchets;
 
 const OwnRatchets = {
     key(dest) { return `ratchets_${dest}`; },
@@ -2310,7 +2271,15 @@ const PrivacyFilter = {
 
     /** Step 2 as lib/lxmf's client asks it (its `accept`), on the message read. */
     lxmfAccept({ message, validity, method }) {
-        return this.acceptsMessage(messageRecord({ message, validity, method }), method);
+        const record = messageRecord({ message, validity, method });
+        // A message whose Group id is not a str of 32 hex characters is
+        // always refused (LXMF_BEHAVIOUR.md §7.4 step 2, RFed SPEC §17.14).
+        const groupId = record.groupInfo?.groupId;
+        if (record.groupInfo && !(typeof groupId === "string" && /^[0-9a-fA-F]{32}$/.test(groupId))) {
+            console.log(`[retichat] ${method} message from ${toHex(message.sourceHash).slice(0, 12)}: refused, its group id is not 32 hex`);
+            return false;
+        }
+        return this.acceptsMessage(record, method);
     },
 
     /** Step 2, for the router (LXMRouter.acceptsMessage): is this parsed
@@ -2478,14 +2447,13 @@ const ChannelStore = {
     onChange(fn) { this._listeners.push(fn); fn(this.getAll()); },
     _notify() { const all = this.getAll(); this._listeners.forEach(fn => fn(all)); },
 
-    /** Join a channel — persist subscription.
-     *  Channel hash = channel identity hash (SHA-256 of pub bundle)[0:16],
-     *  which is the 16-byte prefix in the wire payload. Per SPEC.md §1. */
-    join(channelName, rfedNodeHash) {
-        // Channel hash = channelIdentity(name).hash — the identity hash,
-        // which is what appears as the 16-byte routing prefix on the wire.
-        const { hash: chIdHash } = channelIdentity(channelName);
-        const channelHash = chIdHash.toString("hex");
+    /** Join a channel — persist subscription. `channelHash` (hex) is the
+     *  channel identity's hash, the 16-byte prefix of every post on the wire
+     *  (RFed/spec Channel.md): the caller works it out from the name
+     *  (lib/rfed_channel.js channelHash, asynchronous) or has it from a
+     *  Distro sync of the join. */
+    join(channelName, rfedNodeHash, channelHash) {
+        if (!/^[0-9a-f]{32}$/.test(channelHash ?? "")) throw new Error(`a channel hash of 32 hex is needed to join #${channelName}`);
 
         const ch = {
             channelName,
@@ -2707,7 +2675,6 @@ const RnsClient = {
     // why a run waits for the backup's announce, the event it goes on.
     _backupInStepRuns: null,
     _backupInStepWaits: null,
-    _propReopenArmed: false,
     _distroPullInFlight: null,
     // Why each stopped connection (its Endpoint, `_endpoint`) was
     // stopped, as disconnect() was told: a request it closed under it says
@@ -2788,7 +2755,6 @@ const RnsClient = {
     _groupPeerWaiters: new Map(),
     _groupPathsRequested: new Set(),
     _groupFallbacks: new GroupFallbackRegistry(),
-    _propLinkPromise: null,
     _pendingTickets: new Map(),  // ticket → {contactHash, messageId}
     _pendingPacketHashes: new Map(),  // provedPacketHash (hex) → {contactHash, messageId, onProof?, dm?}
     _pendingTimeouts: new Map(),  // messageId → timeoutId
@@ -3005,27 +2971,27 @@ const RnsClient = {
      * its hash. No bubble, no record of its own. Throws, with why, when it
      * cannot go now: nothing is then applied or sent.
      */
-    sendReaction(contact, record, emoji) {
+    async sendReaction(contact, record, emoji) {
         if (!record?.lxmfHash || !/^[0-9a-f]{64}$/.test(record.lxmfHash)) throw new Error("This message cannot be reacted to: its LXMF hash is not known here.");
         if (!contact?.publicKey) throw new Error("No public key for this contact yet.");
         if (!this._initialized || this._exchangeIsDown()) throw new Error("Not connected: the reaction was not sent.");
         const sender = this.sendingIdentity();
-        const peerId = Identity.fromPublicKey(Buffer.from(contact.publicKey, "hex"));
-        const dest = this._endpoint.registerDestination(peerId, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
         const to = Buffer.from(record.lxmfHash, "hex");
-        const msg = new LXMessage();
-        msg.sourceHash = Buffer.from(sender.hash, "hex");
-        msg.destinationHash = dest.hash;
-        msg.title = "";
-        msg.content = "";
-        msg.fields = new Map([[LXMF.FIELD_REACTION, LXMF.reactionField(to, emoji)]]);
-        // Non-opportunistic, as _sendPacket packs a DM: the propagated copy
-        // reads the destination at offset 0.
-        const packed = msg.pack(sender.identity, false);
-        const hash = Buffer.from(msg.hash).toString("hex");
+        const fields = new Map([[Field.REACTION, outgoingReaction(to, emoji)]]);
+        await this._rememberLxmfKey(fromHex(contact.publicKey));
+        const message = await packMessage({
+            source: sender.identity,
+            destinationHash: fromHex(contact.destHash),
+            sourceHash: fromHex(sender.hash),
+            timestamp: Date.now() / 1000,
+            title: "",
+            content: "",
+            fields,
+        });
+        const hash = message.hashHex;
         console.log(`[retichat] ${emoji ? `Reaction ${emoji}` : "Reaction taken back"} on ${record.lxmfHash.slice(0, 12)} to ${contact.destHash.slice(0, 12)} as ${sender.hash.slice(0, 12)} (${hash.slice(0, 12)})`);
-        this._applyReaction(MsgStore, contact.destHash, record, sender.hash, emoji, sentTimeMs(msg.timestamp));
-        this._dispatchReaction(contact, dest, packed, hash);
+        this._applyReaction(MsgStore, contact.destHash, record, sender.hash, emoji, sentTimeMs(message.timestamp));
+        this._dispatchReaction(contact, message);
         if (sender.isDistro && contact.destHash !== sender.hash) {
             this._sendDistroSentCopy(contact.destHash, "", "", { hash, reaction: { to, content: emoji } }).catch(error => {
                 console.warn(`[distro] ⚠️ Sent-copy of a reaction to the distro for ${contact.destHash.slice(0,8)} failed:`, error.message);
@@ -3036,71 +3002,19 @@ const RnsClient = {
     },
 
     /**
-     * A reaction's LXMF message `packed` (its full packing) to `contact`
-     * (`dest` its lxmf.delivery destination), the way a text message goes
-     * (_dispatchMessage, _sendPacket): directly (one packet, or over the
-     * peer's link when LXMF's plan says so), and its propagated copy, the
-     * same bytes, when the direct attempt fails or nothing proved it within
-     * the contact's propagation delay; to a distro address only propagated,
-     * at once (ContactStore.propagationDelay). Nothing is retried and
-     * nothing waits for it; each outcome is said in one line.
+     * A reaction's LXMF message to `contact`, the way lib/lxmf sends a
+     * message on its own plan (LXMF_BEHAVIOUR.md §6.3, §6.4): directly, its
+     * propagated copy, the same bytes, when the direct attempt fails or
+     * nothing proved it within the contact's propagation delay; to a distro
+     * address only propagated, at once. Nothing is retried and nothing waits
+     * for it; each outcome is said in one line.
      */
-    _dispatchReaction(contact, dest, packed, hash) {
-        const peer = contact.destHash;
-        const tag = `reaction ${hash.slice(0, 12)} to ${peer.slice(0, 8)}`;
-        let proved = false;
-        let propagated = false;
-        const onProof = () => {
-            if (proved) return;
-            proved = true;
-            console.log(`[retichat] ✅ ${tag}: delivered`);
-        };
-        const propagate = (why) => {
-            if (proved || propagated) return;
-            propagated = true;
-            console.log(`[retichat] 📡 ${tag}: its propagated copy goes (${why})`);
-            this._ensurePropagationLink().then(async (link) => {
-                const propagationPacked = await this._buildPropagationPacked(packed, contact.publicKey);
-                if (proved) return;
-                if (link.status !== Link.ACTIVE) throw new Error("the propagation link closed while it was built");
-                const tookIt = () => console.log(`[retichat] ✓ ${tag}: the propagation node took it`);
-                // As _propagateMessage uploads a DM's copy: over the link MDU
-                // a Resource (a reaction never is, with its 64-byte limit),
-                // else a packet, the proof's entry first (DESIGN_PRINCIPLES
-                // §5), then through the link.
-                if (propagationPacked.length > Link.MDU) {
-                    await link.sendResource(propagationPacked);
-                    tookIt();
-                    return;
-                }
-                const pkt = link.newLinkPacket(Packet.NONE, propagationPacked);
-                const raw = pkt.pack();
-                const key = pkt.packetHash.slice(0, 16).toString("hex");
-                this._pendingPacketHashes.set(key, { contactHash: peer, messageId: hash, reaction: tag, onProof: tookIt });
-                if (link._transmit(raw) === null) {
-                    this._pendingPacketHashes.delete(key);
-                    throw new Error("the propagation link closed before the upload");
-                }
-            }).catch(error => console.warn(`[retichat] ✗ ${tag}: its propagated copy did not go: ${error.message}`));
-        };
-        if (!contact.isDistro) {
-            try {
-                const plan = LXMessage.deliveryPlan(packed);
-                if (plan.method === LXMessage.DIRECT) {
-                    this._sendOverPeerLink(peer, contact.publicKey, packed, plan.representation, hash, onProof,
-                        () => propagate("its direct attempt failed"));
-                } else {
-                    const sent = dest.send(packed.subarray(LXMessage.DESTINATION_LENGTH));
-                    if (sent) this._pendingPacketHashes.set(sent.slice(0, 16).toString("hex"), { contactHash: peer, messageId: hash, reaction: tag, onProof });
-                }
-            } catch (error) {
-                console.warn(`[retichat] ⚠️ ${tag}: its direct attempt failed: ${error.message}`);
-                propagate("its direct attempt failed");
-                return;
-            }
-        }
-        setTimeout(() => propagate(contact.isDistro ? "a distro address" : "no direct proof"),
-            ContactStore.propagationDelay(peer) * 1000);
+    _dispatchReaction(contact, message) {
+        const tag = `reaction ${message.hashHex.slice(0, 12)} to ${contact.destHash.slice(0, 8)}`;
+        const outgoing = this._lxmf.send(message, { unreachable: ContactStore.propagationDelay(contact.destHash) < 5 });
+        outgoing.once("delivered", () => console.log(`[retichat] ✅ ${tag}: delivered`));
+        outgoing.once("sent", () => console.log(`[retichat] ✓ ${tag}: the propagation node took it`));
+        outgoing.once("failed", (error) => console.warn(`[retichat] ✗ ${tag}: it did not go: ${error?.message ?? error}`));
     },
 
     /**
@@ -3123,7 +3037,7 @@ const RnsClient = {
         if (!signer) throw new Error(this.groupFormerDistroText(group) ?? "This device's identity is not loaded");
         if (!this._initialized || this._exchangeIsDown()) throw new Error("Not connected: the reaction was not sent.");
         const to = Buffer.from(record.postId, "hex");
-        LXMF.reactionField(to, emoji); // a content no receiver would take throws here, before anything is applied
+        outgoingReaction(to, emoji); // a content no receiver would take throws here, before anything is applied
         const at = Date.now();
         this._applyReaction(GroupMsgStore, groupId, record, signer.hash, emoji, at);
         const mine = this._groupSelf(group);
@@ -3162,7 +3076,7 @@ const RnsClient = {
             name: a.name,
             mime: a.mime,
             size: a.bytes.length,
-            sha256: Cryptography.fullHash(a.bytes).toString("hex"),
+            sha256: toHex(sha256(a.bytes)),
             field: a.field,
             stored: "saving",
         }));
@@ -3225,35 +3139,13 @@ const RnsClient = {
             out.push({
                 name: meta.name,
                 size: bytes ? bytes.length : null,
-                sha256: bytes ? Cryptography.fullHash(bytes).toString("hex") : null,
+                sha256: bytes ? toHex(sha256(bytes)) : null,
                 mime: meta.mime,
                 field: meta.field,
                 stored: meta.stored,
             });
         }
         return out;
-    },
-
-    /**
-     * A Resource carrying message `msgId` (to `convHash`): sent on `link`,
-     * its progress reported as the message's (_onSendProgress) and counted
-     * as transfer activity (_sendTransfers), its end recorded. `label` is
-     * its leg, "direct" or "propagated". The Resource asserts §1 for bulk
-     * transfers itself (lib/rns/resource.js), under the transfer's label,
-     * so its lines name the message. Resolves or rejects as the Resource
-     * does.
-     */
-    _sendWithProgress(link, data, convHash, msgId, label) {
-        const transfer = this._sendTransfers.begin(msgId, `${label} transfer of ${msgId.slice(0, 8)} to ${convHash.slice(0, 8)}`, label);
-        return link.sendResource(data, {
-            label: transfer.label,
-            onProgress: (fraction) => {
-                const value = this._sendTransfers.progress(transfer, fraction);
-                if (value !== null) this._onSendProgress.forEach(fn => fn(convHash, msgId, value));
-            },
-        }).then(
-            (resource) => { this._sendTransfers.end(transfer, true); return resource; },
-            (error) => { this._sendTransfers.end(transfer, false, error); throw error; });
     },
 
     /**
@@ -3267,7 +3159,7 @@ const RnsClient = {
         return attachmentRefusal({
             count: attachments.length,
             packedSize: estimatePackedSize(content, attachments),
-            deliveryLimit: LXMRouter.DELIVERY_LIMIT * 1000,
+            deliveryLimit: DELIVERY_LIMIT_BYTES,
             perSyncKb: this._propagationLimits()?.perSyncKb ?? null,
         });
     },
@@ -3916,7 +3808,6 @@ const RnsClient = {
         if (!this._endpoint || !ActiveTab.held) return;
         console.log(`[retichat] Resume (${trigger}): re-arming the persistent links`);
         for (const key of RFED_PERSISTENT_KEYS) this._rfedReopenArmed.add(key);
-        this._propReopenArmed = true;
 
         // The page came back while the exchange is still down (its own
         // check() on the same event decides): a pull on a link that is up
@@ -3944,10 +3835,9 @@ const RnsClient = {
         // resume and exchange return, the web's wakes (the plan's §7).
         if (this._rfedUsing) this._probeHome(trigger);
 
-        // The propagation link: fetch what is stored for us (iOS
-        // pollPropagationNode(force: true) on .active), or bring it back.
-        if (this._propLink?.status === Link.ACTIVE) this._fetchPropagatedMessages();
-        else this._redrivePropagationLink(trigger);
+        // The propagation node: send what was parked for it and fetch what
+        // it holds for us (iOS pollPropagationNode(force: true) on .active).
+        this._initPropagation(trigger);
     },
 
     /**
@@ -3990,46 +3880,6 @@ const RnsClient = {
         } catch(e) { console.warn("[rns] announce error", e.message); }
     },
 
-    /** Build the propagation_packed wire format matching iOS/Rust.
-     *  lxmfPacked = dest_hash(16) | source_hash(16) | sig(64) | msgpack_payload
-     *  Returns: msgpack([timestamp_f64, [[dest_hash | EC_encrypted(rest) | stamp(32)]]])
-     *  What is owed to the distro no longer goes this way: it goes by
-     *  /distro/sync on rfed.link (RFed.md §5.5, _buildDistroSync).
-     */
-    async _buildPropagationPacked(lxmfPacked, peerPublicKeyHex) {
-        const destHash = lxmfPacked.slice(0, 16);
-        const rest = lxmfPacked.slice(16);  // source_hash | sig | payload
-        const peerIdentity = Identity.fromPublicKey(Buffer.from(peerPublicKeyHex, "hex"));
-        // To the ratchet the recipient announced last, when one is known, as
-        // LXMessage.py pack encrypts a propagated message (dest.encrypt). An
-        // Identity older than ratchets (a cached or restored lib) knows no
-        // ratchet and encrypts to the identity key.
-        const encrypted = typeof peerIdentity.encryptFor === "function"
-            ? peerIdentity.encryptFor(destHash, rest)
-            : peerIdentity.encrypt(rest);
-        let lxmfData = Buffer.concat([destHash, encrypted]);
-
-        // Compute propagation stamp (PoW proof-of-work, matching iOS)
-        const stamp = await this._computePropagationStamp(lxmfData);
-        if (stamp) {
-            lxmfData = Buffer.concat([lxmfData, stamp]);
-            console.log(`[retichat] 🔨 Propagation stamp computed, appended 32B`);
-        } else {
-            console.warn(`[retichat] ⚠️ Stamp computation failed, sending without stamp (will be rejected by node)`);
-        }
-
-        // msgpack: [timestamp_f64, [binary_blob]]
-        return MsgPack.pack([Date.now() / 1000, [lxmfData]]);
-    },
-
-    /**
-     * The propagation node's announce (LXMF/LXMRouter.py
-     * get_propagation_node_app_data, validated by LXMF.pn_announce_data_is_valid):
-     * msgpack [legacy(false), timebase, node_state, per_transfer_limit,
-     * per_sync_limit, [stamp_cost, flexibility, peering_cost], metadata].
-     * Returns {stampCost, flexibility} or null when the data is not a valid
-     * propagation-node announce.
-     */
     _parsePropagationNodeAnnounce(appData) {
         const read = appData?.length ? readPropagationAppData(appData) : null;
         return read ? { stampCost: read.stampCost, flexibility: read.flexibility } : null;
@@ -4058,284 +3908,54 @@ const RnsClient = {
         return ok(known.perTransferKb) && ok(known.perSyncKb) ? known : null;
     },
 
-    /** The stamp target for a propagated message: the cost the node's
-     *  announce asks less the flexibility it gives, which LXMF at the node
-     *  takes (it accepts a stamp worth cost - flexibility). RFed-spec-next
-     *  RFed.md §8: "A device of this standard stamps at 8, the cost the
-     *  announce asks less its flexibility"; the phones stamp the same. Until
-     *  RFed version 3 this was the full announced cost, as stock LXMF mines,
-     *  and until 2026-09-22 a hard-coded 13 - rfed's default cost 16 minus
-     *  flexibility 3 - which only worked while the node's policy matched
-     *  that guess. A flexibility not known is none. */
-    _propagationStampTarget() {
-        const known = this._cfg.propagationStampCost ?? sGet("propagationStampCost");
-        // Number(null) is 0, which would mean "no work" for an unknown node.
-        if (known !== null && known !== undefined && known !== "") {
-            const cost = Number(known);
-            if (Number.isInteger(cost) && cost >= 0) {
-                const given = this._cfg.propagationStampFlexibility ?? sGet("propagationStampFlexibility");
-                const flexibility = given === null || given === undefined || given === "" ? 0 : Number(given);
-                return Number.isInteger(flexibility) && flexibility >= 0 ? Math.max(0, cost - flexibility) : cost;
-            }
-        }
-        return 16; // rfed's default policy, until the node's announce says otherwise
-    },
-
-    /** Compute a 32-byte PoW stamp for propagation.
-     *  Returns a Promise that resolves to a 32-byte Buffer or null on failure.
-     *  Target: the node's announced stamp cost (see _propagationStampTarget),
-     *  or `target` when one is given: a Distro Sync message is stamped at
-     *  the RFed node's LXMF cost less its flexibility (RFed.md §5.5,
-     *  _buildDistroSync). */
-    async _computePropagationStamp(lxmfData, target = null) {
+    /**
+     * A 32-byte stamp for a Distro Sync message (RFed.md §5.5,
+     * _buildDistroSync): LXMF's propagation stamp over `material` (its
+     * transient id SHA-256(material), a workblock of 1,000 rounds,
+     * LXMF_BEHAVIOUR.md §8.3) at `target`, the RFed node's LXMF cost less its
+     * flexibility. Resolves to a Buffer, or null when it could not be made.
+     */
+    async _computePropagationStamp(material, target) {
         try {
-            const { sha256 } = await import("@noble/hashes/sha256");
-            const { hkdf } = await import("@noble/hashes/hkdf");
-
-            // Step 1: transient_id = sha256(lxmfData)  (Identity.full_hash is single SHA256)
-            const transientId = sha256(lxmfData);
-
-            // Step 2: build workblock through 1000 HKDF expansion rounds.
-            // Rust: salt = sha256(transientId || msgpack_uint(n))  (Identity.full_hash is single SHA256)
-            //       hkdf = Hkdf::new(Some(&salt), transientId)
-            //       hkdf.expand(&[], &mut derived)  → 256 bytes
-            const EXPAND_ROUNDS = 1000;
-            const EXPAND_BYTES = 256;
-            const workblockParts = [];
-
-            // MsgPack unsigned integer encoding (matching rmp::encode::write_uint)
-            const msgpackUint = (n) => {
-                if (n <= 127) return Buffer.from([n]);
-                if (n <= 255) return Buffer.from([0xcc, n]);
-                if (n <= 65535) { const b = Buffer.alloc(3); b[0] = 0xcd; b.writeUInt16BE(n, 1); return b; }
-                const b = Buffer.alloc(5); b[0] = 0xce; b.writeUInt32BE(n, 1); return b;
-            };
-
-            for (let n = 0; n < EXPAND_ROUNDS; n++) {
-                const saltInput = Buffer.concat([transientId, msgpackUint(n)]);
-                const salt = sha256(saltInput);
-                // HKDF: IKM=transientId, salt=salt, info="", length=256
-                const expanded = hkdf(sha256, transientId, salt, '', EXPAND_BYTES);
-                workblockParts.push(Buffer.from(expanded));
-                if (n % 50 === 49) await new Promise(r => setTimeout(r, 0));
-            }
-            const workblock = Buffer.concat(workblockParts);
-
-            // Step 3: mine a 32-byte stamp where sha256(workblock || stamp)
-            // has >= target leading zero bits (stamp_valid uses Identity.full_hash = single SHA256)
-            const TARGET_ZERO_BITS = target ?? this._propagationStampTarget();
-            if (TARGET_ZERO_BITS === 0) {
-                console.log(`[retichat] 🔨 Propagation node stamp cost is 0 — no work required`);
-                return Buffer.alloc(32);
-            }
-            const STAMP_SIZE = 32;
-            let attempts = 0;
-            const stamp = Buffer.alloc(STAMP_SIZE);
-
-            while (true) {
-                crypto.getRandomValues(stamp);
-                const hashInput = Buffer.concat([workblock, stamp]);
-                const hash = sha256(hashInput);
-                let leadingZeros = 0;
-                for (let i = 0; i < hash.length; i++) {
-                    if (hash[i] === 0) { leadingZeros += 8; }
-                    else { leadingZeros += Math.clz32(hash[i]) - 24; break; }
-                }
-                attempts++;
-                if (leadingZeros >= TARGET_ZERO_BITS) {
-                    console.log(`[retichat] 🔨 Stamp found after ${attempts} attempts (${leadingZeros} leading zero bits)`);
-                    return stamp;
-                }
-                if (attempts % 100 === 0) await new Promise(r => setTimeout(r, 0));
-            }
+            return Buffer.from(await propagationStamp(sha256(material), target));
         } catch (e) {
             console.warn("[retichat] Stamp computation error:", e.message);
             return null;
         }
     },
 
-    /** Establish a persistent link to the propagation node so we can send
-     *  store-and-forward messages. Matching iOS AppLinks::open_persistent. */
-    _establishPropagationLink() {
-        if (!this._cfg.propagationNodePubKey || !this._cfg.propagationNodeHash) return;
-
-        // Already have an active link?
-        if (this._propLink && this._propLink.status === Link.ACTIVE) return;
-        if (this._propLinkPromise) return;
-
-        const propIdentity = Identity.fromPublicKey(
-            Buffer.from(this._cfg.propagationNodePubKey, "hex")
-        );
-        const propDest = this._endpoint.registerDestination(
-            propIdentity,
-            Destination.OUT,
-            Destination.SINGLE,
-            "lxmf",
-            "propagation"
-        );
-
-        // A STALE link is replaced here without being closed (its own
-        // watchdog tears it down, and its "recovered" is ignored once it is
-        // not current, below). What a device owes its distro rode this link
-        // until RFed version 3, and James's rulings for a replaced STALE
-        // link (2026-10-03, 2026-10-04) now hold for rfed.link, which
-        // carries it as Distro Sync (RFed.md §5.5, _uploadOwed).
-        const link = new Link();
-        this._propLink = link;
-        this._propLinkPromise = new Promise((resolve, reject) => {
-            this._propLinkResolve = resolve;
-            this._propLinkReject = reject;
-        });
-        // Nobody may be waiting on this attempt (_initPropagation starts it
-        // and moves on), and disconnect() rejects it all the same: that must
-        // not surface as an uncaught error, which it did on every takeover by
-        // another tab while the link was coming up (2026-09-25). Callers of
-        // _ensurePropagationLink still get the rejection.
-        this._propLinkPromise.catch(() => {});
-
-        let established = false;
-        link.on("established", () => {
-            established = true;
-            console.log(`[retichat] 🔗 Propagation link established, rtt=${link.rtt}ms`);
-            this._propLinkResolve?.(link);
-            this._propLinkPromise = null;
-            this._propLinkResolve = null;
-            this._propLinkReject = null;
-            this._onPropagationLinkEstablished(link);
-        });
-
-        // A STALE link that hears from the PN again is ACTIVE without being
-        // re-established (Link.onPacket), so "established" above never fires
-        // for it. What is owed to the distro no longer rides this link: it
-        // goes by /distro/sync on rfed.link (RFed.md §5.5), whose coming-up
-        // sends it (_sendDistroOutbox).
-        link.on("recovered", () => {
-            if (this._propLink !== link || link.status !== Link.ACTIVE) return;
-            console.log("[retichat] 🔗 Propagation link recovered from STALE");
-        });
-
-        link.on("close", () => {
-            if (this._propLink !== link) {
-                // A superseded link: a STALE one replaced by a new attempt
-                // (this function overwrites _propLink), or one disconnect()
-                // closed. The attempt and the link are the current link's;
-                // the same guard as "recovered" above.
-                console.log("[retichat] Superseded propagation link closed");
-                return;
-            }
-            console.log("[retichat] Propagation link closed");
-            this._propLinkReject?.(new Error("Propagation link closed before establishment"));
-            this._propLinkPromise = null;
-            this._propLinkResolve = null;
-            this._propLinkReject = null;
-            this._propLink = null;
-            this._onPropagationLinkClosed(link, established);
-        });
-
-        link.establish(propDest);
-        console.log(`[retichat] 🔗 Establishing propagation link to ${this._cfg.propagationNodeHash.slice(0,12)}...`);
-    },
-
     /**
-     * A new propagation link is up. Its re-open is armed again, and the work
-     * that needs it runs in order, each step on the one before it
-     * (DESIGN_PRINCIPLES §5), not on a clock:
-     *   1. LINKIDENTIFY, so the node authorizes /get (LXMRouter.py
-     *      request_messages_from_propagation_node: identify, then request);
-     *      identify() puts it on the wire before it returns, and the /get
-     *      below follows it on the same link;
-     *   2. the copies parked while there was no link (_flushPropagation);
-     *   3. /get: fetch what the node stores for us.
-     * Until 2026-09-30 these ran on fixed 1 s, 5 s and 7 s timers ("to let
-     * the link settle"). What the distro is owed, and its queue, are no
-     * longer this link's: they go on rfed.link, after the node's hello
-     * (RFed.md §5.4, §5.5; _runAfterHello).
-     *
-     * It runs from the link's "established" listener and nothing else.
-     * Code that wants one of these steps calls that step.
+     * The propagation node can be used: its key is known from its announce
+     * (_onPropagationAnnounce), the page or the exchange came back
+     * (_onPageResume), or the RFed node's hello says LXMF waits there. lib/lxmf
+     * opens its link to the node when something needs it (LXMF_BEHAVIOUR.md
+     * §6.3, §7.5), so this is the event that sends what was parked for it
+     * (_flushPropagation) and fetches what the node holds
+     * (_fetchPropagatedMessages). Nothing while the exchange is down: its
+     * return is the event then.
      */
-    async _onPropagationLinkEstablished(link) {
-        this._propReopenArmed = true;
-        try {
-            link.identify(IdMgr.id);
-        } catch (e) {
-            console.warn(`[retichat] Propagation link identify failed: ${e.message}`);
-        }
-        this._flushPropagation();
-        await this._fetchPropagatedMessages();
-    },
-
-    /**
-     * The current propagation link closed. One that had been established
-     * and closed under us (TIMEOUT: the keepalive watchdog; or
-     * DESTINATION_CLOSED: the node's LINKCLOSE) is re-opened once, if armed
-     * (the app-links model, RFED_PERSISTENT_KEYS). Anything else waits for
-     * an event: the node's next lxmf.propagation announce (_initPropagation),
-     * the page or the exchange coming back (_onPageResume), or an upload
-     * that needs the link (_ensurePropagationLink). The re-open goes through
-     * _redrivePropagationLink, so it starts nothing while the exchange is
-     * down; the exchange's return re-drives it. Until 2026-09-30 every close
-     * started a timer loop that re-established the link, doubling from 4 s
-     * to 30 s and never giving up: an application-level link retry
-     * (DESIGN_PRINCIPLES §3).
-     */
-    _onPropagationLinkClosed(link, established) {
-        if (!established) {
-            console.log("[retichat] Propagation link attempt closed before establishment — the next lxmf.propagation announce, page resume or exchange return re-drives it");
-            return;
-        }
-        const reason = link.closeReason;
-        if (reason === Link.TIMEOUT) {
-            console.error(`[retichat] Propagation link ${link.hash?.toString("hex").slice(0,12)} timed out (keepalive)`);
-        }
-        const unexpected = reason === Link.TIMEOUT || reason === Link.DESTINATION_CLOSED;
-        if (!unexpected || !this._endpoint || !ActiveTab.held) {
-            this._propReopenArmed = false;
-            return;
-        }
-        if (!this._propReopenArmed) {
-            console.log("[retichat] Propagation link closed; its re-open is not armed — waiting for the next announce or page resume");
-            return;
-        }
-        this._propReopenArmed = false;
-        console.log("[retichat] 🔁 Propagation link closed under us — re-opening it once");
-        this._redrivePropagationLink("close");
-    },
-
-    /**
-     * One attempt at the propagation link on an explicit event, when it is
-     * down: not while one is up, STALE (its keepalive watchdog decides), or
-     * coming up, and not while the exchange is down (_exchangeIsDown: the
-     * exchange's return is the event then). Returns whether an attempt
-     * started.
-     */
-    _redrivePropagationLink(trigger) {
-        if (!this._endpoint || !ActiveTab.held) return false;
-        if (!this._cfg?.propagationNodePubKey || !this._cfg?.propagationNodeHash) return false;
-        if (this._propLink || this._propLinkPromise) return false;
+    _initPropagation(trigger = "announce") {
+        if (!this._endpoint || !this._lxmf || !ActiveTab.held) return;
+        if (!this._cfg?.propagationNodePubKey || !this._cfg?.propagationNodeHash) return;
         if (this._exchangeIsDown()) {
-            console.log(`[retichat] Propagation link is down, and so is the exchange — its return re-drives the link (${trigger})`);
-            return false;
+            console.log(`[retichat] The propagation node is known, but the exchange is down — its return sends and fetches (${trigger})`);
+            return;
         }
-        console.log(`[retichat] 🔗 Propagation link is down — re-driving it (${trigger})`);
-        this._establishPropagationLink();
-        return true;
+        this._flushPropagation().catch(e => console.warn(`[retichat] Propagation flush failed: ${e.message}`));
+        this._fetchPropagatedMessages();
     },
 
     /**
-     * Propagate the DMs whose propagated copy was parked because the link
-     * was unavailable when their fallback fired (_propagateMessage: status
-     * "queued", waitFor "propagation"). Runs from the link's "established"
-     * handler. Parked records are persisted, so ones parked before a reload
-     * go too. A record that was proved, propagated or failed meanwhile is
-     * skipped, and one still "sending" is never touched: it is inside its
-     * direct window or already being propagated by its own fallback, and a
-     * second upload from here would deliver it twice.
+     * Propagate the DMs whose propagated copy was parked because the node
+     * could not be reached when their fallback fired (_propagateMessage:
+     * status "queued", waitFor "propagation"). Runs on the events of
+     * _initPropagation. Parked records are persisted, so ones parked before a
+     * reload go too. A record that was proved, propagated or failed
+     * meanwhile is skipped, and one still "sending" is never touched: it is
+     * inside its direct window or already being propagated by its own
+     * fallback, and a second upload from here would deliver it twice.
      */
     async _flushPropagation() {
-        const link = this._propLink;
-        if (!link || link.status !== Link.ACTIVE) return;
-
         const parked = [];
         for (const contact of ContactStore.getAll()) {
             for (const msg of MsgStore.get(contact.destHash)) {
@@ -4344,21 +3964,13 @@ const RnsClient = {
         }
         parked.sort((a, b) => a.msg.timestamp - b.msg.timestamp);
         for (const { contact, msg } of parked) {
-            // Only while the link that fired "established" is up. Once it has
-            // closed or been replaced, the rest stay parked for the next
-            // "established": uploading them now would start a link attempt
-            // per record (_propagateMessage), a retry loop (§3).
-            if (this._propLink !== link || link.status !== Link.ACTIVE) {
-                console.log(`[retichat] ⏳ Propagation link gone mid-flush — the remaining parked copies wait for the next one`);
-                break;
-            }
-            // Re-read: a proof, or a flush from a later "established", may
-            // have settled or claimed it while an earlier upload was mined.
+            // Re-read: a proof, or a flush from a later event, may have
+            // settled or claimed it while an earlier upload was stamped.
             const stored = MsgStore.get(contact.destHash).find(m => m.id === msg.id);
             if (stored?.waitFor !== "propagation") continue;
             if (stored.status === "proved" || stored.status === "propagated" || stored.status === "failed") continue;
             // Claimed and persisted before the upload, so neither a second
-            // "established" nor a reload can propagate it again.
+            // event nor a reload can propagate it again.
             MsgStore.update(contact.destHash, msg.id, { status: "sending", waitFor: null });
             this._onMsg.forEach(fn => fn(null, contact.destHash));
             this._armSendCeiling(contact.destHash, msg.id);
@@ -4372,288 +3984,24 @@ const RnsClient = {
     },
 
     /**
-     * Fetch propagated messages (called when the propagation link is
-     * established, on page resume, and by Debug.fetchPropagated). Sends /get
-     * over the link to list, download, and purge stored messages, as LXMF's
-     * request_messages_from_propagation_node does.
-     *
-     * A listed message this client has already taken (PropagatedHeld: rfed
-     * pushed it live on rfed.link, or an earlier /get returned it and its
-     * purge never landed) is not downloaded again: it goes straight into the
-     * purge, as LXMF puts a listed id it has into the haves of its next /get
-     * (LXMRouter.py message_list_response: has_message -> haves). The check
-     * is made again at each download's turn and once its answer is in, since
-     * a live push can land while this fetch runs: one that came back anyway
-     * is purged and not read. Until 2026-10-01 a message pushed live was
-     * downloaded here again whole, and the listed ids already seen were
-     * never purged at all.
+     * Fetch what the propagation node holds for this client (on the events
+     * of _initPropagation, after an RFed hello that says LXMF waits, and by
+     * Debug.fetchPropagated): lib/lxmf's /get, the web client's way
+     * (LXMF_BEHAVIOUR.md §7.5: the list, one message at a time, a message
+     * it holds already not downloaded again, one purge at the end). Each
+     * message it takes comes through its "message" event, as any other.
+     * One fetch at a time; nothing while the exchange is down.
      */
     async _fetchPropagatedMessages() {
-        const link = this._propLink;
-        if (!link || link.status !== Link.ACTIVE) return;
-        if (this._propFetchInProgress) return;
-        this._propFetchInProgress = true;
-
+        if (!this._lxmf || !this._cfg?.propagationNodeHash || this._exchangeIsDown()) return;
+        const lxmf = this._lxmf;
         try {
-            // ── Step 1: List pending message IDs ──
-            console.log("[retichat] 📬 [1/4] Listing pending messages...");
-            const listReqId = link.sendRequest("/get", [null, null]);
-            const listResp = await this._waitForResponse(link, listReqId);
-
-            if (listResp === null || listResp === undefined) {
-                console.log("[retichat] 📬 [1/4] List timed out");
-                this._propFetchInProgress = false; return;
-            }
-            if (typeof listResp === 'number') {
-                const names = {0xF0:'NO_IDENTITY',0xF1:'NO_ACCESS',0xF3:'INVALID_KEY',0xF4:'INVALID_DATA'};
-                console.log(`[retichat] 📬 [1/4] List error 0x${listResp.toString(16)} (${names[listResp]||'unknown'})`);
-                this._propFetchInProgress = false; return;
-            }
-            if (!Array.isArray(listResp)) {
-                console.log(`[retichat] 📬 [1/4] List unexpected type: ${typeof listResp}`, listResp);
-                this._propFetchInProgress = false; return;
-            }
-            console.log(`[retichat] 📬 [1/4] ${listResp.length} pending, ids=${listResp.map(b=>Buffer.from(b).toString("hex").slice(0,8)).join(",")}`);
-            const pendingIds = listResp;
-            if (pendingIds.length === 0) {
-                console.log("[retichat] 📬 [1/4] No pending messages");
-                this._propFetchInProgress = false; return;
-            }
-
-            const myDeliverHash = this._lxmf?.destination?.hash;
-            if (!myDeliverHash) {
-                console.log("[retichat] 📬 No local delivery hash — cannot decrypt");
-                this._propFetchInProgress = false; return;
-            }
-
-            const held = (tid) => PropagatedHeld.has(Buffer.from(tid).toString("hex"));
-            // Listed and already taken here: purged, never downloaded.
-            const alreadyHeld = pendingIds.filter(held);
-            const newIds = pendingIds.filter((tid) => !held(tid));
-            if (alreadyHeld.length > 0) {
-                console.log(`[retichat] 📬 [1/4] ${alreadyHeld.length} already held here (received live, or by an earlier fetch): purged without downloading`);
-            }
-
-            // ── Step 2+3: Download and decrypt one at a time (avoids MTU limits) ──
-            const deliveredIds = [];
-            const unread = [];   // "<id> <why>" for each purged without being read
-
-            for (const tid of newIds) {
-                const tidHex = Buffer.from(tid).toString("hex").slice(0,8);
-                // A live push may have brought it while an earlier one
-                // downloaded.
-                if (held(tid)) {
-                    console.log(`[retichat] 📬 [2/4] ${tidHex} arrived live meanwhile: not downloaded, purged`);
-                    alreadyHeld.push(tid);
-                    continue;
-                }
-                console.log(`[retichat] 📬 [2/4] Downloading ${tidHex}...`);
-                const blobResp = await this._waitForResponse(
-                    link,
-                    link.sendRequest("/get", [[tid], null]),
-                );
-                if (!blobResp || !Array.isArray(blobResp) || blobResp.length === 0) {
-                    console.log(`[retichat] 📬 [2/4] ${tidHex} download failed:`, typeof blobResp === 'number' ? `0x${blobResp.toString(16)}` : (blobResp ? `got ${blobResp.length||0} items` : 'timeout'));
-                    continue;
-                }
-                // The same message pushed live and taken while this one
-                // downloaded: the copy that came back is purged, not read.
-                if (held(tid)) {
-                    console.log(`[retichat] 📬 [3/4] ${tidHex} arrived live while it downloaded: this copy is ignored, purged`);
-                    alreadyHeld.push(tid);
-                    continue;
-                }
-                const lxmfData = Buffer.from(blobResp[0]);
-                console.log(`[retichat] 📬 [3/4] ${tidHex} blob ${lxmfData.length}B dest=${lxmfData.slice(0,16).toString("hex").slice(0,12)}`);
-
-                // Every message the node returned is purged from it, whatever
-                // this client made of it: kept, dropped by the privacy filter,
-                // or not readable at all. LXMF puts each one in the haves of
-                // its next /get, read or not (LXMRouter.py
-                // message_get_response: haves.append for every lxmf_data,
-                // whatever lxmf_propagation returned). Until 2026-10-01 one
-                // that was too short, not for this destination, could not be
-                // decrypted, or whose payload could not be read stayed on the
-                // node and was downloaded again on every fetch, for ever. One
-                // purged unread says so here and in step 4.
-                let taken = this._ingestPropagatedBlob(lxmfData, `📬 [3/4] ${tidHex}`);
-                if (taken instanceof Promise) taken = await taken;
-                const { unread: why } = taken;
-                if (why !== null) {
-                    console.log(`[retichat] 📬 [3/4] ${tidHex} ${why}: purged unread`);
-                    unread.push(`${tidHex} ${why}`);
-                }
-                PropagatedHeld.add(Buffer.from(tid).toString("hex"));
-                deliveredIds.push(tid);
-            }
-
-            // ── Step 4: Purge every message the node returned, and every
-            // listed one already held here ──
-            if (deliveredIds.length > 0 || alreadyHeld.length > 0) {
-                console.log(`[retichat] 📬 [4/4] Purging ${deliveredIds.length} returned, ${unread.length} of them unread${unread.length ? `: ${unread.join("; ")}` : ""}${alreadyHeld.length ? `, and ${alreadyHeld.length} already held` : ""}...`);
-                const haveReqId = link.sendRequest("/get", [null, [...deliveredIds, ...alreadyHeld]]);
-                await this._waitForResponse(link, haveReqId);
-                console.log("[retichat] 📬 [4/4] Purge complete");
-            } else {
-                console.log("[retichat] 📬 [4/4] Nothing to purge");
-            }
-        } catch(e) {
-            console.warn("[retichat] 📬 Fetch exception:", e.message, e.stack?.slice(0,200));
-        } finally {
-            this._propFetchInProgress = false;
-        }
-    },
-
-    /**
-     * One propagated LXMF message as a propagation node stores it,
-     * `destination(16) | encrypted`: one a /get returned
-     * (_fetchPropagatedMessages), or one rfed pushed live on rfed.link
-     * (_onPropagatedPush). Both are taken the same way, as LXMF takes both
-     * (LXMRouter.py lxmf_propagation; LXMF-rust ingest_propagated_lxmf, which
-     * Android's PropagationStream and iOS's configurePropagationStream call
-     * for a push to the device's own address): decrypted for this device's
-     * delivery destination, with its ratchets (LXMRouter.decryptPropagated,
-     * LXMRouter.py delivery_destination.decrypt); the privacy filter on the
-     * decrypted bytes (source | signature
-     * | payload), before any parse, as the router applies it on every direct
-     * path (LXMRouter.acceptsSource): a stranger's message was downloaded
-     * (its source is inside the ciphertext) but costs nothing more, unless it
-     * is a group message for a group held here, which goes on as any other;
-     * then parsed as the router parses the direct paths (the same hash, so a
-     * copy of one already received is recognised by LxmfSeen in the router's
-     * message handler, and the same signature check against the identity
-     * store) and handed to the router's listeners. fromBytes alone reads the
-     * payload: a fields map msgpack cannot decode costs the attachments,
-     * never the message (LXMessage.decodePayload). Until 2026-09-30 a msgpack
-     * pre-parse here threw on such a map first, so the message was lost,
-     * never purged, and downloaded again on every fetch.
-     *
-     * `label` names it in the log. Returns { kept, unread, refused }, or a
-     * promise of it when the older ratchets had to be tried (the newest and
-     * the identity key are tried at once: Destination.decryptSoon):
-     * `kept` is true when it was handed to the listeners (one already
-     * received included: the handler drops that copy), false when the
-     * privacy filter dropped it, it was refused, or it could not be read;
-     * `unread` is why it could not be read (too short, not for this
-     * destination, not decryptable, no payload, a throw), else null;
-     * `refused` is true when it was read and refused whole (a payload that
-     * repeats a key, a GROUP_ID that is not 32 hex: RFed SPEC §17.14),
-     * already said once where it was refused. A refused one is purged as a
-     * read one is: LXMF records it as delivered (lxmf_propagation) whatever
-     * lxmf_delivery then makes of it.
-     */
-    _ingestPropagatedBlob(lxmfData, label) {
-        if (lxmfData.length < 48) return { kept: false, unread: "too short" };
-        const destHash = lxmfData.slice(0, 16);
-        const myDeliverHash = this._lxmf?.destination?.hash;
-        if (!myDeliverHash || !destHash.equals(myDeliverHash)) return { kept: false, unread: "not for us" };
-
-        let decrypted;
-        try {
-            // with the delivery destination's ratchets (LXMRouter.decryptPropagated);
-            // a router older than ratchets (a cached or restored lib) has
-            // none to try, and this identity's key is all it can use
-            decrypted = typeof this._lxmf.decryptPropagated === "function"
-                ? this._lxmf.decryptPropagated(lxmfData.slice(16))
-                : IdMgr.id.decrypt(lxmfData.slice(16));
+            const { listed, downloaded, purged } = await lxmf.fetch();
+            console.log(`[retichat] 📬 Propagation node: ${listed} listed, ${downloaded} downloaded, ${purged} purged`);
+            Harness.event("propagated-fetch", { listed, downloaded, purged });
         } catch (e) {
-            return { kept: false, unread: `decrypt failed (${e.message})` };
-        }
-        const take = (decrypted) => {
-            if (!decrypted || decrypted.length < 80) return { kept: false, unread: "decrypt failed" };
-            try {
-                if (!this._lxmf.acceptsSource(decrypted, "propagated")) return { kept: false, unread: null };
-                let message;
-                try {
-                    message = LXMessage.unpackFromBytes(decrypted, destHash);
-                } catch (e) {
-                    if (LXMessage.isRefusal(e)) return { kept: false, unread: null, refused: true };
-                    console.log("failed to parse lxmf message from bytes", e);
-                    return { kept: false, unread: "bad payload" };
-                }
-                if (!this._lxmf.acceptsMessage(message, "propagated")) {
-                    return { kept: false, unread: null, refused: LXMessage.groupIdRefusal(message) !== null };
-                }
-                console.log(`[retichat] ${label} ✅ from ${message.sourceHash.toString("hex").slice(0,12)}: "${message.content.slice(0,60)}"`);
-                this._lxmf.emit("message", message);
-                return { kept: true, unread: null };
-            } catch (e) {
-                return { kept: false, unread: `exception (${e.message})` };
-            }
-        };
-        // A promise when the older ratchets had to be tried
-        // (Destination.decryptSoon): taken once they were.
-        return decrypted instanceof Promise ? decrypted.then(take) : take(decrypted);
-    },
-
-    /**
-     * A live push on rfed.link of a propagated message for this device's own
-     * lxmf.delivery: the node pushes on the device's link what LXMF stores
-     * for its Device Address, as well as the distro's messages
-     * (`/lxmf/delivery`, RFed.md §3.4, §8). Taken exactly
-     * as a /get result is (_ingestPropagatedBlob), keyed by its transient id
-     * (the SHA-256 of these bytes, the id /get lists), so a message taken
-     * live is never downloaded or stored again: the next /get purges it
-     * without downloading it (PropagatedHeld). Until 2026-10-01 every such
-     * push went to _handleDistroBlob, which refused it as not the distro's,
-     * so each one (photos up to ~921 KB) crossed the relay twice: the
-     * refused push, then the /get.
-     *
-     * Returns whether this client keeps the message, which the push's
-     * answer says (RFed.md §3.4: `[true]` is the proof of delivery,
-     * `[false, "failed"]` not). True when this client holds the message:
-     * kept, or already taken (live or by a /get), or dropped by the privacy
-     * filter, which spends nothing past the decrypt. The filter's drop is
-     * answered true as the reference and the phones answer it: LXMF's
-     * lxmf_propagation returns True for a message lxmf_delivery then
-     * ignores and records it as delivered, so its next /get purges it. The
-     * sender is shown nothing either way. False when it could not be read
-     * at all: the message stays in LXMF's store at the node (§8), and the
-     * next /get downloads it and purges it unread, as it does any
-     * unreadable message. A promise of the answer
-     * when the older ratchets had to be tried (_ingestPropagatedBlob).
-     */
-    _onPropagatedPush(lxmfData) {
-        const tid = Cryptography.fullHash(lxmfData).toString("hex");
-        const tidHex = tid.slice(0, 8);
-        if (PropagatedHeld.has(tid)) {
-            console.log(`[retichat] rfed.link push ${tidHex}: already held here — not read again`);
-            return true;
-        }
-        const answer = ({ kept, unread, refused }) => {
-            if (unread !== null) {
-                console.warn(`[retichat] rfed.link push ${tidHex} ${unread}: refused, left to the next /get`);
-                return false;
-            }
-            PropagatedHeld.add(tid);
-            // A refused message was said where it was refused; taken, as the
-            // filter's drop is, and purged by the next /get.
-            if (!kept && !refused) console.log(`[retichat] rfed.link push ${tidHex} dropped by the privacy filter: answered as taken, purged by the next /get`);
-            return true;
-        };
-        // A promise when the older ratchets had to be tried
-        // (Destination.decryptSoon): answered once they were.
-        const taken = this._ingestPropagatedBlob(lxmfData, `rfed.link push ${tidHex}`);
-        return taken instanceof Promise ? taken.then(answer) : answer(taken);
-    },
-
-    /** Wait for the response to a request sent on the given link; null if
-     *  the request fails.
-     *
-     *  The link's request receipt owns the timeout (RNS/Link.py
-     *  RequestReceipt): the reference budget scaled from the link's measured
-     *  RTT (rfedRequestTimeoutMs's formula, RNS/Link.py:509) runs until a
-     *  response starts to arrive. A response that arrives as a Resource
-     *  stops it (RECEIVING), so a large /get is no longer thrown away half
-     *  transferred; that transfer's failure, or the link closing, fails the
-     *  request at once. Until 2026-09-30 a flat timer here kept running
-     *  through the transfer. */
-    async _waitForResponse(link, requestId) {
-        try {
-            return await link.responseFor(requestId);
-        } catch (e) {
-            console.log(`[retichat] request ${Buffer.from(requestId).toString("hex").slice(0, 12)}: ${e.message}`);
-            return null;
+            if (this._lxmf !== lxmf) return;
+            console.warn(`[retichat] 📬 Fetch from the propagation node failed: ${e.message}`);
         }
     },
 
@@ -4750,7 +4098,8 @@ const RnsClient = {
             dir: "out", content, status: "sending",
             srcHash: this.sendingIdentity().hash, destHash: contact.destHash,
         }));
-        this._dispatchMessage(contact, outMsg);
+        this._dispatchMessage(contact, outMsg).catch(error =>
+            console.warn(`[retichat] ✗ ${outMsg.id.slice(0,8)} to ${contact.destHash.slice(0,8)} did not go: ${error.message}`));
         return outMsg;
     },
 
@@ -4766,7 +4115,7 @@ const RnsClient = {
      * anything new reaches them (verifier of b6c7f7f, R12: the window's
      * "online" dispatching every failed DM again passed every test).
      */
-    _dispatchMessage(contact, outMsg) {
+    async _dispatchMessage(contact, outMsg) {
         const content = outMsg.content;
         // Signed as whoever sends it now, which a record queued before
         // connect() could not know.
@@ -4798,7 +4147,7 @@ const RnsClient = {
         // Send directly to the destination (skip for distro — always use propagation)
         let directDispatched = false;
         if (!contact.isDistro) {
-            this._sendPacket(contact.destHash, contact.publicKey, content, outMsg.id,
+            await this._sendPacket(contact.destHash, contact.publicKey, content, outMsg.id,
                 (msgId) => {
                     // Direct proof callback: the message is DELIVERED, so the
                     // name it carried is now known to the recipient (§4.1).
@@ -4844,7 +4193,7 @@ const RnsClient = {
         // is packed here first as its propagated copy will be (_sentHashFor).
         const sender = this.sendingIdentity();
         if (sender.isDistro && contact.destHash !== sender.hash) {
-            this._sendDistroSentCopy(contact.destHash, "", content, { hash: this._sentHashFor(contact, outMsg) }).catch(error => {
+            this._sentHashFor(contact, outMsg).then((hash) => this._sendDistroSentCopy(contact.destHash, "", content, { hash })).catch(error => {
                 console.warn(`[distro] ⚠️ Sent-copy to the distro for ${contact.destHash.slice(0,8)} failed:`, error.message);
                 Harness.error("distro-sent-copy", error);
             });
@@ -4883,32 +4232,70 @@ const RnsClient = {
      * null, said, when it cannot be packed now (its attachments' bytes are
      * not in this tab): the copy then goes without the hash, as before.
      */
-    _sentHashFor(contact, outMsg) {
+    async _sentHashFor(contact, outMsg) {
         const record = MsgStore.get(contact.destHash).find(m => m.id === outMsg.id);
         if (!record) return null;
         if (record.lxmfHash) return record.lxmfHash;
         try {
             const sender = this._signerFor(record.srcHash) ?? this.sendingIdentity();
-            const peerId = Identity.fromPublicKey(Buffer.from(contact.publicKey, "hex"));
-            const contactDest = this._endpoint.registerDestination(peerId, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
-            const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex");
-            const msg = new LXMessage();
-            msg.sourceHash = Buffer.from(sender.hash, "hex");
-            msg.destinationHash = contactDest.hash;
-            msg.title = "";
-            msg.content = record.content;
-            msg.fields = new Map();
-            msg.fields.set(LXMF.FIELD_TICKET, ticket);
-            applyDisplayName(msg.fields, record.lxmfName);
-            if (record.attachments?.length) setAttachmentFields(msg.fields, this._attachmentFieldNow(record));
-            msg.pack(sender.identity, false);
-            const lxmfHash = Buffer.from(msg.hash).toString("hex");
-            MsgStore.update(contact.destHash, outMsg.id, { lxmfTimestamp: msg.timestamp, lxmfTicket: ticket, lxmfHash });
-            return lxmfHash;
+            const ticket = newNotificationTicket();
+            const timestamp = Date.now() / 1000;
+            const message = await this._packDM(contact.destHash, sender, {
+                content: record.content, timestamp, ticket, name: record.lxmfName, attachments: this._attachmentFieldNow(record),
+            });
+            MsgStore.update(contact.destHash, outMsg.id, { lxmfTimestamp: timestamp, lxmfTicket: ticket, lxmfHash: message.hashHex });
+            return message.hashHex;
         } catch (error) {
             console.warn(`[distro] ⚠️ The sent-copy for ${contact.destHash.slice(0,8)} goes without its message's hash: ${error.message}`);
             return null;
         }
+    },
+
+    /**
+     * The LXMF message of a DM to `contactHash`, as lib/lxmf packs it
+     * (LXMF_BEHAVIOUR.md §5), signed as `sender` (sendingIdentity's shape):
+     * `content`, its `timestamp`, its delivery-notification `ticket` (field
+     * 0x0C, §9), the name decided for it (`name`, DISPLAY_NAMES.md §4.1, in
+     * 0xD1) and its `attachments` ([[name, bytes], ...]; setAttachmentFields),
+     * in that order. The direct message and its propagated copy are both
+     * built here from the record, so they are the same bytes, with the same
+     * hash, and a recipient that gets both keeps one (§6.3).
+     */
+    async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null }) {
+        const fields = new Map([[Field.TICKET, ticket]]);
+        applyDisplayName(fields, name);
+        if (attachments?.length) setAttachmentFields(fields, attachments);
+        return packMessage({
+            source: sender.identity,
+            destinationHash: fromHex(contactHash),
+            sourceHash: fromHex(sender.hash),
+            timestamp,
+            title: "",
+            content: String(content ?? ""),
+            fields,
+        });
+    },
+
+    /**
+     * Follows the transfer of an outgoing message's `leg` ("direct" or
+     * "propagated") that lib/lxmf sends as a Resource: its steps are the
+     * message's progress (SendTransfers, onSendProgress), and while it moves
+     * the propagation fallback and the send ceiling wait for it.
+     */
+    _followTransfer(outgoing, convHash, msgId, leg) {
+        let transfer = null;
+        outgoing.on("progress", (p) => {
+            if (p.method !== leg) return;
+            if (!transfer) transfer = this._sendTransfers.begin(msgId, `${leg} transfer of ${msgId.slice(0, 8)} to ${convHash.slice(0, 8)}`, leg);
+            const value = this._sendTransfers.progress(transfer, p.total ? p.sent / p.total : 0);
+            if (value !== null) this._onSendProgress.forEach(fn => fn(convHash, msgId, value));
+        });
+        const end = (ok, error = null) => {
+            if (transfer) this._sendTransfers.end(transfer, ok, error);
+            transfer = null;
+        };
+        outgoing.once(leg === "direct" ? "delivered" : "sent", () => end(true));
+        outgoing.once("failed", (error) => end(false, error));
     },
 
     /**
@@ -4931,78 +4318,45 @@ const RnsClient = {
         const park = (why) => {
             if (settled(stored())) return;
             MsgStore.update(contact.destHash, outMsg.id, { status: "queued", waitFor: "propagation" });
-            console.log(`[retichat] ⏳ Propagation link unavailable (${why}) — ${contact.destHash.slice(0,8)} msg=${outMsg.id.slice(0,8)} parked until it is established`);
+            console.log(`[retichat] ⏳ Propagation node not reached (${why}) — ${contact.destHash.slice(0,8)} msg=${outMsg.id.slice(0,8)} parked until it can be`);
             this._onMsg.forEach(fn => fn(null, contact.destHash));
         };
         if (settled(stored())) return;
         // The copy is a way to deliver the message from here until its proof
         // or its failure (_propagationFailed), parked or not: a direct
-        // failure while it waits for its link, its stamp or its upload sees
-        // it still to go (legFailed in _dispatchMessage). Never opened for a
-        // message already delivered or failed.
+        // failure while it waits for its stamp or its upload sees it still
+        // to go (legFailed in _dispatchMessage). Never opened for a message
+        // already delivered or failed.
         this._sendTransfers.openLeg(outMsg.id, "propagated");
-        // Wait for the link instead of sampling its status. A distro send
-        // always propagates, so it can reach this point while the link is
-        // still being established (observed: B started its link 6s before
-        // the send and was still handshaking), and dropping here loses the
-        // message outright. _ensurePropagationLink() resolves on the
-        // in-flight attempt rather than starting a competing one.
-        let link;
-        try {
-            link = await this._ensurePropagationLink();
-        } catch (e) {
-            park(e.message);
+        if (!this._lxmf || !this._cfg.propagationNodeHash) {
+            park("no propagation node yet");
             return;
         }
-        // A direct proof may have landed while the link came up.
-        if (settled(stored())) return;
         const reason = contact.isDistro ? "distro address" : "no direct proof";
-        console.log(`[retichat] 📡 Propagating via link to ${this._cfg.propagationNodeHash.slice(0,12)}... (${reason})`);
+        console.log(`[retichat] 📡 Propagating via ${this._cfg.propagationNodeHash.slice(0,12)}... (${reason})`);
 
-        // Build LXMF message addressed to the contact's delivery destination
-        const contactPeerId = Identity.fromPublicKey(Buffer.from(contact.publicKey, "hex"));
-        const contactDest = this._endpoint.registerDestination(contactPeerId, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
-        const FIELD_TICKET = 0x0C;
         // The copy is the direct message itself: its timestamp and ticket
         // from the record (_sendPacket), with the same title, content and
         // fields, give it the same LXMF hash, so a recipient that got the
-        // direct message drops this one as a duplicate (LxmfSeen). Until
-        // 2026-09-24 the copy had its own timestamp and ticket — a second
-        // message — and a recipient that got both showed it twice. A record
-        // never sent direct (a distro address) has neither and gets its own.
-        // Signed by the identity the direct message was signed with: the
-        // source is part of the hash, and a parked copy can wait across a
-        // distro being imported or removed. If that identity is gone, the
-        // copy is a new message from the current sender.
+        // direct message drops this one as a duplicate. A record never sent
+        // direct (a distro address) has neither and gets its own. Signed by
+        // the identity the direct message was signed with: the source is
+        // part of the hash, and a parked copy can wait across a distro being
+        // imported or removed. If that identity is gone, the copy is a new
+        // message from the current sender.
         const record = stored();
         const sender = this._signerFor(record.srcHash) ?? this.sendingIdentity();
         const sameMessage = sender.hash === record.srcHash;
-        const ticket = (sameMessage && record.lxmfTicket) || Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex");
-
-        const msg = new LXMessage();
-        msg.sourceHash = Buffer.from(sender.hash, "hex");
-        msg.destinationHash = contactDest.hash;
-        if (sameMessage && typeof record.lxmfTimestamp === "number") msg.timestamp = record.lxmfTimestamp;
-        msg.title = "";
-        msg.content = outMsg.content;
-        msg.fields = new Map();
-        msg.fields.set(FIELD_TICKET, ticket);
-        // The name decided for this message (_dispatchMessage), in the same
-        // place as in _sendPacket, so the bytes are the same. A copy that is
-        // a new message (the signer changed) gets its own decision, which
-        // is never recorded: a propagated copy is never confirmed (§4.1).
-        applyDisplayName(msg.fields, sameMessage
-            ? record.lxmfName
-            : this._decideMessageName(sender.hash, contact.destHash));
-        // Its attachments, after the name as in _sendPacket, so the copy's
-        // bytes and hash are the direct message's. Read from the attachment
-        // store: a copy can go long after the send, or after a reload. One
-        // whose bytes are gone (kept for an earlier session only) cannot be
-        // the message the user sent, so it fails, saying why.
+        const ticket = (sameMessage && record.lxmfTicket) || newNotificationTicket();
+        const timestamp = sameMessage && typeof record.lxmfTimestamp === "number" ? record.lxmfTimestamp : Date.now() / 1000;
+        // Its attachments, read from the attachment store: a copy can go
+        // long after the send, or after a reload. One whose bytes are gone
+        // (kept for an earlier session only) cannot be the message the user
+        // sent, so it fails, saying why.
+        let attachments = null;
         if (record.attachments?.length) {
-            let field;
             try {
-                field = await this._attachmentField(record);
+                attachments = await this._attachmentField(record);
             } catch (e) {
                 console.warn(`[retichat] ✗ Propagated copy of ${outMsg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: ${e.message}`);
                 MsgStore.update(contact.destHash, outMsg.id, { sendError: e.message });
@@ -5010,94 +4364,60 @@ const RnsClient = {
                 return;
             }
             if (settled(stored())) return;
-            setAttachmentFields(msg.fields, field);
         }
-        // Pack non-opportunistic so destinationHash is at offset 0.
-        // The propagation node reads dest_hash in cleartext from lxmf_data[0..16]
-        // to identify the final recipient.
-        const packed = msg.pack(sender.identity, false);
+        // The name decided for this message (_dispatchMessage), as in
+        // _sendPacket, so the bytes are the same. A copy that is a new
+        // message (the signer changed) gets its own decision, which is never
+        // recorded: a propagated copy is never confirmed (§4.1).
+        const message = await this._packDM(contact.destHash, sender, {
+            content: outMsg.content, timestamp, ticket, attachments,
+            name: sameMessage ? record.lxmfName : this._decideMessageName(sender.hash, contact.destHash),
+        });
         // A message no direct attempt packed (to a distro address) is named
         // by this copy's hash from now on (REACTIONS-DESIGN.md §2); one the
         // direct attempt packed keeps the hash it went with.
-        if (!record.lxmfHash) MsgStore.update(contact.destHash, outMsg.id, { lxmfHash: Buffer.from(msg.hash).toString("hex") });
-
-        // Build propagation_packed: msgpack([timestamp, [[dest_hash | EC_encrypted(rest) | stamp]]])
-        const propagationPacked = await this._buildPropagationPacked(packed, contact.publicKey);
-        // Mining the stamp yields, and can take seconds: a direct proof may
-        // have landed, or the link closed, meanwhile. An upload onto a closed
-        // link is never proved, so the copy is parked for the next one.
-        if (settled(stored())) return;
-        if (link.status !== Link.ACTIVE) {
-            park("the link closed while the stamp was mined");
-            return;
-        }
+        if (!record.lxmfHash) MsgStore.update(contact.destHash, outMsg.id, { lxmfHash: message.hashHex });
+        if (!this._pendingTickets.has(ticket)) this._pendingTickets.set(ticket, { contactHash: contact.destHash, messageId: outMsg.id, onProof: null });
         // The node refuses an upload over the per-sync limit it announces
         // (lib/attachment_limits.js). The composer checked an estimate; this
-        // is the copy as built. Not uploaded: a direct attempt still open
-        // decides; with none, the message has failed, now, with why.
+        // is the copy as built (the LXMF data is its packing less the
+        // destination hash, encrypted, then a 32-byte stamp). Not uploaded:
+        // a direct attempt still open decides; with none, the message has
+        // failed, now, with why.
         const perSyncKb = record.attachments?.length ? this._propagationLimits()?.perSyncKb : undefined;
-        if (perSyncKb !== undefined && propagationPacked.length > perSyncKb * 1000) {
-            const why = `the propagated copy is ${formatSize(propagationPacked.length)}, over the ${formatSize(perSyncKb * 1000)} the propagation node takes`;
+        const uploadSize = message.packed.length + LXMF_PROPAGATION_FORM_OVERHEAD;
+        if (perSyncKb !== undefined && uploadSize > perSyncKb * 1000) {
+            const why = `the propagated copy is ${formatSize(uploadSize)}, over the ${formatSize(perSyncKb * 1000)} the propagation node takes`;
             console.warn(`[retichat] ✗ ${outMsg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: ${why} — not uploaded`);
             this._propagationFailed(contact.destHash, outMsg.id, why);
             return;
         }
-        const markPropagated = () => {
+        if (settled(stored())) return;
+        await this._rememberLxmfKey(fromHex(contact.publicKey));
+        const outgoing = this._lxmf.send(message, { method: "propagated" });
+        // Its progress is the message's while it goes as a Resource, and the
+        // send ceiling waits for its end.
+        this._followTransfer(outgoing, contact.destHash, outMsg.id, "propagated");
+        outgoing.once("sent", () => {
             // Delivery outranks everything: a direct proof keeps its ✓✓.
             if (stored()?.status === "proved") return;
             MsgStore.updateStatus(contact.destHash, outMsg.id, "propagated");
             this._sendTransfers.settle(outMsg.id);
             console.log(`[retichat] ✓ Propagation proof for ${contact.destHash.slice(0,8)}`);
             this._onMsg.forEach(fn => fn(null, contact.destHash));
-        };
-        // LXMF/LXMRouter.py propagation transfer: an upload that fits one
-        // link packet is a packet, anything larger is a Resource on the
-        // propagation link, and the resource's own proof is the evidence.
-        // Until 2026-09-22 every upload was built as one packet, whose
-        // pack() threw over the MDU inside the fallback timer — silently, so a
-        // long message to a distro address never left the browser.
-        if (propagationPacked.length > Link.MDU) {
-            console.log(`[retichat] 📡 Propagation upload of ${propagationPacked.length} B exceeds the MDU — sending as a resource`);
-            // Its progress is the message's (0.10 + 0.90 x fraction), and
-            // while it moves the send ceiling waits for its end. Its failure
-            // is the copy's (_propagationFailed).
-            this._sendWithProgress(link, propagationPacked, contact.destHash, outMsg.id, "propagated")
-                .then(markPropagated, (error) => {
-                    console.warn(`[retichat] ⚠️ Propagation resource failed for ${contact.destHash.slice(0,8)}:`, error.message);
-                    this._propagationFailed(contact.destHash, outMsg.id, propagationFailure(error));
-                });
-            if (contact.reachable !== false) {
-                ContactStore.setReachable(contact.destHash, false);
-            }
-            return;
-        }
-
-        // A LINK-type DATA packet. Packet.pack() handles link encryption
-        // via this.destination.encrypt(), so do NOT pre-encrypt here.
-        const pkt = link.newLinkPacket(Packet.NONE, propagationPacked);
-        const raw = pkt.pack();
-
-        // Track packet hash for proof matching, before the packet can go
-        // (DESIGN_PRINCIPLES §5: a proof never outruns its entry).
-        const truncatedHex = pkt.packetHash.slice(0, 16).toString("hex");
-        this._pendingPacketHashes.set(truncatedHex, {
-            contactHash: contact.destHash,
-            messageId: outMsg.id,
-            onProof: markPropagated,
-            dm: true,
         });
-
-        // Through the link, like every other link send (RNS Packet.send on a
-        // link: had_outbound), so the keepalive watchdog sees the outbound
-        // and a CLOSED link drops it. Until 2026-09-30 this one went straight
-        // to _rns.sendData: the link's outbound clock never moved, and it was
-        // sent even on a closed link.
-        if (link._transmit(raw) === null) {
-            this._pendingPacketHashes.delete(truncatedHex);
-            park("the link closed before the upload");
-            return;
-        }
-
+        outgoing.once("failed", (error) => {
+            // Never handed to the node (its key or path is not known yet, its
+            // link did not come up): parked for the next event that reaches it
+            // (_initPropagation). Refused, or failed on the way: the copy's
+            // failure (_propagationFailed).
+            if (!outgoing.uploading && error?.code !== "refused") {
+                park(error?.message ?? "the node could not be reached");
+                return;
+            }
+            console.warn(`[retichat] ⚠️ Propagation upload failed for ${contact.destHash.slice(0,8)}:`, error?.message ?? error);
+            this._propagationFailed(contact.destHash, outMsg.id, propagationFailure(error));
+        });
         // Mark as likely offline
         if (contact.reachable !== false) {
             ContactStore.setReachable(contact.destHash, false);
@@ -5336,7 +4656,8 @@ const RnsClient = {
                         return;
                     }
                     MsgStore.update(contact.destHash, msg.id, { waitFor: null });
-                    this._dispatchMessage(contact, msg);
+                    this._dispatchMessage(contact, msg).catch(error =>
+                        console.warn(`[retichat] ✗ Queued ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)} did not go: ${error.message}`));
                 }});
             }
         }
@@ -6614,7 +5935,7 @@ const RnsClient = {
                 // orders a later message.
                 console.warn(`[distro] ⚠️ Channel join of #${name} from device ${byHex.slice(0,12)}: no RFed node configured here — recorded, not joined`);
             } else {
-                const ch = ChannelStore.join(name, this._cfg.rfedNodeHash);
+                const ch = ChannelStore.join(name, this._cfg.rfedNodeHash, channelHash);
                 applied = "joined";
                 // Subscribed now when the link is up with the node's hello
                 // accepted; otherwise the next hello's run finds it in the
@@ -6637,115 +5958,71 @@ const RnsClient = {
     },
 
     /** Core packet send: packs, sends, tracks proof, calls back. */
-    _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError) {
-        const peerId = Identity.fromPublicKey(Buffer.from(publicKeyHex, "hex"));
-        const dest = this._endpoint.registerDestination(peerId, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
-
-        const FIELD_TICKET = 0x0C;
-        const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex");
-
+    async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError) {
+        const ticket = newNotificationTicket();
         // Sign and address as the distro when one is loaded, so the recipient's
         // reply reaches every device rather than just this one.
         const sender = this.sendingIdentity();
-        const msg = new LXMessage();
-        msg.sourceHash = Buffer.from(sender.hash, "hex");
-        msg.destinationHash = dest.hash;
-        msg.title = "";
-        msg.content = content;
-        msg.fields = new Map();
-        msg.fields.set(FIELD_TICKET, ticket);
         // DISPLAY_NAMES.md §4.1: the 0xD1 decided once for this message and
         // kept on its record (_dispatchMessage). None on a record without a
         // decision.
         const record = MsgStore.get(contactHash).find(m => m.id === messageId);
-        applyDisplayName(msg.fields, record?.lxmfName);
-        // Its attachments at their original size (setAttachmentFields: a
-        // photo as FIELD_IMAGE, the rest as FIELD_FILE_ATTACHMENTS), from
-        // the bytes this tab holds now (the send put them there;
-        // _dispatchQueued warms a queued one's).
-        if (record?.attachments?.length) {
-            try {
-                setAttachmentFields(msg.fields, this._attachmentFieldNow(record));
-            } catch (e) {
-                MsgStore.update(contactHash, messageId, { sendError: e.message });
-                if (onError) onError(messageId);
-                throw e;
-            }
+        let message;
+        try {
+            // Its attachments at their original size (setAttachmentFields: a
+            // photo as FIELD_IMAGE, the rest as FIELD_FILE_ATTACHMENTS), from
+            // the bytes this tab holds now (the send put them there;
+            // _dispatchQueued warms a queued one's).
+            message = await this._packDM(contactHash, sender, {
+                content, timestamp: Date.now() / 1000, ticket, name: record?.lxmfName, attachments: this._attachmentFieldNow(record),
+            });
+        } catch (e) {
+            MsgStore.update(contactHash, messageId, { sendError: e.message });
+            if (onError) onError(messageId);
+            throw e;
         }
-        // The full packing: destination hash, source hash, signature, payload.
-        // A packet to the destination sends it without the destination hash
-        // (the packet header carries it); a link packet or Resource sends it
-        // whole. Reference: LXMessage.py __as_packet / __as_resource.
-        const packed = msg.pack(sender.identity, false);
         // LXMF's delivery limit, on the message as built (the composer
         // checked an estimate): no recipient takes more, on any path.
-        if (record?.attachments?.length && packed.length > LXMRouter.DELIVERY_LIMIT * 1000) {
-            const why = `This message is ${formatSize(packed.length)}; an LXMF message can be at most ${formatSize(LXMRouter.DELIVERY_LIMIT * 1000)}.`;
+        if (record?.attachments?.length && message.packed.length > DELIVERY_LIMIT_BYTES) {
+            const why = `This message is ${formatSize(message.packed.length)}; an LXMF message can be at most ${formatSize(DELIVERY_LIMIT_BYTES)}.`;
             MsgStore.update(contactHash, messageId, { sendError: why });
             if (onError) onError(messageId);
             throw new Error(why);
         }
-        const plan = LXMessage.deliveryPlan(packed);
         // Kept on the record, so the propagated copy (_propagateMessage) —
         // one parked across a reload too — is rebuilt as this same message
         // with this same hash, and a recipient that gets both keeps one.
         // Its LXMF hash too: a reaction to it names it by that hash
         // (REACTIONS-DESIGN.md §2), and so does the Distro Sync of a send.
-        MsgStore.update(contactHash, messageId, { lxmfTimestamp: msg.timestamp, lxmfTicket: ticket, lxmfHash: Buffer.from(msg.hash).toString("hex") });
-
+        MsgStore.update(contactHash, messageId, { lxmfTimestamp: Number(message.timestamp), lxmfTicket: ticket, lxmfHash: message.hashHex });
+        // Its delivery notification, if the recipient sends one, marks it
+        // delivered (_onDeliveryNotification).
         this._pendingTickets.set(ticket, { contactHash, messageId, onProof });
 
-        if (plan.method === LXMessage.DIRECT) {
-            // Until 2026-09-23 every direct message left as one packet to the
-            // destination whatever its size; the MTU check in Packet.pack() is
-            // disabled, so a message over 295 bytes went out as an oversized
-            // packet that every hop dropped without a word. LXMF sends those
-            // over a link: a link packet up to 319 bytes of content, a
-            // Resource above that.
-            this._sendOverPeerLink(contactHash, publicKeyHex, packed, plan.representation, messageId, onProof, onError);
-            return;
+        // How it goes (LXMF_BEHAVIOUR.md §6.4): up to 295 bytes of content
+        // as one packet; over a link to the peer above that, as a link packet
+        // up to 319 bytes of content, a Resource beyond.
+        const method = message.representation === "opportunistic" ? "opportunistic" : "direct";
+        if (method === "direct") {
+            console.log(`[retichat] ✉️ Direct message of ${message.packed.length} B to ${contactHash.slice(0,8)} — ${message.representation === "resource" ? "a Resource" : "a link packet"} over a link`);
         }
-
         try {
-            const sentPacketHash = dest.send(packed.subarray(LXMessage.DESTINATION_LENGTH));
-            if (sentPacketHash) {
-                const truncatedHex = sentPacketHash.slice(0, 16).toString("hex");
-                this._pendingPacketHashes.set(truncatedHex, { contactHash, messageId, onProof, dm: true });
-            }
+            await this._rememberLxmfKey(fromHex(publicKeyHex));
         } catch (e) {
-            this._pendingTickets.delete(ticket);
             if (onError) onError(messageId);
             throw e;
         }
-    },
-
-    /**
-     * Deliver a packed LXMF message over a link to the peer's delivery
-     * destination (LXMessage.DIRECT). The link is the same per-peer delivery
-     * link group delivery uses. A link packet is proved like any packet and
-     * matched in _pendingPacketHashes; a Resource is proved by its own
-     * transfer, so its completion is the delivery evidence.
-     */
-    _sendOverPeerLink(contactHash, publicKeyHex, packed, representation, messageId, onProof, onError) {
-        const fail = (what, error) => {
-            console.warn(`[retichat] ⚠️ Direct ${what} to ${contactHash.slice(0,8)} failed:`, error.message);
+        const outgoing = this._lxmf.send(message, { method });
+        this._followTransfer(outgoing, contactHash, messageId, "direct");
+        outgoing.once("delivered", (how) => {
+            // A delivery notification is _onDeliveryNotification's; a proof
+            // of the packet or the Resource is the direct attempt's.
+            if (how !== "notification" && onProof) onProof(messageId);
+        });
+        outgoing.once("failed", (error) => {
+            console.warn(`[retichat] ⚠️ Direct ${method} message to ${contactHash.slice(0,8)} failed:`, error?.message ?? error);
             if (onError) onError(messageId);
-        };
-        this._ensureGroupLink(contactHash, publicKeyHex).then(({ link }) => {
-            if (representation === LXMessage.RESOURCE) {
-                console.log(`[retichat] ✉️ Direct message of ${packed.length} B to ${contactHash.slice(0,8)} exceeds the link MDU — sending as a resource`);
-                // Its progress is the message's, and while it moves the
-                // propagation fallback and the send ceiling wait for it.
-                this._sendWithProgress(link, packed, contactHash, messageId, "direct")
-                    .then(() => { if (onProof) onProof(messageId); })
-                    .catch(error => fail("resource", error));
-                return;
-            }
-            console.log(`[retichat] ✉️ Direct message of ${packed.length} B to ${contactHash.slice(0,8)} — sending as a link packet`);
-            const packet = link.send(packed);
-            const truncatedHex = packet.packetHash.slice(0, 16).toString("hex");
-            this._pendingPacketHashes.set(truncatedHex, { contactHash, messageId, onProof, dm: true });
-        }).catch(error => fail("link", error));
+        });
     },
 
     // =========================================================================
@@ -8218,25 +7495,6 @@ const RnsClient = {
     },
 
     /**
-     * The configured propagation node announced (lxmf.propagation): the
-     * reference's "path is available" moment, and an explicit event for the
-     * persistent propagation link (app-links announce_received). Its re-open
-     * is armed, and a link that is down gets one attempt. The LINKREQUEST
-     * can fail while path entries are still spreading across the exchanges;
-     * such an attempt is not retried on a timer, the next announce (or page
-     * resume, or an upload that needs the link) makes the next one.
-     */
-    _initPropagation() {
-        if (!this._cfg.propagationNodeHash || !this._cfg.propagationNodePubKey) return;
-        this._propReopenArmed = true;
-        if (!this._propagationInitialized) {
-            this._propagationInitialized = true;
-            console.log(`[retichat] 📡 Propagation service ready, establishing link...`);
-        }
-        this._redrivePropagationLink("announce");
-    },
-
-    /**
      * The `rfed.link` announce of a node (RFed.md §2): its app_data says its
      * version, the cost of a post and whether it takes backups (lib/rfed.js
      * readNodeAnnounce). Every node's is kept for the backup (_onNodeHeard:
@@ -8765,10 +8023,7 @@ const RnsClient = {
 
         // 3. LXMF, held for the Device Address at the node (§8): LXMF's own
         //    /get on the propagation link.
-        if (first.fetchLxmf && !gone()) {
-            if (this._propLink?.status === Link.ACTIVE) await this._fetchPropagatedMessages();
-            else this._redrivePropagationLink("RFed hello: LXMF messages are held");
-        }
+        if (first.fetchLxmf && !gone()) await this._fetchPropagatedMessages();
 
         // 4. The channels, reckoned now: the Distro's queue may have changed them.
         if (gone()) return;
@@ -9120,7 +8375,7 @@ const RnsClient = {
     async _pullListedHere(hello) {
         const after = Rfed.afterHello(this._rfedOwn(), hello);
         if (after.pullDistros) await this._pullDistroMessages();
-        if (after.fetchLxmf && this._propLink?.status === Link.ACTIVE) await this._fetchPropagatedMessages();
+        if (after.fetchLxmf) await this._fetchPropagatedMessages();
         for (const channel of after.pullChannels) {
             const ch = ChannelStore.getByHash(channel);
             if (ch) await this._pullListedChannel(ch);
@@ -9473,14 +8728,8 @@ const RnsClient = {
         console.log(`[retichat] 🛟 LXMF propagation node: ${hash.slice(0,12)}..., the RFed node in use's (${why})`);
         this._cfg.propagationNodeHash = hash;
         this._cfg.propagationNodePubKey = "";
-        this._propLinkReject?.(new Error("the propagation node changed"));
-        this._propLinkPromise = null;
-        this._propLinkResolve = null;
-        this._propLinkReject = null;
-        // Nulled before close() so its "close" is a superseded one.
-        const propLink = this._propLink;
-        this._propLink = null;
-        try { propLink?.close(); } catch (e) {}
+        // lib/lxmf closes its link to the old node and uses the new one.
+        this._lxmf?.setPropagationNode(fromHex(hash)).catch(e => console.warn(`[retichat] Setting the propagation node failed: ${e.message}`));
         this._propagationPathRequested = false;
         if (this._endpoint) this._requestPropagationPath();
     },
@@ -9960,7 +9209,7 @@ const RnsClient = {
             }
         }
         if (after.fetchLxmf) {
-            if (this._cfg.propagationNodeHash === Rfed.propagationAddress(node) && this._propLink?.status === Link.ACTIVE) {
+            if (this._cfg.propagationNodeHash === Rfed.propagationAddress(node)) {
                 await this._fetchPropagatedMessages();
             } else {
                 console.log(`[retichat] 🛟 ${hello.lxmfHeld} LXMF message(s) held at ${at}: not this device's propagation node, so LXMF keeps them there`);
@@ -10993,7 +10242,7 @@ const RnsClient = {
             return existing;
         }
 
-        const ch = ChannelStore.join(channelName, this._cfg.rfedNodeHash);
+        const ch = ChannelStore.join(channelName, this._cfg.rfedNodeHash, toHex(await channelHash(channelName)));
         // §17.12: recorded (rule 5) and sent to the other devices of the
         // distro, if this device holds one, once per change.
         this._syncChannelMembership("join", ch);
@@ -12855,7 +12104,7 @@ const App = {
             const record = this._storedMessage(conv, msgId);
             if (!record) throw new Error("the message is no longer here");
             if (GroupStore.isGroupChat(conv)) RnsClient.sendGroupReaction(conv, record, emoji).catch(fail);
-            else RnsClient.sendReaction(ContactStore.get(conv), record, emoji);
+            else RnsClient.sendReaction(ContactStore.get(conv), record, emoji).catch(fail);
         } catch (error) {
             fail(error);
         }
