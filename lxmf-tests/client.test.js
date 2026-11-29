@@ -517,6 +517,9 @@ test('a push from the RFed node is answered: [true] when held, [false, "failed"]
   const forDistro = bytes.concat(distroHash, new Uint8Array(100).fill(1));
   assert.deepEqual(await push(forDistro), [true]);
   assert.deepEqual(distroPushes.map(bytes.toHex), [bytes.toHex(forDistro)]);
+  // A Distro handler that gives no answer: the RFed node still hears back.
+  assert.deepEqual(await b.client.answerPush(forDistro, { distro: { hash: distroHash, handle: async () => undefined } }), [false, 'failed']);
+  assert.deepEqual(await b.client.answerPush(forDistro, { distro: { hash: distroHash, handle: async () => { throw new Error('no'); } } }), [false, 'failed']);
   // Not a bin of more than 16 bytes.
   assert.deepEqual(await push('a str'), [false, 'invalid']);
   assert.deepEqual(await push(new Uint8Array(16)), [false, 'invalid']);
