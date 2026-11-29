@@ -108,6 +108,25 @@ test('name_cleaning (§4.1)', () => {
   }
 });
 
+test('stock_name_trimming (§4.1)', () => {
+  const v = V.stock_name_trimming;
+  assert.deepEqual(v.removed_everywhere, ['0000']);
+  assert.equal(v.trimmed_off_the_ends.length, 29);
+  const array = (name) => bytes.concat(Uint8Array.of(0x93, 0xc4, bytes.utf8(name).length), bytes.utf8(name), Uint8Array.of(0xc0, 0x90));
+  // Every character the vector names is trimmed off both ends, and none of them comes out inside.
+  for (const cp of v.trimmed_off_the_ends.map((h) => parseInt(h, 16))) {
+    const c = String.fromCodePoint(cp);
+    assert.equal(readDeliveryAppData(array(`${c}a${c}b${c}`)).stockDisplayName, `a${c}b`, `U+${cp.toString(16)}`);
+  }
+  assert.equal(readDeliveryAppData(array('\0a\0b\0')).stockDisplayName, 'ab', 'U+0000 is removed wherever it is');
+  for (const cp of [0x01, 0x07, 0x7f, 0x200b, 0xfeff, 0x2060]) {
+    const c = String.fromCodePoint(cp);
+    assert.equal(readDeliveryAppData(array(`${c}a${c}`)).stockDisplayName, `${c}a${c}`, `U+${cp.toString(16)} stays at the ends`);
+  }
+  assert.equal(v.cases.length, 9);
+  for (const c of v.cases) assert.equal(readDeliveryAppData(unhex(c.app_data)).stockDisplayName, c.stock_reads, c.what);
+});
+
 test('invalid_utf8_keys (§2)', () => {
   const v = V.invalid_utf8_keys;
   assert.equal(v.cases.length, 5);

@@ -113,9 +113,10 @@ vector `invalid_utf8_keys` (five payloads) passes as the code was.
 **L12. When a Resource starts (§6.3).** *Answered (a75c1e5):* yes, the
 Resource's start counts as progress, as the code did.
 
-**L14. Which characters stock trims off a name's ends (§4.1).** "With any
-NUL removed and the ends trimmed": the vector `name_cleaning` shows U+0085
-trimmed, and U+FEFF and U+200B kept, as Python's `str.strip()` does. Is the
-set Python's, Unicode's White_Space characters with U+001C to U+001F? No
-vector has those four at an end. *For now: Python's set.* This touches only
-stock's reading (`stockDisplayName`), which the web client does not show.
+**L14. Which characters stock trims off a name's ends (§4.1).** *Answered
+(19c89d9):* Python's white space, the 29 characters assumed here (Unicode's
+White_Space and U+001C to U+001F), after every U+0000 is removed; nothing
+else comes off. One change: app data that is not an array is stock's name
+with nothing removed or trimmed, where it was cleaned like element 0 here.
+The vector `stock_name_trimming` passes. This touches only stock's reading
+(`stockDisplayName`), which the web client does not show.
