@@ -2778,7 +2778,8 @@ const RnsClient = {
 
     get status() { return this._status; },
     get connType() { return this._connType; },
-    get ownHash() { return this._lxmf?.destination?.hash?.toString("hex") ?? null; },
+    /** This device's lxmf.delivery address (hex), while connected. */
+    get ownHash() { return this._lxmf?.addressHex ?? null; },
 
     /**
      * The identity outgoing messages are signed and addressed from.
@@ -5318,7 +5319,7 @@ const RnsClient = {
         if (!this._endpoint || !this._cfg?.rfedNodeHash) return;
         const hash = Rfed.propagationAddress(this._rfedNodeInUse());
         try {
-            this._endpoint.transport.requestPath(hash);
+            this._requestPath(hash);
             console.log(`[retichat] Path request sent for the RFed node's lxmf.propagation ${hash.slice(0,12)}... (${why})`);
         } catch (e) {
             console.warn(`[retichat] Path request for the RFed node's lxmf.propagation failed: ${e.message}`);
@@ -7088,7 +7089,7 @@ const RnsClient = {
             identity, Destination.OUT, Destination.SINGLE, "lxmf", "delivery"
         );
 
-        const by = signer ?? { identity: IdMgr.id, hash: this._lxmf.destination.hash.toString("hex") };
+        const by = signer ?? { identity: IdMgr.id, hash: this._lxmf.addressHex };
         const msg = new LXMessage();
         msg.sourceHash = Buffer.from(by.hash, "hex");
         msg.destinationHash = dest.hash;
@@ -7299,7 +7300,7 @@ const RnsClient = {
     _requestGroupPeer(memberHash) {
         if (this._groupPathsRequested.has(memberHash)) return;
         this._groupPathsRequested.add(memberHash);
-        this._endpoint.transport.requestPath(memberHash);
+        this._requestPath(memberHash);
         console.log(`[retichat] 👥 Path request sent for group member ${memberHash.slice(0,12)}...`);
     },
 
@@ -8283,7 +8284,7 @@ const RnsClient = {
         if (!this._endpoint || !this._cfg?.rfedNodeHash) return;
         const hash = Rfed.linkAddress(this._rfedNodeInUse());
         try {
-            this._endpoint.transport.requestPath(hash);
+            this._requestPath(hash);
             console.log(`[retichat] Path request sent for rfed.link ${hash.slice(0,12)}... (${why})`);
         } catch (e) {
             console.warn(`[retichat] Path request for rfed.link failed: ${e.message}`);
@@ -8454,7 +8455,7 @@ const RnsClient = {
             return;
         }
         try {
-            this._endpoint.transport.requestPath(read.link);
+            this._requestPath(read.link);
             console.log(`[retichat] 🛟 The home node ${home.slice(0,8)} named the backup node at rfed.link ${read.link.slice(0,12)}...: its announce is asked for`);
         } catch (e) {
             console.warn(`[retichat] Path request for the named backup node's rfed.link failed: ${e.message}`);
@@ -8894,7 +8895,7 @@ const RnsClient = {
             if (!this._backupInStepWaits) {
                 const address = Rfed.linkAddress(backup);
                 try {
-                    this._endpoint.transport.requestPath(address);
+                    this._requestPath(address);
                     console.log(`[retichat] 🛟 The backup node ${backup.slice(0,8)} is to be brought in step (${due}): its announce is asked for (rfed.link ${address.slice(0,12)}...)`);
                 } catch (e) {
                     console.warn(`[retichat] Path request for the backup node's rfed.link failed: ${e.message}`);
@@ -12327,7 +12328,7 @@ const App = {
      *  chat's pending list, refusing what cannot go, with why. */
     async _addAttachments(chatId, files) {
         const pending = this._pendingAttachments.get(chatId) ?? [];
-        const limit = LXMRouter.DELIVERY_LIMIT * 1000;
+        const limit = DELIVERY_LIMIT_BYTES;
         const notices = [];
         for (const file of files) {
             if (pending.length >= MAX_ATTACHMENTS) {
@@ -12509,6 +12510,11 @@ const App = {
     _addContact(destHash, publicKey = null) {
         const c = ContactStore.add(destHash, false, publicKey);
         ContactStore.allow(c.destHash);
+        // The key a contact is added with checks its messages' signatures
+        // from now on (lxmfKeysToRemember), not only after the next start.
+        if (c.publicKey && /^[0-9a-f]{128}$/i.test(c.publicKey) && addressHexOf(fromHex(c.publicKey.toLowerCase()), "lxmf.delivery") === c.destHash) {
+            RnsClient._rememberLxmfKey(fromHex(c.publicKey.toLowerCase())).catch(() => {});
+        }
         return c;
     },
 
@@ -12516,15 +12522,10 @@ const App = {
      *  Only sends once per session per destination hash. */
     _requestPathForContact(destHash) {
         if (this._pathRequestedThisSession.has(destHash)) return;
-        const transport = RnsClient._endpoint?.transport;
-        if (!transport) return;
-        try {
-            transport.requestPath(destHash);
-            this._pathRequestedThisSession.add(destHash);
-            console.log(`[app] Path request sent for ${destHash.slice(0,12)}...`);
-        } catch(e) {
-            console.warn(`[app] Path request failed for ${destHash.slice(0,12)}...`, e.message);
-        }
+        if (!RnsClient._endpoint) return;
+        this._pathRequestedThisSession.add(destHash);
+        RnsClient._requestPath(destHash, destHash.slice(0, 12));
+        console.log(`[app] Path request sent for ${destHash.slice(0,12)}...`);
     },
 
     closeChat() {
@@ -13018,8 +13019,7 @@ const App = {
         // ---- RFed / Propagation ----
         const derivedProp = (() => {
             try {
-                const rfedBytes = Buffer.from(cfg.rfedNodeHash || DEFAULT_CONFIG.rfedNodeHash, "hex");
-                return Destination.hash({hash: rfedBytes}, "lxmf", "propagation").toString("hex");
+                return Rfed.propagationAddress(cfg.rfedNodeHash || DEFAULT_CONFIG.rfedNodeHash);
             } catch(e) { return ""; }
         })();
         // The backup (RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7):
@@ -13417,7 +13417,7 @@ const App = {
         }
     },
 
-    _sendDistroViaLxmf() {
+    async _sendDistroViaLxmf() {
         const destHash = document.getElementById("distro-lxmf-dest")?.value?.trim();
         if (!destHash || destHash.length !== 32) {
             alert("Enter a valid 32-char destination hash");
@@ -13436,33 +13436,28 @@ const App = {
         // Build the payload: private key as hex (already encrypted by LXMF layer)
         const privateKeyHex = DistroManager.exportHex();
 
-        // Build LXMF message with the private key in fields (LXMF encrypts the whole message)
-        const recipientIdentity = Identity.fromPublicKey(Buffer.from(contact.publicKey, "hex"));
-        const contactDest = RnsClient._endpoint.registerDestination(recipientIdentity, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
         // Deliberately signed as this DEVICE, not as the distro: the recipient
         // is being handed the distro key and can only judge the offer by which
         // of their known contacts sent it. Signing as the distro would have the
-        // key vouch for itself.
-        const msg = new LXMessage();
-        msg.sourceHash = RnsClient._lxmf.destination.hash;
-        msg.destinationHash = contactDest.hash;
-        msg.title = "Distro Identity";
-        msg.content = "Import this distro identity to receive messages on all your devices.";
-        msg.fields = new Map();
-        // RFed SPEC §17.9: upstream's custom-field pair, never 0x0D (FIELD_EVENT).
-        msg.fields.set(LXMF.FIELD_CUSTOM_TYPE, LXMF.DISTRO_TRANSFER_TYPE);
-        msg.fields.set(LXMF.FIELD_CUSTOM_DATA, privateKeyHex);
-        const packed = msg.pack(IdMgr.id, true);
-
-        // Send directly
+        // key vouch for itself. RFed SPEC §17.9: upstream's custom-field pair,
+        // never 0x0D (FIELD_EVENT). One packet, as before (LXMF encrypts the
+        // whole message).
+        const fields = new Map([[Field.CUSTOM_TYPE, DISTRO_TRANSFER_TYPE], [Field.CUSTOM_DATA, privateKeyHex]]);
         try {
-            const sentPacketHash = contactDest.send(packed);
-            if (sentPacketHash) {
-                alert("Distro identity sent! The recipient will be prompted to import it.");
-                console.log(`[distro] Sent identity to ${destHash.slice(0,12)}...`);
-            } else {
-                alert("Failed to send — no packet hash returned");
-            }
+            await RnsClient._rememberLxmfKey(fromHex(contact.publicKey));
+            const message = await packMessage({
+                source: IdMgr.id,
+                destinationHash: fromHex(destHash),
+                sourceHash: fromHex(RnsClient.ownHash),
+                timestamp: Date.now() / 1000,
+                title: "Distro Identity",
+                content: "Import this distro identity to receive messages on all your devices.",
+                fields,
+            });
+            const outgoing = RnsClient._lxmf.send(message, { method: "opportunistic" });
+            outgoing.once("failed", (e) => console.warn(`[distro] The identity sent to ${destHash.slice(0,12)} was not delivered: ${e?.message ?? e}`));
+            alert("Distro identity sent! The recipient will be prompted to import it.");
+            console.log(`[distro] Sent identity to ${destHash.slice(0,12)}...`);
         } catch(e) {
             alert("Failed to send: " + e.message);
             console.error("[distro] Send failed:", e);
@@ -14646,7 +14641,7 @@ window.RetichatTest = {
      *  distro's when it holds one, otherwise its own. */
     channelPoster() {
         const poster = RnsClient.sendingIdentity();
-        return poster.identity ? Destination.hash(poster.identity, "lxmf", "delivery").toString("hex") : null;
+        return poster.identity ? addressHexOf(poster.identity.publicKey, "lxmf.delivery") : null;
     },
     /** §17.12 rule 5's record: channel hash → {op, at}. */
     channelMembership() { return JSON.parse(JSON.stringify(ChannelMembershipStore.rows)); },
@@ -14706,7 +14701,7 @@ Harness (headless):
             exchangeStopped: RnsClient.exchangeStopped,
             connType: RnsClient.connType,
             ownHash: RnsClient.ownHash,
-            lxmfDest: RnsClient._lxmf?.destination?.hash?.toString("hex"),
+            lxmfDest: RnsClient._lxmf?.addressHex,
             interface: RnsClient._iface?.interfaceId?.slice(0,12),
             registered: RnsClient._iface?.isRegistered,
             exchange: RnsClient._iface?.isUp ? "up" : RnsClient._iface?.isDown ? "down" : "starting",
