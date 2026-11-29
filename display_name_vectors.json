@@ -1,0 +1,1045 @@
+{
+  "spec": "LXMF-rust/DISPLAY_NAMES.md section 3 (cleaning), 2.1 (the name: key 0 of the Retichat field 0xD1, a map), 4.1 (digest), 5.4 (placeholders, the old web announce suffix)",
+  "notes": [
+    "input_hex / fields_msgpack_hex are raw bytes as lowercase hex.",
+    "expected is the cleaned name as a JSON string, or null for None.",
+    "clean_announce applies clean() and then maps 'Anonymous Peer' (ASCII case-insensitive) to None.",
+    "decode_field: the name is key 0 of the map at field 0xD1 ({0xD1: {0: name}}); a 0xD1 that is not a map is absent. state is absent | clear | name; display_name is set only for state name. More Retichat-field cases (group entries) are in retichat_field_vectors.json.",
+    "digest_hex is the first 16 bytes of SHA-256 over the UTF-8 of input.",
+    "Interpretation of rule 5: after truncation, trailing U+0020 and U+200D are stripped repeatedly (see the 'trailing' vectors).",
+    "Order of rules 2 and 3: U+0085 is White_Space, so rule 2 turns it into a space before rule 3 could remove it as C1.",
+    "placeholder (DISPLAY_NAMES.md 5.4): input is a stored name, own_hash the contact's hash. placeholder is the test where the name was not typed: 'Retichat', 'Retichat Web', 'Anonymous Peer' (case-insensitive), hash forms (8 to 32 hex, with or without '?' before or U+2026 after) and the old web node defaults. web_node_default is the old web node default alone ('Retichat Web (' + one or more characters + ')', ASCII case-insensitive, surrounding white space trimmed), which is dropped even where a name may have been typed. Where a name may have been typed, a hash form counts only when it prefixes own_hash (5.4).",
+    "own_hash_suffix (DISPLAY_NAMES.md 5.4): until 2026-09-23 the web announced '<name> (' + the first 12 hex of its lxmf.delivery hash + ')'. input is a stored or announced name, own_hash the contact's hash. A trailing ' (' + exactly 12 hex + ')' is stripped only when those 12 hex are the first 12 of own_hash (ASCII case-insensitive), after surrounding white space is trimmed and with at least one character before ' ('; expected is what is left, trimmed. Anything else is returned unchanged (expected equals input). One suffix only. What is left then meets the placeholder rules like any name.",
+    "White space in section 5.4 (placeholder, own_hash_suffix) is section 3's, Unicode White_Space and nothing else: U+0009-U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000. Platform trims differ (JavaScript's String.prototype.trim also removes U+FEFF and keeps U+0085; Swift's .whitespacesAndNewlines also removes U+200B; Kotlin's trim() also removes U+001C-U+001F and keeps U+0085; SQLite's trim(x) removes U+0020 only), and the 'white space' vectors tell them apart."
+  ],
+  "clean": [
+    {
+      "name": "invalid: lone 0xff",
+      "input_hex": "ff",
+      "expected": null
+    },
+    {
+      "name": "invalid: truncated two-byte sequence",
+      "input_hex": "c3",
+      "expected": null
+    },
+    {
+      "name": "invalid: bad continuation",
+      "input_hex": "c328",
+      "expected": null
+    },
+    {
+      "name": "invalid: overlong slash",
+      "input_hex": "c0af",
+      "expected": null
+    },
+    {
+      "name": "invalid: encoded surrogate",
+      "input_hex": "eda080",
+      "expected": null
+    },
+    {
+      "name": "invalid: valid prefix then 0xfe",
+      "input_hex": "416c696365fe",
+      "expected": null
+    },
+    {
+      "name": "plain ascii",
+      "input_hex": "416c696365",
+      "expected": "Alice"
+    },
+    {
+      "name": "non-latin script",
+      "input_hex": "d090d0bbd0b8d181d0b0",
+      "expected": "\u0410\u043b\u0438\u0441\u0430"
+    },
+    {
+      "name": "cjk",
+      "input_hex": "e5b08fe6988e",
+      "expected": "\u5c0f\u660e"
+    },
+    {
+      "name": "tab becomes space",
+      "input_hex": "416c69636509426f62",
+      "expected": "Alice Bob"
+    },
+    {
+      "name": "lf and cr become space then trim",
+      "input_hex": "0a416c6963650d0a",
+      "expected": "Alice"
+    },
+    {
+      "name": "vertical tab and form feed",
+      "input_hex": "410b420c43",
+      "expected": "A B C"
+    },
+    {
+      "name": "no-break space",
+      "input_hex": "416c696365c2a0426f62",
+      "expected": "Alice Bob"
+    },
+    {
+      "name": "next line U+0085 is White_Space, not removed",
+      "input_hex": "416c696365c285426f62",
+      "expected": "Alice Bob"
+    },
+    {
+      "name": "ogham space mark",
+      "input_hex": "41e19a8042",
+      "expected": "A B"
+    },
+    {
+      "name": "en quad to hair space",
+      "input_hex": "41e2808042e2808a43",
+      "expected": "A B C"
+    },
+    {
+      "name": "line and paragraph separators",
+      "input_hex": "41e280a842e280a943",
+      "expected": "A B C"
+    },
+    {
+      "name": "narrow nbsp, medium math space, ideographic space",
+      "input_hex": "41e280af42e2819f43e3808044",
+      "expected": "A B C D"
+    },
+    {
+      "name": "nul removed",
+      "input_hex": "416c69006365",
+      "expected": "Alice"
+    },
+    {
+      "name": "C0 control U+001B removed",
+      "input_hex": "416c691b6365",
+      "expected": "Alice"
+    },
+    {
+      "name": "C0 U+001F removed (not White_Space)",
+      "input_hex": "416c691f6365",
+      "expected": "Alice"
+    },
+    {
+      "name": "delete removed",
+      "input_hex": "416c697f6365",
+      "expected": "Alice"
+    },
+    {
+      "name": "C1 U+0080 removed",
+      "input_hex": "416c69c2806365",
+      "expected": "Alice"
+    },
+    {
+      "name": "C1 U+009F removed",
+      "input_hex": "416c69c29f6365",
+      "expected": "Alice"
+    },
+    {
+      "name": "bidi embeddings and overrides removed",
+      "input_hex": "e280aa41e280ab6ce280ac69e280ad63e280ae65",
+      "expected": "Alice"
+    },
+    {
+      "name": "bidi isolates removed",
+      "input_hex": "e281a641e281a76ce281a869e281a96365",
+      "expected": "Alice"
+    },
+    {
+      "name": "right-to-left override spoof removed",
+      "input_hex": "6576696ce280ae67706a2e657865",
+      "expected": "evilgpj.exe"
+    },
+    {
+      "name": "zero width space removed",
+      "input_hex": "416ce2808b696365",
+      "expected": "Alice"
+    },
+    {
+      "name": "lrm and rlm removed",
+      "input_hex": "e2808e416c696365e2808f",
+      "expected": "Alice"
+    },
+    {
+      "name": "word joiner removed",
+      "input_hex": "416c69e281a06365",
+      "expected": "Alice"
+    },
+    {
+      "name": "bom removed",
+      "input_hex": "efbbbf416c696365",
+      "expected": "Alice"
+    },
+    {
+      "name": "zwnj kept",
+      "input_hex": "61e2808c62",
+      "expected": "a\u200cb"
+    },
+    {
+      "name": "zwj kept inside a name",
+      "input_hex": "61e2808d62",
+      "expected": "a\u200db"
+    },
+    {
+      "name": "leading zwj kept",
+      "input_hex": "e2808d416c696365",
+      "expected": "\u200dAlice"
+    },
+    {
+      "name": "emoji zwj family kept whole",
+      "input_hex": "f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6",
+      "expected": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66"
+    },
+    {
+      "name": "emoji zwj rainbow flag kept (U+FE0F is not removed)",
+      "input_hex": "f09f8fb3efb88fe2808df09f8c88",
+      "expected": "\ud83c\udff3\ufe0f\u200d\ud83c\udf08"
+    },
+    {
+      "name": "emoji with skin tone kept",
+      "input_hex": "426f6220f09f918bf09f8fbd",
+      "expected": "Bob \ud83d\udc4b\ud83c\udffd"
+    },
+    {
+      "name": "collapse and trim",
+      "input_hex": "2020416c69636520202020426f622020",
+      "expected": "Alice Bob"
+    },
+    {
+      "name": "removal before collapse",
+      "input_hex": "6120e2808b2062",
+      "expected": "a b"
+    },
+    {
+      "name": "mixed whitespace collapses to one space",
+      "input_hex": "610920c2a0e3808062",
+      "expected": "a b"
+    },
+    {
+      "name": "64 scalars kept",
+      "input_hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "70 scalars truncated to 64",
+      "input_hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "truncation counts scalars not bytes",
+      "input_hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9",
+      "expected": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+    },
+    {
+      "name": "combining marks count as scalars",
+      "input_hex": "65cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc81",
+      "expected": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301"
+    },
+    {
+      "name": "truncation after collapse (spaces collapsed first)",
+      "input_hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612020202020202020202062",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b"
+    },
+    {
+      "name": "space at the cut is trimmed",
+      "input_hex": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161206263",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "zwj sequence ending exactly at 64 kept",
+      "input_hex": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66"
+    },
+    {
+      "name": "cut right after a zwj drops the zwj",
+      "input_hex": "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d\udc68"
+    },
+    {
+      "name": "trailing zwj dropped without truncation",
+      "input_hex": "416c696365e2808d",
+      "expected": "Alice"
+    },
+    {
+      "name": "trailing space then zwj both dropped",
+      "input_hex": "416c69636520e2808d",
+      "expected": "Alice"
+    },
+    {
+      "name": "trailing zwj, space, zwj all dropped",
+      "input_hex": "416c696365e2808d20e2808d",
+      "expected": "Alice"
+    },
+    {
+      "name": "empty",
+      "input_hex": "",
+      "expected": null
+    },
+    {
+      "name": "spaces only",
+      "input_hex": "202020",
+      "expected": null
+    },
+    {
+      "name": "whitespace only",
+      "input_hex": "090d0ae38080",
+      "expected": null
+    },
+    {
+      "name": "removed characters only",
+      "input_hex": "e2808be2808eefbbbf",
+      "expected": null
+    },
+    {
+      "name": "nul only",
+      "input_hex": "00",
+      "expected": null
+    },
+    {
+      "name": "zwj only",
+      "input_hex": "e2808d",
+      "expected": null
+    },
+    {
+      "name": "zwnj only is not empty",
+      "input_hex": "e2808c",
+      "expected": "\u200c"
+    },
+    {
+      "name": "placeholder is an ordinary message name",
+      "input_hex": "416e6f6e796d6f75732050656572",
+      "expected": "Anonymous Peer"
+    }
+  ],
+  "clean_announce": [
+    {
+      "name": "plain",
+      "input_hex": "416c696365",
+      "expected": "Alice"
+    },
+    {
+      "name": "anonymous peer is none",
+      "input_hex": "416e6f6e796d6f75732050656572",
+      "expected": null
+    },
+    {
+      "name": "anonymous peer lowercase",
+      "input_hex": "616e6f6e796d6f75732070656572",
+      "expected": null
+    },
+    {
+      "name": "anonymous peer uppercase",
+      "input_hex": "414e4f4e594d4f55532050454552",
+      "expected": null
+    },
+    {
+      "name": "anonymous peer after cleaning",
+      "input_hex": "2020416e6f6e796d6f757309e2808b205065657220e2808d",
+      "expected": null
+    },
+    {
+      "name": "anonymous peers is a name",
+      "input_hex": "416e6f6e796d6f7573205065657273",
+      "expected": "Anonymous Peers"
+    },
+    {
+      "name": "anonymous alone is a name",
+      "input_hex": "416e6f6e796d6f7573",
+      "expected": "Anonymous"
+    },
+    {
+      "name": "invalid utf-8",
+      "input_hex": "ff",
+      "expected": null
+    },
+    {
+      "name": "empty",
+      "input_hex": "",
+      "expected": null
+    },
+    {
+      "name": "cleaned like a message name",
+      "input_hex": "2020416c696365e280ae2020426f6220",
+      "expected": "Alice Bob"
+    }
+  ],
+  "decode_field": [
+    {
+      "name": "empty map",
+      "fields_msgpack_hex": "80",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "not a map (nil)",
+      "fields_msgpack_hex": "c0",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "not a map (array)",
+      "fields_msgpack_hex": "90",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "bin name",
+      "fields_msgpack_hex": "81ccd18100c405416c696365",
+      "state": "name",
+      "display_name": "Alice"
+    },
+    {
+      "name": "str name",
+      "fields_msgpack_hex": "81ccd18100a5416c696365",
+      "state": "name",
+      "display_name": "Alice"
+    },
+    {
+      "name": "bin name is cleaned",
+      "fields_msgpack_hex": "81ccd18100c40720416c69636520",
+      "state": "name",
+      "display_name": "Alice"
+    },
+    {
+      "name": "empty bin is clear",
+      "fields_msgpack_hex": "81ccd18100c400",
+      "state": "clear",
+      "display_name": null
+    },
+    {
+      "name": "empty str is clear",
+      "fields_msgpack_hex": "81ccd18100a0",
+      "state": "clear",
+      "display_name": null
+    },
+    {
+      "name": "nil is absent",
+      "fields_msgpack_hex": "81ccd18100c0",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "int is absent",
+      "fields_msgpack_hex": "81ccd1810005",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "array is absent",
+      "fields_msgpack_hex": "81ccd1810091a141",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "key 0 holding a map is absent",
+      "fields_msgpack_hex": "81ccd1810080",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "bool is absent",
+      "fields_msgpack_hex": "81ccd18100c3",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "non-empty value cleaning to nothing is absent",
+      "fields_msgpack_hex": "81ccd18100c403e2808b",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "whitespace-only value is absent, not clear",
+      "fields_msgpack_hex": "81ccd18100a120",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "invalid utf-8 is absent",
+      "fields_msgpack_hex": "81ccd18100c401ff",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "retired 0x10 is ignored",
+      "fields_msgpack_hex": "8110c405416c696365",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "field key 0xD1 as uint16 matches",
+      "fields_msgpack_hex": "81cd00d18100c40141",
+      "state": "name",
+      "display_name": "A"
+    },
+    {
+      "name": "field key as string \"209\" does not match",
+      "fields_msgpack_hex": "81a33230398100c40141",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "other fields alongside",
+      "fields_msgpack_hex": "820cc0ccd18100c403426f62",
+      "state": "name",
+      "display_name": "Bob"
+    },
+    {
+      "name": "0xD1 as bin (the unshipped non-map form) is absent",
+      "fields_msgpack_hex": "81ccd1c405416c696365",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "0xD1 as str (not a map) is absent",
+      "fields_msgpack_hex": "81ccd1a5416c696365",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "0xD1 as nil (not a map) is absent",
+      "fields_msgpack_hex": "81ccd1c0",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "empty 0xD1 map is absent",
+      "fields_msgpack_hex": "81ccd180",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "key 0 as uint8 matches",
+      "fields_msgpack_hex": "81ccd181cc00c40141",
+      "state": "name",
+      "display_name": "A"
+    },
+    {
+      "name": "key 0 as uint16 matches",
+      "fields_msgpack_hex": "81ccd181cd0000c40141",
+      "state": "name",
+      "display_name": "A"
+    },
+    {
+      "name": "key 0 as int8 matches",
+      "fields_msgpack_hex": "81ccd181d000c40141",
+      "state": "name",
+      "display_name": "A"
+    },
+    {
+      "name": "key \"0\" as string does not match",
+      "fields_msgpack_hex": "81ccd181a130c40141",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "other Retichat entries only is absent",
+      "fields_msgpack_hex": "81ccd18101a167",
+      "state": "absent",
+      "display_name": null
+    },
+    {
+      "name": "key 0 after group entries",
+      "fields_msgpack_hex": "81ccd18301a16708c300c403426f62",
+      "state": "name",
+      "display_name": "Bob"
+    },
+    {
+      "name": "key 0 clear beside an unknown key",
+      "fields_msgpack_hex": "81ccd1827fc000c400",
+      "state": "clear",
+      "display_name": null
+    }
+  ],
+  "digest": [
+    {
+      "name": "empty name",
+      "input": "",
+      "digest_hex": "e3b0c44298fc1c149afbf4c8996fb924"
+    },
+    {
+      "name": "ascii",
+      "input": "Alice",
+      "digest_hex": "3bc51062973c458d5a6f2d8d64a02324"
+    },
+    {
+      "name": "non-ascii",
+      "input": "\u0410\u043b\u0438\u0441\u0430 \ud83d\udc4b",
+      "digest_hex": "992faf024ad5b659a73fc6f644331e1c"
+    },
+    {
+      "name": "zwj family",
+      "input": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66",
+      "digest_hex": "32b7d42dae221e37043eef14ee3525ad"
+    }
+  ],
+  "placeholder": [
+    {
+      "name": "app placeholder",
+      "input": "Retichat",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "app placeholder, any case",
+      "input": "RETICHAT",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "web placeholder",
+      "input": "Retichat Web",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "web placeholder, any case",
+      "input": "retichat WEB",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "upstream announce placeholder",
+      "input": "Anonymous Peer",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "upstream announce placeholder, any case",
+      "input": "anonymous peer",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "surrounding white space is ignored",
+      "input": "  Retichat  ",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "web node default: retichat.com",
+      "input": "Retichat Web (retichat)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default: selectiv",
+      "input": "Retichat Web (selectiv)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default as announced until 2026-09-23",
+      "input": "Retichat Web (retichat) (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default with another identity's hex",
+      "input": "Retichat Web (selectiv) (fedcba9876543210)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default with a 32-hex suffix",
+      "input": "Retichat Web (retichat) (fedcba9876543210fedcba9876543210)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "announce of a node with no config default",
+      "input": "Retichat Web (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default: staging",
+      "input": "Retichat Web (E2E)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default, any case",
+      "input": "retichat web (RETICHAT)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default, one character inside",
+      "input": "Retichat Web (x)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default, surrounding white space",
+      "input": "  Retichat Web (selectiv) ",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "web node default: anything inside the parentheses",
+      "input": "Retichat Web (Bob's laptop)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    },
+    {
+      "name": "not a default: nothing inside the parentheses",
+      "input": "Retichat Web ()",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: no space before the parenthesis",
+      "input": "Retichat Web(retichat)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: unclosed",
+      "input": "Retichat Web (retichat",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: text after the closing parenthesis",
+      "input": "Retichat Web (retichat) x",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: text before",
+      "input": "My Retichat Web (retichat)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: another word",
+      "input": "Retichat Webber (x)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: no Web",
+      "input": "Retichat (retichat)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a default: a non-ASCII i is not folded",
+      "input": "Ret\u0131chat Web (x)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: own hash, 16 hex",
+      "input": "0123456789abcdef",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: own hash, ? and 8 hex",
+      "input": "?01234567",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: own hash, 8 hex and ellipsis",
+      "input": "01234567\u2026",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: own hash, 32 hex, any case, ? and ellipsis",
+      "input": "?0123456789ABCDEF0123456789abcdef\u2026",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: another hash",
+      "input": "deadbeef",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "hash form: another hash with ?",
+      "input": "?cafebabe",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "not a hash form: 7 hex",
+      "input": "0123abc",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "not a hash form: 33 hex",
+      "input": "0123456789abcdef0123456789abcdef0",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "a name",
+      "input": "Bob",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "a name containing Retichat",
+      "input": "Retichat User",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "short all-hex name",
+      "input": "Bea",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "Anonymous alone",
+      "input": "Anonymous",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": false,
+      "web_node_default": false
+    },
+    {
+      "name": "white space is Unicode White_Space: a line feed after it",
+      "input": "Retichat\n",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "white space is Unicode White_Space: a tab, a no-break space and U+3000 around it",
+      "input": "\t\u00a0Retichat Web\u3000",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": false
+    },
+    {
+      "name": "web node default, white space: U+0085 before it and a tab after it",
+      "input": "\u0085Retichat Web (selectiv)\t",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "placeholder": true,
+      "web_node_default": true
+    }
+  ],
+  "own_hash_suffix": [
+    {
+      "name": "as the web announced it until 2026-09-23",
+      "input": "Alice (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "hex in any case",
+      "input": "Alice (0123456789AB)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "surrounding white space",
+      "input": "  Alice (0123456789ab) ",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "what is left is trimmed",
+      "input": "Alice  (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "parentheses in the name are kept",
+      "input": "Bob (work) (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Bob (work)"
+    },
+    {
+      "name": "one suffix, the last",
+      "input": "Alice (0123456789ab) (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789ab)"
+    },
+    {
+      "name": "a non-ASCII name",
+      "input": "\u00c5sa (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "\u00c5sa"
+    },
+    {
+      "name": "what is left can be a placeholder",
+      "input": "Retichat (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Retichat"
+    },
+    {
+      "name": "an old web node default keeps its node",
+      "input": "Retichat Web (retichat) (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Retichat Web (retichat)"
+    },
+    {
+      "name": "not stripped: another identity's hex",
+      "input": "Alice (fedcba987654)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (fedcba987654)"
+    },
+    {
+      "name": "not stripped: 11 hex",
+      "input": "Alice (0123456789a)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789a)"
+    },
+    {
+      "name": "not stripped: 13 hex",
+      "input": "Alice (0123456789abc)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789abc)"
+    },
+    {
+      "name": "not stripped: 16 hex",
+      "input": "Alice (0123456789abcdef)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789abcdef)"
+    },
+    {
+      "name": "not stripped: no space before the parenthesis",
+      "input": "Alice(0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice(0123456789ab)"
+    },
+    {
+      "name": "not stripped: text after it",
+      "input": "Alice (0123456789ab) x",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789ab) x"
+    },
+    {
+      "name": "not stripped: other brackets",
+      "input": "Alice [0123456789ab]",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice [0123456789ab]"
+    },
+    {
+      "name": "not stripped: nothing before it",
+      "input": "(0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "(0123456789ab)"
+    },
+    {
+      "name": "not stripped: only white space before it",
+      "input": " (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": " (0123456789ab)"
+    },
+    {
+      "name": "not stripped: a parenthesised word",
+      "input": "Bob (work)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Bob (work)"
+    },
+    {
+      "name": "not stripped: no suffix",
+      "input": "Alice",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "white space: a line feed after it",
+      "input": "Alice (0123456789ab)\n",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "white space: a tab before it",
+      "input": "\tAlice (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "white space: U+0085 after it",
+      "input": "Alice (0123456789ab)\u0085",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "white space: U+2003 left before the suffix is trimmed",
+      "input": "Alice\u2003 (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "white space: U+2028 and U+3000 after it",
+      "input": "Alice (0123456789ab)\u2028\u3000",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice"
+    },
+    {
+      "name": "not stripped: only a no-break space before it",
+      "input": "\u00a0 (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "\u00a0 (0123456789ab)"
+    },
+    {
+      "name": "not stripped: U+3000 instead of the space",
+      "input": "Alice\u3000(0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice\u3000(0123456789ab)"
+    },
+    {
+      "name": "not white space: U+200B after it, so it does not end the name",
+      "input": "Alice (0123456789ab)\u200b",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "Alice (0123456789ab)\u200b"
+    },
+    {
+      "name": "not white space: U+FEFF before it stays",
+      "input": "\ufeffAlice (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "\ufeffAlice"
+    },
+    {
+      "name": "not white space: U+001F before it stays",
+      "input": "\u001fAlice (0123456789ab)",
+      "own_hash": "0123456789abcdef0123456789abcdef",
+      "expected": "\u001fAlice"
+    }
+  ]
+}
