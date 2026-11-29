@@ -446,7 +446,10 @@ For a Resource upload, the proof says only that the transfer finished.
   be unreachable. The wait starts when the send starts, before any link is
   opened for it. While a direct Resource of the message is moving, only time
   without progress counts: the copy goes once the transfer has shown no
-  progress for that long.
+  progress for that long. The Resource's start, when it is advertised,
+  counts as progress, and so does each report of its progress. So a
+  Resource that starts 4.9 seconds into the wait puts the copy off until 5
+  seconds after its start, or later if it moves on in the meantime.
 - A message to a Distro Address goes only through the node, at once.
 
 *Vector: `message_propagated`* (the message, the LXMF data, the transient id,
