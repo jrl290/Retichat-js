@@ -55,8 +55,9 @@ as the user's second device:
 
 Seen on the way, not changed (as before the switch): a Distro message a
 device drops (a Channel sync whose name the join form refuses) is answered
-`[false]`, so the node keeps it queued and hands it in again at each hello
-until it expires. Stock LXMF takes minutes here to make a propagation stamp
+`[false]`, so the node keeps it queued. It came back once, in the
+`/distro/pull` page at B's next hello, beside the one item queued while B
+was away; nothing B had filed came back (one reconnect seen). Stock LXMF takes minutes here to make a propagation stamp
 at the node's cost of 16.
 
 ## Read for the switch

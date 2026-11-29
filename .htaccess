@@ -86,13 +86,12 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 #                           script). The hash is of the importmap's exact
 #                           text: change a byte of it and the hash here must
 #                           change too (content_security_policy.test.mjs
-#                           checks they agree and prints the hash). No
+#                           checks they agree and prints the hash). The
+#                           importmap holds only `buffer`, from esm.sh; the
+#                           network code (lib/reticulum, lib/post, lib/lxmf)
+#                           is this origin's, on the browser's WebCrypto. No
 #                           'unsafe-eval': nothing the page runs evaluates a
-#                           string. msgpackr's default build would (at load
-#                           it tries `new Function('')`, a violation even
-#                           though it catches the refusal), so the importmap
-#                           names its no-eval build (index-no-eval), the same
-#                           code with that call replaced.
+#                           string.
 #   style-src 'self'        style.css; the app sets styles through the DOM
 #                           (el.style), which a policy does not restrict
 #   img-src, media-src      this origin and the object URLs (blob:) attachments
@@ -112,7 +111,7 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 # deployed. verify-deploy.sh does not yet check that the header is live.
 <IfModule mod_headers.c>
   <Files "index.html">
-    Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-Eyd3KhCPggb2Qnt8eEr1TDRiz/Oyc/+my5Z9xS6kLpA=' https://esm.sh; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://retichat.com/reticulum/ https://selectivesubconscious.com/reticulum/ https://esm.sh; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-Q1V/U1pbqB3yAXDMWmJF+96Zg+ED2gANG75QBsnH7nk=' https://esm.sh; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://retichat.com/reticulum/ https://selectivesubconscious.com/reticulum/ https://esm.sh; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
   </Files>
 </IfModule>
 
