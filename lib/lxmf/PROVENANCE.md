@@ -16,7 +16,7 @@ Reticulum-post's `js/PROVENANCE.md`.
 ## Read
 
 From Retichat-js, branch `lxmf-description` at
-`d47e1f6e8dd0e1213cbec3f60e2cad7fd7ac7a8e` (the base of branch
+`d47e1f65529edb3f174aae25247b0bcf5f199884` (the base of branch
 `browser-lxmf`):
 
 - `LXMF_BEHAVIOUR.md`, in full.
