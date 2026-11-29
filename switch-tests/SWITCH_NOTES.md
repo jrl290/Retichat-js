@@ -152,3 +152,20 @@ separated cleanly is described in `LXMF_BEHAVIOUR.md` instead. When it lands
 and the coordinator says so, `lxmf-description` is merged here, that file is
 read, and the stand-ins in `lib/retichat_message.js` (each marked S1) are
 replaced by it or checked against it.
+
+*Done (lxmf-description d3f4fcb merged through browser-lxmf, 902b667):*
+`app.js` takes our helpers from `lib/message_fields.js` (its one import
+moved to `./msgpack_raw.js`, where that file sits on this branch), and
+`lib/retichat_message.js` keeps only the record and `groupInfoOf`, now
+`extractGroupFields` behind the Distro-marker rule of `group_sync.js`. The
+stand-ins differed from our helpers, so the switch had changed these until
+now: the photo sent as 0x06 is the last one, its type as named ("jpg"); a
+received image is named by its type ("png") and audio by its mode
+("audio.ogg"); a file named neither str nor bin is "attachment.bin"; the
+MIME table and which attachments show as images; 0x05 is written before
+0x06; a reaction is read from the payload's bytes, its target any bytes; a
+sent copy's recipient is lowercased before its check; custom text from a
+bin replaces broken UTF-8; a Group id of 32 hex is read lowercased; member
+keys must be whole base64 keys, the last of a repeat winning. Left: the old
+reader's own wrapper around `extractGroupFields` (`groupInfo`), and
+`groupFieldsOfPayload`, which the description session offers to move too.

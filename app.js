@@ -29,15 +29,16 @@ import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import {
     LxmfClient, Field, Validity, packMessage, readMessage, validityOf, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
-    DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, reactionField, transientIdOf, openLxmfData,
+    DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, transientIdOf, openLxmfData,
     readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
 import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
+import { messageRecord, signatureStateOf, groupInfoOf } from "./lib/retichat_message.js";
 import {
-    messageRecord, signatureStateOf, groupInfoOf, routingFieldsOf, distroTransferKey, distroSentCopy, distroControlType,
-    DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, attachmentsOf, carriesAttachment, setAttachmentFields, outgoingImage,
-    mimeForName, isImageAttachment, sentHashOf, outgoingReaction, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
-} from "./lib/retichat_message.js";
+    attachmentsFromFields, carriesAttachment, setAttachmentFields, outgoingImage, mimeForName, isImageAttachment,
+    distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField,
+    DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
+} from "./lib/message_fields.js";
 import { channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
 import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
 import { isRefusal, refuseAsPython } from "./lib/msgpack_keys.js";
@@ -2248,9 +2249,9 @@ const PrivacyFilter = {
         // unstored. Android's onMessageReceived has no such check; this
         // follows iOS, since Android's way would show a false message.
         // The custom triple is read under integer keys only, a str or bin
-        // each (lib/retichat_message.js routingFieldsOf, customText), as both
+        // each (lib/message_fields.js customText), as both
         // phones read it.
-        if (distroSentCopy(routingFieldsOf(lxmfMsg.fields)) !== null) {
+        if (distroSentCopyFromFields(lxmfMsg.fields) !== null) {
             console.log(`[retichat] ${path} message from ${src.slice(0, 12)}: DROPPED distro sent-copy marker outside fan-out (RFed SPEC §17.11)`);
             Harness.event("sent-copy-drop", { src: src.slice(0, 12), path });
             return false;
@@ -2266,14 +2267,14 @@ const PrivacyFilter = {
         // (a malformed one goes on as a message); and beside a group id the
         // marker means nothing, as on Android (DeliveryPolicy.directRoute):
         // the group id decides, read as the handler reads it.
-        const distroType = distroControlType(routingFieldsOf(lxmfMsg.fields));
+        const distroType = distroControlType(lxmfMsg.fields);
         if (distroType !== null && distroType !== DISTRO_TRANSFER_TYPE && !lxmfMsg.groupInfo?.groupId) {
             console.log(`[retichat] ${path} message from ${src.slice(0, 12)}: DROPPED Distro control message ${distroType} outside Distro Fanout`);
             Harness.event("distro-control-drop", { src: src.slice(0, 12), path, type: distroType });
             return false;
         }
         let accepted;
-        if (distroTransferKey(routingFieldsOf(lxmfMsg.fields)) !== null) {
+        if (distroTransferKeyFromFields(lxmfMsg.fields) !== null) {
             // An offer the user answers, checked before the allowlist on iOS
             // (handleIncomingMessage, ChatRepository.swift:1926-1933) and
             // Android (onMessageReceived, ChatRepository.kt:1365-1373) —
@@ -2889,8 +2890,8 @@ const RnsClient = {
     },
 
     /**
-     * §3, every receive path: a received reaction (lib/retichat_message.js
-     * reactionOf's reading, not null and not `notAMap`) applied, or dropped with one
+     * §3, every receive path: a received reaction (lib/message_fields.js
+     * readReaction's reading, not null and not `notAMap`) applied, or dropped with one
      * line. `chat` says where it arrived: { store, convHash, reactor, at
      * (ms), where (for the log), byPostId (a Group: REACTION_TO is the 16
      * bytes of the post's id, else the 32 of a message's LXMF hash) }. The
@@ -2934,7 +2935,7 @@ const RnsClient = {
         if (!this._initialized || this._exchangeIsDown()) throw new Error("Not connected: the reaction was not sent.");
         const sender = this.sendingIdentity();
         const to = Buffer.from(record.lxmfHash, "hex");
-        const fields = new Map([[Field.REACTION, outgoingReaction(to, emoji)]]);
+        const fields = new Map([[Field.REACTION, reactionField(to, emoji)]]);
         await this._rememberLxmfKey(fromHex(contact.publicKey));
         const message = await packMessage({
             source: sender.identity,
@@ -2994,7 +2995,7 @@ const RnsClient = {
         if (!signer) throw new Error(this.groupFormerDistroText(group) ?? "This device's identity is not loaded");
         if (!this._initialized || this._exchangeIsDown()) throw new Error("Not connected: the reaction was not sent.");
         const to = Buffer.from(record.postId, "hex");
-        outgoingReaction(to, emoji); // a content no receiver would take throws here, before anything is applied
+        reactionField(to, emoji); // a content no receiver would take throws here, before anything is applied
         const at = Date.now();
         this._applyReaction(GroupMsgStore, groupId, record, signer.hash, emoji, at);
         const mine = this._groupSelf(group);
@@ -3018,7 +3019,7 @@ const RnsClient = {
      * Keep the attachments a received (or sent) message carries: each one's
      * bytes go to the attachment store under "<msgId>:<index>", and the record
      * gets {key, name, mime, size, sha256, field, stored}. `found` is
-     * lib/retichat_message.js attachmentsOf's list (its `skipped` count of entries that
+     * lib/message_fields.js attachmentsFromFields's list (its `skipped` count of entries that
      * could not be read is kept too, and so is `fieldsUnreadable`, a fields
      * map that could not be decoded at all: the bubble says so). Called right
      * after the record is added and before anyone is told of it. `stored`
@@ -3526,11 +3527,11 @@ const RnsClient = {
             // FIELD_CUSTOM_DATA (RFed SPEC §17.9). Checked BEFORE the ticket
             // check. Field 0x0D is upstream FIELD_EVENT and is not read.
             // Read from the message's bytes, integer keys only, a str or bin
-            // each (lib/retichat_message.js routingFieldsOf, customText), as both phones
+            // each (lib/message_fields.js customText), as both phones
             // read it: until 2026-10-11 a 0xFC that was no str or bin (5)
             // made a message with a group id a transfer here, lost for a
             // wrong key length, and a group message on the phones.
-            const distroKeyHex = distroTransferKey(routingFieldsOf(lxmfMsg.fields));
+            const distroKeyHex = distroTransferKeyFromFields(lxmfMsg.fields);
             if (distroKeyHex !== null) {
                 this._handleDistroIdentityTransfer(lxmfMsg, srcHash, distroKeyHex);
                 return;
@@ -4704,7 +4705,7 @@ const RnsClient = {
         fields.set(Field.CUSTOM_DATA, to);
         fields.set(Field.CUSTOM_META, deviceHash.toLowerCase());
         if (sent?.hash) setSentHash(fields, sent.hash);
-        if (sent?.reaction) fields.set(Field.REACTION, outgoingReaction(sent.reaction.to, sent.reaction.content));
+        if (sent?.reaction) fields.set(Field.REACTION, reactionField(sent.reaction.to, sent.reaction.content));
         // Non-opportunistic: the propagation node reads dest_hash (D) in
         // cleartext from offset 0 — that is how RFed recognises a distro.
         await this._oweDistroMessage({
@@ -7071,7 +7072,7 @@ const RnsClient = {
         applyGroupFields(msgFields, fields);
         // A reaction (REACTIONS-DESIGN.md §4): its 0x40, whose REACTION_TO is
         // the 16 bytes of the post's id.
-        if (fields.reaction) msgFields.set(Field.REACTION, outgoingReaction(fields.reaction.to, fields.reaction.content));
+        if (fields.reaction) msgFields.set(Field.REACTION, reactionField(fields.reaction.to, fields.reaction.content));
         await this._rememberLxmfKey(fromHex(contact.publicKey));
         const message = await packMessage({
             source: by.identity,
@@ -9766,7 +9767,6 @@ const RnsClient = {
             }
             const record = await this._recordOfRead(message, "distro");
             const { fields } = record;
-            const routing = routingFieldsOf(fields);
             const ts = record.timestamp;
             const content = record.content.toString();
             const found = record.attachments;
@@ -9841,10 +9841,10 @@ const RnsClient = {
             // is stored once, and an own echo stays dropped on re-delivery.
             // Read from the fields as the phones key them (integer keys of
             // any width, a float key no field: lib/lxmf), a str or bin each
-            // (lib/retichat_message.js customText), never from msgpackr's
+            // (lib/message_fields.js customText), never from msgpackr's
             // map: until 2026-10-11 an array [R] in 0xFC was R here, a float
             // key 251.0 the marker.
-            const sentCopy = distroSentCopy(routing);
+            const sentCopy = distroSentCopyFromFields(fields);
             if (sentCopy) {
                 // SPEC §17.11 receive rules, in order; the first drop ends it.
                 // Rule 1, source.
@@ -9902,7 +9902,7 @@ const RnsClient = {
                 const placeholder = !content.trim() && !found.length && !unreadable;
                 // M's LXMF hash, when the copy names it (key 12): a
                 // reaction to M then finds it here (§5.2).
-                const sentHash = sentHashOf(fields);
+                const sentHash = sentHashFromFields(fields);
                 const row = MsgStore.add(recipientHex, {
                     dir: "out", content: placeholder ? DISTRO_ATTACHMENT_PLACEHOLDER : content, status: "sent",
                     srcHash: myLxmfHash, destHash: recipientHex, via: "distro",
@@ -9937,7 +9937,7 @@ const RnsClient = {
             // Address) is no message: until 2026-10-24 it was stored as one,
             // "[Attachment not available …]" from the Distro Address in the
             // chat list (James: none of our sync packets may make a chat).
-            const distroType = distroControlType(routing);
+            const distroType = distroControlType(fields);
             if (distroType !== null) {
                 console.log(`[distro] Distro control message ${distroType} from ${srcHashHex.slice(0,12)} is no kind this build acts on — dropped, not a message`);
                 return dropped();
