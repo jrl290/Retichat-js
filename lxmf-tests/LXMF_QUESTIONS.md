@@ -75,9 +75,17 @@ gateway, or the gateway's PostInterface leave out the transport id it does
 not need? And should §5.3 say that the web client takes these packets only
 when they reach it?
 
-*Being fixed on `one-repo`:* the PHP node will take larger packets,
-PostInterface will drop an oversized packet alone, and
-`RETICULUM_BEHAVIOUR.md` will state the size the browser must accept.
+*Answered on Reticulum-post's `one-repo` (a14d925, 2e4e6db, d996aed;
+merged into `browser-js` as 33db780):* the PHP node takes packets up to 516
+bytes, the MTU plus the transport id a transport node inserts (`spec/POST.md`
+§2); both PostInterfaces drop a longer packet on its own, so the rest of the
+upload still goes (§10.2); the browser takes every packet up to 516 bytes,
+and its interface refuses only packets over the node's `max_packet_bytes`
+(R§5.3, §5.6). *Changed:* the browser interface's limit until registration,
+512 to 516 (browser-js 0694bad, copied here as d5839e3), with tests. In the
+runs that followed, stock's largest opportunistic message (391 bytes of
+plaintext) reached the web client and was proved, under Node and in the
+browser, with no refusal or drop in the gateway's log.
 
 **L9. How the web client cleans a name (§4.1).** The rule points to
 LXMF-rust's `DISPLAY_NAMES.md` §3, which this work may not open (LXMF-rust

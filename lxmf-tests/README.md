@@ -88,5 +88,7 @@ From the repository root:
 | `node lxmf-tests/e2e/run.js --browser` | the same, with the scenario in a browser page whose address it prints |
 
 An end-to-end case that fails outside the web client's code is reported as a
-finding, with the gateway's refusals as its evidence (see `LXMF_QUESTIONS.md`
-L8). `lxmf-tests/refresh-reticulum.sh` copies the Reticulum library in again.
+finding, with the gateway's refusals and drops of packets too long for the
+node as its evidence (see `LXMF_QUESTIONS.md` L8). The runner also checks
+that `rnsd` loaded `PostInterface.py` from its own config folder, a copy of
+`RETICULUM_POST`'s file. `lxmf-tests/refresh-reticulum.sh` copies the Reticulum library in again.

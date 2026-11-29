@@ -54,7 +54,11 @@ which this work may read, was not needed and was not opened.
 
 The end-to-end run uses Reticulum-post's `php/src` and
 `python/RNS/Interfaces/PostInterface.py` from the checkout `RETICULUM_POST`
-names (for these runs, branch `browser-js`), as programs to run.
+names (for these runs, branch `browser-js`), as programs to run. `rnsd`
+loads that `PostInterface.py` from its config folder's `interfaces/`, where
+the runner copies it: started with that folder empty, `rnsd` finds no
+PostInterface anywhere else. The runner checks the copy and `rnsd`'s log for
+it on every run.
 
 ## Not read
 
