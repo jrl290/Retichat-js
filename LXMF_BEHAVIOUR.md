@@ -521,6 +521,24 @@ and `propagated_purge.test.mjs`):
   kept, dropped by the filter, or unreadable. It sends all of these, together
   with the listed ones it already held, in one `[nil, ids]` at the end.
 
+**A pushed message** (RFed's standard, `RFed.md` §3.3 and §3.4). The RFed
+node also sends the web client each new message it holds for the web
+client's address, over its RFed link: a request to the path
+`/lxmf/delivery` whose data is one LXMF data (bin), exactly as `/get` would
+return it, the destination hash then the encrypted rest, without the stamp.
+Its transient id is its SHA-256, as for `/get`. The web client takes it as a
+fetched message (§7.3), and notes its transient id as held, so the next
+`/get` purges it without downloading it (above). It answers:
+- `[true]` when it holds the message: kept, held already, or dropped by the
+  filter;
+- `[false, "failed"]` when it cannot read the message, which then waits at
+  the node for the next `/get`, or when the message is for neither its own
+  address nor its Distro's;
+- `[false, "invalid"]` when the data is not a bin of more than 16 bytes.
+
+A push for the web client's Distro goes to its Distro handling, which is
+RFed's.
+
 *Vector: `propagation_get`* (each request's data, the web client's request
 for one message among them, the answers, and the refusals).
 
