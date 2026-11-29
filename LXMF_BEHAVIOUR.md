@@ -611,7 +611,10 @@ notification, a message with these three marks:
 A received message with all three marks is a notification, and is never shown
 or stored as a message. When its ticket is one the web client is waiting on,
 the message that carried it is marked delivered; that is how a propagated
-message gets marked. A message that carries an attachment is always a
+message gets marked. Any notification with such a ticket counts, whatever
+its signature state and whoever its source. The ticket travelled inside the
+message, encrypted to the recipient, so only the recipient could send it
+back. A message that carries an attachment is always a
 message, never a notification. LXMF's own `[expires, ticket]` is never looked
 up as one of these tickets. The web client sends no notifications itself.
 
