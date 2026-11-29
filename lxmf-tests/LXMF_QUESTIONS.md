@@ -87,16 +87,14 @@ runs that followed, stock's largest opportunistic message (391 bytes of
 plaintext) reached the web client and was proved, under Node and in the
 browser, with no refusal or drop in the gateway's log.
 
-**L9. How the web client cleans a name (§4.1).** The rule points to
-LXMF-rust's `DISPLAY_NAMES.md` §3, which this work may not open (LXMF-rust
-is off limits to it). What does the cleaning do beyond stock's? And the old
-ending: are its brackets round or square, its hex lower case, and must it
-name the announcing address? What of a str whose bytes are not UTF-8? And
-which characters does trimming take off, at either end? *For now: cleaned
-as stock is cleaned (any NUL removed, then JavaScript's `trim`); the ending
-comes off only when it is a space, then the first 12 hex characters of the
-announcing address in either case, in round or square brackets; bytes that
-are not UTF-8 give no name; "Anonymous Peer" is compared in lower case.*
+**L9. The web client's old name ending (§4.1).** *Narrowed on the switch
+branch:* the cleaning of DISPLAY_NAMES.md §3 is already in the web client's
+own `lib/display_name.js` (`clean`, `cleanAnnounce`), which the LXMF code
+now uses. What is left: the exact form of the old ending. Are its brackets
+round or square, its hex lower case, and must it name the announcing
+address? *For now: it comes off only when it is a space, then the first 12
+hex characters of the announcing address in either case, in round or square
+brackets.*
 
 **L10. A pushed message the application refuses (§7.4 step 2, §7.5).** A
 push is answered `[true]` when the message is kept, held already or dropped
@@ -112,3 +110,10 @@ key, so that the payload is refused? *For now: yes, one key.*
 shown no progress for that long." Does the transfer's start count as a step,
 so that a Resource that starts 4.9 s into the wait has 5 s more? *For now:
 yes; the wait starts again when the Resource is offered.*
+
+**L13. Field keys written other than as small integers (§5.1, §9).** The
+fields are "a map with integer keys". How is a key read that is written as a
+float (`cb`, 5.0), or as a 64-bit integer (`cf`, 5)? *For now, as the old
+web client and the phones read them: an integer of any width is the field
+number; an entry under a float key is no field; any other key is as
+decoded.*
