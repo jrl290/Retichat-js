@@ -121,21 +121,27 @@ of three:
 | 1 | the stamp cost the address asks of messages sent to it (§8.1): an integer from 1 to 254, or nil |
 | 2 | what it supports: an array of integers, where `0` (`00`) means it can take compressed Resources |
 
-Stock LXMF announces `[name or nil, cost or nil, [0]]`. Reading another
-address's announce, it takes:
+Stock LXMF announces `[name or nil, cost or nil, [0]]`. A stock sender reads
+the app data it remembers from the recipient's last announce (R§6.3), and
+takes from it:
 
 - the name from element 0, as UTF-8, with any NUL removed and the ends
   trimmed (app data that is not an array is the name itself, from old
   clients);
 - the stamp cost from element 1;
-- compression support from element 2: true when it is an array holding `0`,
-  false when it is an array without `0` (such as the web client's `[]`), and
-  true when there is no element 2 or it is not an array.
+- whether to compress. Only one form says no: an array of three or more
+  elements whose element 2 is an array without `0`. Everything else says
+  yes:
+  - no app data at all;
+  - app data that is not an array (the old form);
+  - an array of fewer than three elements;
+  - an element 2 that is not an array;
+  - an element 2 holding `0`.
 
-Stock LXMF compresses a direct message's Resource (R§10.2) only for an address
-that supports compression.
+When the answer is yes, the sender compresses a direct message's Resource
+whenever bzip2 makes it smaller (R§10.2).
 
-**What the web client announces:** `[name or nil, nil, []]`.
+**What the web client announces:** `[name or nil, nil, []]`, every time.
 
 - **Our rule** (DESIGN_PRINCIPLES §9, privacy by default; LXMF-rust
   `DISPLAY_NAMES.md` §2.2). The name is the user's Announce Display Name, a
@@ -144,15 +150,30 @@ that supports compression.
   the user. Only the people the user writes to learn the Message Display Name
   (§9).
 - No stamp cost: the web client asks no stamp of anyone.
-- No functionality: the web client takes no compressed Resources, so it says
-  so, and stock LXMF sends it none.
+- **Our rule: element 2 is always there, and is always an array without
+  `0`.** The web client cannot read a compressed Resource (R§10.10), and that
+  array is the only thing that stops a stock sender compressing for it.
+  Suppose an announce of the web client's `lxmf.delivery` went out without
+  app data, with fewer than three elements, or with anything but an array in
+  element 2. Long messages from stock senders would then arrive compressed,
+  and fail. The PHP node answers path requests for the browser (R§6.2), from
+  the announces the browser sent, so every announce carries the array.
 - A Distro Address announces `[name or nil, nil, [0xD0]]`. `0xD0` (`ccd0`) in
   element 2 is RFed's mark of a Distro Address (RFed SPEC §17.10), and the web
   client reads it in others' announces too. Stock LXMF reads that array only
-  for compression, so a Distro Address gets no compressed Resources either.
+  for compression. It holds no `0`, so a Distro Address gets no compressed
+  Resources either.
 
-*Vector: `delivery_announce_data`* (four app data, each with what stock LXMF
-reads from it).
+**When the web client announces. Our rule** (the web client's default,
+`announceIntervalMs` in its config): it announces each time its exchange
+registers with the PHP node, and then every 300 seconds while the exchange is
+up. A new name goes out with the next announce. A Distro Address's announces
+go to the RFed node over its link, and reach the network through the gateway
+(Reticulum-post `spec/POST.md` §15).
+
+*Vectors: `delivery_announce_data`* (four app data, each with what stock LXMF
+reads from it), *`sender_compression`* (seven forms of app data, and whether
+a stock sender compresses for each, as stock LXMF decides it).
 
 ### 4.2 Propagation nodes
 
@@ -581,7 +602,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 | Vector | Pins |
 |---|---|
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
-| `delivery_announce_data` | §4.1 |
+| `delivery_announce_data`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
 | `message_opportunistic` | §5, §6.1 |
 | `message_opportunistic_largest` | §5.3, §6.1 |

@@ -148,6 +148,7 @@ def patch(work):
     stub = types.SimpleNamespace(
         get_first_hop_timeout=lambda h: RNS.Reticulum.DEFAULT_PER_HOP_TIMEOUT,
         is_blackholed=lambda h: False, get_packet_rssi=lambda h: None,
+        _used_destination_data=lambda h: None,
         get_packet_snr=lambda h: None, get_packet_q=lambda h: None,
         shared_instance_interface=None)
     RNS.Reticulum.get_instance = staticmethod(lambda: stub)
@@ -355,6 +356,27 @@ def build(work):
         "errors": {"no_identity": 0xF0, "no_access": 0xF1, "invalid_stamp": 0xF5},
         "upload_refusal": h(umsgpack.packb([0xF5])),
     }
+    # 4.1 whether a stock sender compresses for a recipient: its own decision,
+    # made from the app data it remembers of the recipient's last announce
+    cases = []
+    for label, app_data in (
+        ("the web client: [nil, nil, []]", umsgpack.packb([None, None, []])),
+        ("a Distro Address: [nil, nil, [0xD0]]", umsgpack.packb([None, None, [0xD0]])),
+        ("a stock client: [name, cost, [0]]", umsgpack.packb(["Bob".encode("utf-8"), STAMP_COST, [LXMFconst.SF_COMPRESSION]])),
+        ("no app data", None),
+        ("two elements: [name, nil]", umsgpack.packb(["Bob".encode("utf-8"), None])),
+        ("element 2 not an array: [name, nil, nil]", umsgpack.packb(["Bob".encode("utf-8"), None, None])),
+        ("the old form: the name alone", "Bob".encode("utf-8")),
+    ):
+        RNS.Identity.remember(fixed(f"compression/{label}", 32), bob_in.hash, bob.get_public_key(), app_data)
+        with I.step(f"compression/{label}"):
+            m = LXMessage(bob_out, alice_in, "x", "", {}, desired_method=LXMessage.DIRECT)
+            m.determine_compression_support()
+        assert m.auto_compress in (True, False)
+        cases.append({"what": label, "app_data": h(app_data) if app_data is not None else None,
+                      "stock_sender_compresses": m.auto_compress})
+    v["sender_compression"] = {"pins": "4.1 what a stock sender compresses for", "cases": cases}
+
     assert not I.stray, f"randomness drawn in background threads: {I.stray}"
     return v
 
@@ -438,6 +460,13 @@ def check(v):
         assert name == ex["stock_reads"]["display_name"], "4.1 the name"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    for c in v["sender_compression"]["cases"]:
+        b = bytes.fromhex(c["app_data"]) if c["app_data"] else b""
+        says_no = False
+        if b and (0x90 <= b[0] <= 0x9F or b[0] in (0xDC, 0xDD)):
+            d = unpack(b)
+            says_no = len(d) >= 3 and isinstance(d[2], list) and 0 not in d[2]
+        assert c["stock_sender_compresses"] == (not says_no), "4.1 only an element 2 without 0 stops compression"
     pn = unpack(bytes.fromhex(v["propagation_announce_data"]["app_data"]))
     assert len(pn) == 7 and pn[2] is True and pn[5][0] == v["propagation_announce_data"]["stock_reads"]["stamp_cost"]
 

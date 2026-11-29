@@ -247,6 +247,46 @@
     "invalid_stamp": 245
    },
    "upload_refusal": "91ccf5"
+  },
+  "sender_compression": {
+   "pins": "4.1 what a stock sender compresses for",
+   "cases": [
+    {
+     "what": "the web client: [nil, nil, []]",
+     "app_data": "93c0c090",
+     "stock_sender_compresses": false
+    },
+    {
+     "what": "a Distro Address: [nil, nil, [0xD0]]",
+     "app_data": "93c0c091ccd0",
+     "stock_sender_compresses": false
+    },
+    {
+     "what": "a stock client: [name, cost, [0]]",
+     "app_data": "93c403426f62089100",
+     "stock_sender_compresses": true
+    },
+    {
+     "what": "no app data",
+     "app_data": null,
+     "stock_sender_compresses": true
+    },
+    {
+     "what": "two elements: [name, nil]",
+     "app_data": "92c403426f62c0",
+     "stock_sender_compresses": true
+    },
+    {
+     "what": "element 2 not an array: [name, nil, nil]",
+     "app_data": "93c403426f62c0c0",
+     "stock_sender_compresses": true
+    },
+    {
+     "what": "the old form: the name alone",
+     "app_data": "426f62",
+     "stock_sender_compresses": true
+    }
+   ]
   }
  }
 }
