@@ -31,7 +31,9 @@ import argparse
 import contextlib
 import hashlib
 import json
+import re
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -321,6 +323,18 @@ def build(work):
                                  stamp_value=LXStamper.stamp_value(workblock, m.stamp),
                                  workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS,
                                  workblock_sha256=h(hashlib.sha256(workblock).digest()))
+    # 8.4 the stamp counts in the content size: 270 bytes of content would go
+    # opportunistically, but with a 32-byte stamp the content size is 304, so
+    # stock LXMF sends the message directly.
+    m = message("stamped-goes-direct", "z" * 270, T0 + 75, method=LXMessage.OPPORTUNISTIC, stamp_cost=STAMP_COST)
+    assert m.method == LXMessage.DIRECT and m.representation == LXMessage.PACKET
+    workblock = LXStamper.stamp_workblock(m.message_id)
+    assert LXStamper.stamp_valid(m.stamp, STAMP_COST, workblock)
+    v["message_stamped_goes_direct"] = entry(
+        m, "8.4 the stamp counts in the content size", desired_method="opportunistic",
+        content_size_without_stamp=270, stamp=h(m.stamp), stamp_cost=STAMP_COST,
+        workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS,
+        workblock_sha256=h(hashlib.sha256(workblock).digest()))
     m = message("ticket-stamped", "Stamped with a ticket", T0 + 80, ticket=ticket)
     v["message_ticket_stamped"] = entry(m, "8.2 a ticket as a stamp", ticket=h(ticket), stamp=h(m.stamp))
 
@@ -434,6 +448,74 @@ def build(work):
                       "stock_sender_compresses": m.auto_compress})
     v["sender_compression"] = {"pins": "4.1 what a stock sender compresses for", "cases": cases}
 
+    # 2 str keys that are not UTF-8. No msgpack writer makes such a str, so
+    # these payloads are written byte by byte. Whether stock LXMF refuses each
+    # is stock's own verdict (RNS's msgpack reading it, as LXMF reads a
+    # payload); whether the web client refuses it is the description's rule.
+    def payload_with(custom_data):
+        return (bytes([0x94, 0xCB]) + struct.pack(">d", T0 + 130) + bytes([0xC4, 0x00, 0xC4, 0x00])
+                + bytes([0x81, 0xCC, 0xFC]) + custom_data)
+    utf8_cases = []
+    for what, custom_data, refused in (
+        ("one str key that is not UTF-8", bytes([0x81, 0xA1, 0xFF, 0x01]), False),
+        ("two different str keys, neither UTF-8", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA1, 0xFE, 0x02]), True),
+        ("a str key that is not UTF-8, and the empty str", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA0, 0x02]), True),
+        ("the same str key, not UTF-8, twice", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA1, 0xFF, 0x02]), True),
+        ("a str value that is not UTF-8", bytes([0x81, 0x01, 0xA1, 0xFF]), False),
+    ):
+        payload = payload_with(custom_data)
+        try:
+            umsgpack.unpackb(payload)
+            stock_refuses = False
+        except Exception as error:
+            stock_refuses = type(error).__name__ == "InvalidStringException"
+            assert stock_refuses, f"{what}: stock refused it for another reason ({error})"
+        utf8_cases.append({"what": what, "payload": h(payload), "refused": refused, "stock_refuses": stock_refuses})
+    v["invalid_utf8_keys"] = {"pins": "2 str keys that are not UTF-8", "cases": utf8_cases}
+
+    # 4.1 how the web client reads a name. What it reads is what the web
+    # client's own reader (Retichat-js lib/display_name.js at f550fce) makes of
+    # each case; what stock LXMF reads is stock's own reading. The check reads
+    # each name again by the rule as the description words it.
+    prefix = alice_in.hash.hex()[:12]
+    names = [
+        ("a plain name", "Alice".encode(), "Alice"),
+        ("spaces at both ends", "  Alice  ".encode(), "Alice"),
+        ("a tab inside", "Al\tice".encode(), "Al ice"),
+        ("a run of spaces, an em space among them", "A  \u2003 B".encode(), "A B"),
+        ("a zero-width space inside", "Al\u200bice".encode(), "Alice"),
+        ("a removed character between two spaces", "a \u200b b".encode(), "a b"),
+        ("a right-to-left override first", "\u202eAlice".encode(), "Alice"),
+        ("NEL (U+0085) first: white space, so a space, then dropped", "\u0085Bob".encode(), "Bob"),
+        ("a control character (BEL) last", "Bob\u0007".encode(), "Bob"),
+        ("a byte-order mark first", "\ufeffBob".encode(), "Bob"),
+        ("70 characters, cut to 64", ("x" * 70).encode(), "x" * 64),
+        ("cut to 64 it ends in a space, which is dropped", ("x" * 63 + " y").encode(), "x" * 63),
+        ("cut to 64 it ends in U+200D, which is dropped", ("x" * 62 + "\U0001F468\u200d\U0001F469").encode(), "x" * 62 + "\U0001F468"),
+        ("U+200C and U+200D inside are kept", "a\u200cb\u200dc".encode(), "a\u200cb\u200dc"),
+        ("Anonymous Peer", "Anonymous Peer".encode(), None),
+        ("ANONYMOUS PEER", "ANONYMOUS PEER".encode(), None),
+        ("anonymous peer, with spaces to clean", "  anonymous   peer ".encode(), None),
+        ("bytes that are not UTF-8", bytes([0x41, 0xFF, 0x42]), None),
+        ("only a zero-width space", "\u200b".encode(), None),
+        ("empty", b"", None),
+        ("the old form, with the announcing address's own first 12 hex", f"Alice ({prefix})".encode(), "Alice"),
+        ("the old form, its hex in capitals", f"Alice ({prefix.upper()})".encode(), "Alice"),
+        ("the old form, with another address's hex", "Alice (0123456789ab)".encode(), "Alice (0123456789ab)"),
+        ("square brackets", f"Alice [{prefix}]".encode(), f"Alice [{prefix}]"),
+        ("nothing before the old ending", f"({prefix})".encode(), f"({prefix})"),
+        ("two endings: only the last comes off", f"Alice (x) ({prefix})".encode(), "Alice (x)"),
+        ("no space before the bracket", f"Alice({prefix})".encode(), f"Alice({prefix})"),
+    ]
+    cases = []
+    level, RNS.loglevel = RNS.loglevel, RNS.LOG_CRITICAL  # stock logs a name it cannot decode
+    for what, raw, reads in names:
+        app_data = umsgpack.packb([raw, None, []])
+        cases.append({"what": what, "app_data": h(app_data),
+                      "stock_reads": LXMFconst.display_name_from_app_data(app_data), "web_client_reads": reads})
+    RNS.loglevel = level
+    v["name_cleaning"] = {"pins": "4.1 how the web client reads a name", "address": h(alice_in.hash), "cases": cases}
+
     assert not I.stray, f"randomness drawn in background threads: {I.stray}"
     return v
 
@@ -537,6 +619,46 @@ def deepest(b):
             return most
 
 
+WHITE_SPACE = (set(range(0x09, 0x0E)) | set(range(0x2000, 0x200B))
+               | {0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000})
+
+
+def name_removed(cp):
+    return (cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069 or cp in (0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF))
+
+
+def web_client_name(raw, address):
+    """A name as LXMF_BEHAVIOUR.md §4.1 says the web client reads it."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    out, after_space = [], True
+    for ch in text:
+        cp = 0x20 if ord(ch) in WHITE_SPACE else ord(ch)
+        if name_removed(cp):
+            continue
+        if cp == 0x20:
+            if after_space:
+                continue
+            after_space = True
+        else:
+            after_space = False
+        out.append(cp)
+    out = out[:64]
+    while out and out[-1] in (0x20, 0x200D):
+        out.pop()
+    name = "".join(map(chr, out))
+    if not name or name.lower() == "anonymous peer":
+        return None
+    trim = "".join(map(chr, WHITE_SPACE))
+    m = re.fullmatch(r"(.+) \(([0-9a-fA-F]{12})\)", name.strip(trim), re.S)
+    if m and m.group(2).lower() == address[:12].lower():
+        return m.group(1).strip(trim)
+    return name
+
+
 def check(v):
     ids = {}
     for name in ("alice", "bob", "node"):
@@ -561,6 +683,26 @@ def check(v):
             assert isinstance(data[0], str) and data[0] == ex["web_client_reads"]["display_name"], "4.1 the web client reads a str too"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    for c in v["invalid_utf8_keys"]["cases"]:
+        payload = bytes.fromhex(c["payload"])
+        data = msgpack.unpackb(payload, raw=True, object_pairs_hook=list)
+        assert len(data) == 4 and data[3][0][0] == 0xFC
+        keys = []
+        for key, _ in data[3][0][1]:
+            if isinstance(key, bytes):
+                try:
+                    key = key.decode("utf-8")
+                except UnicodeDecodeError:
+                    key = ""
+            keys.append(key)
+        assert c["refused"] == (len(set(keys)) < len(keys)), "2 a str that is not UTF-8 is compared as the empty str: " + c["what"]
+        assert c["stock_refuses"] is True
+    nc = v["name_cleaning"]
+    assert nc["address"] == a["alice_lxmf_delivery"]
+    for c in nc["cases"]:
+        data = unpack(bytes.fromhex(c["app_data"]))
+        assert isinstance(data, list) and len(data) == 3 and isinstance(data[0], bytes)
+        assert web_client_name(data[0], nc["address"]) == c["web_client_reads"], "4.1 the web client's reading: " + c["what"]
     n = v["payload_nesting"]
     assert n["limit"] == 493
     for c in n["cases"]:
@@ -580,7 +722,7 @@ def check(v):
     pn = unpack(bytes.fromhex(v["propagation_announce_data"]["app_data"]))
     assert len(pn) == 7 and pn[2] is True and pn[5][0] == v["propagation_announce_data"]["stock_reads"]["stamp_cost"]
 
-    for key in ("message_opportunistic", "message_opportunistic_largest", "message_direct_packet", "message_direct_resource", "message_with_fields",
+    for key in ("message_opportunistic", "message_opportunistic_largest", "message_stamped_goes_direct", "message_direct_packet", "message_direct_resource", "message_with_fields",
                 "message_reaction", "message_with_ticket", "message_stamped", "message_ticket_stamped",
                 "message_propagated"):
         e = v[key]
@@ -605,7 +747,7 @@ def check(v):
         if len(els) == 5:
             stamp = unpack(els[4])
             assert stamp.hex() == e["stamp"]
-            if key == "message_stamped":
+            if "stamp_cost" in e:
                 wb = workblock(bytes.fromhex(e["hash"]), e["workblock_rounds"])
                 assert sha256(wb).hex() == e["workblock_sha256"] and stamp_ok(wb, stamp, e["stamp_cost"]), "8.1 the stamp"
             else:
@@ -615,6 +757,11 @@ def check(v):
     raw = bytes.fromhex(e["packet"])
     assert raw[0] == 0x00 and raw[2:18] == bob_dest and raw[18] == 0x00
     assert open_to(ids["bob"][0], ids["bob"][2], raw[19:]) == bytes.fromhex(e["packed"])[16:], "6.1 the packet carries the message less its destination"
+
+    e = v["message_stamped_goes_direct"]
+    payload = bytes.fromhex(e["packed"])[96:]
+    assert len(payload) - 16 == e["content_size_without_stamp"] + 34 > 295, "8.4 a 32-byte stamp adds 34 bytes"
+    assert e["method"] == "direct" and e["representation"] == "packet", "8.4 the method is chosen with the stamp counted"
 
     e = v["message_opportunistic_largest"]
     raw, packed = bytes.fromhex(e["packet"]), bytes.fromhex(e["packed"])
