@@ -87,29 +87,31 @@ runs that followed, stock's largest opportunistic message (391 bytes of
 plaintext) reached the web client and was proved, under Node and in the
 browser, with no refusal or drop in the gateway's log.
 
-**L9. The web client's old name ending (§4.1).** *Narrowed on the switch
-branch:* the cleaning of DISPLAY_NAMES.md §3 is already in the web client's
-own `lib/display_name.js` (`clean`, `cleanAnnounce`), which the LXMF code
-now uses. What is left: the exact form of the old ending. Are its brackets
-round or square, its hex lower case, and must it name the announcing
-address? *For now: it comes off only when it is a space, then the first 12
-hex characters of the announcing address in either case, in round or square
-brackets.*
+**L9. How the web client cleans a name (§4.1).** *Answered (a12415a):*
+§4.1 now gives the whole cleaning, then the placeholder ("anonymous peer" in
+any case is none), then the old ending, in that order: only round brackets,
+12 hex digits in either case that are the announcing address's own first 12,
+something before them, only the last ending. The vector `name_cleaning` (27
+names, each with stock's reading and the web client's) passes. Two things
+the vector showed: stock's reading of an empty name is the empty string, not
+none; and a leading U+FEFF is part of a name, while the browser's
+TextDecoder drops it as a byte-order mark unless told not to (now
+`ignoreBOM` in every decoder of `lib/lxmf`). The order changes one case of
+the earlier test: "Anonymous Peer (<own hex>)" now reads "Anonymous Peer".
 
-**L10. A pushed message the application refuses (§7.4 step 2, §7.5).** A
-push is answered `[true]` when the message is kept, held already or dropped
-by the filter. What of one the application refuses before its proof, such
-as a Group message with a bad Group id? *For now: `[true]`, and its
-transient id is held, as for one the filter dropped.*
+**L10. A pushed message the application refuses (§7.4 step 2, §7.5).**
+*Answered (53a2019):* `[true]`, and held, for a message kept, held already,
+dropped by the filter, refused whole (§2), or refused before its proof;
+`[false, "failed"]` only for one the web client cannot take in. A message
+refused whole was answered `[false, "failed"]` here until now; it is
+`[true]` and held, with its own outcome, 'refused whole'.
 
-**L11. Keys that are str but not UTF-8 (§2).** Such a str reads as the empty
-string. Are two of them in one map, or one of them and the empty str, one
-key, so that the payload is refused? *For now: yes, one key.*
+**L11. Keys that are str but not UTF-8 (§2).** *Answered (53bf566):* yes,
+one key: such a key reads as the empty str and is compared as it reads. The
+vector `invalid_utf8_keys` (five payloads) passes as the code was.
 
-**L12. When a Resource starts (§6.3).** "The copy goes once the transfer has
-shown no progress for that long." Does the transfer's start count as a step,
-so that a Resource that starts 4.9 s into the wait has 5 s more? *For now:
-yes; the wait starts again when the Resource is offered.*
+**L12. When a Resource starts (§6.3).** *Answered (a75c1e5):* yes, the
+Resource's start counts as progress, as the code did.
 
 **L13. Field keys written other than as small integers (§5.1, §9).** The
 fields are "a map with integer keys". How is a key read that is written as a
@@ -117,3 +119,10 @@ float (`cb`, 5.0), or as a 64-bit integer (`cf`, 5)? *For now, as the old
 web client and the phones read them: an integer of any width is the field
 number; an entry under a float key is no field; any other key is as
 decoded.*
+
+**L14. Which characters stock trims off a name's ends (§4.1).** "With any
+NUL removed and the ends trimmed": the vector `name_cleaning` shows U+0085
+trimmed, and U+FEFF and U+200B kept, as Python's `str.strip()` does. Is the
+set Python's, Unicode's White_Space characters with U+001C to U+001F? No
+vector has those four at an end. *For now: Python's set.* This touches only
+stock's reading (`stockDisplayName`), which the web client does not show.

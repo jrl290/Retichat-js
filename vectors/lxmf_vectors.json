@@ -206,6 +206,25 @@
    "workblock_rounds": 3000,
    "workblock_sha256": "b1f7187f587a271a1d562bb83146f0b25a1141576931813211f90f1483156ffa"
   },
+  "message_stamped_goes_direct": {
+   "pins": "8.4 the stamp counts in the content size",
+   "from": "identity_alice",
+   "to": "identity_bob",
+   "timestamp": 1790000075.25,
+   "title": "",
+   "content": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+   "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6287213e0734f8c5e235837b4cbc85459bfe05136a125817aca9efd1aea36cda9f339f7bcb318c5a8e50ef962105aff3dcbb83648b46217b64052169f2a7f9e790f95cb41daac4ef2d00000c400c5010e7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a80c42065ffa4d27576c5e129800a96e0d8dea964e9c92b42f9f687787c127af65a5473",
+   "hash": "3b446954fa007d4aad35f39422ab241f36fd5f603274ae5dd49bd06023b59f26",
+   "signature": "7213e0734f8c5e235837b4cbc85459bfe05136a125817aca9efd1aea36cda9f339f7bcb318c5a8e50ef962105aff3dcbb83648b46217b64052169f2a7f9e790f",
+   "method": "direct",
+   "representation": "packet",
+   "desired_method": "opportunistic",
+   "content_size_without_stamp": 270,
+   "stamp": "65ffa4d27576c5e129800a96e0d8dea964e9c92b42f9f687787c127af65a5473",
+   "stamp_cost": 8,
+   "workblock_rounds": 3000,
+   "workblock_sha256": "8cd444e4ba275793ea009c1bffee3262f66195d90c4b73f5b31bba04f45505a2"
+  },
   "message_ticket_stamped": {
    "pins": "8.2 a ticket as a stamp",
    "from": "identity_alice",
@@ -358,6 +377,209 @@
      "what": "the old form: the name alone",
      "app_data": "426f62",
      "stock_sender_compresses": true
+    }
+   ]
+  },
+  "invalid_utf8_keys": {
+   "pins": "2 str keys that are not UTF-8",
+   "cases": [
+    {
+     "what": "one str key that is not UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc81a1ff01",
+     "refused": false,
+     "stock_refuses": true
+    },
+    {
+     "what": "two different str keys, neither UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a1fe02",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "a str key that is not UTF-8, and the empty str",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a002",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "the same str key, not UTF-8, twice",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a1ff02",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "a str value that is not UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc8101a1ff",
+     "refused": false,
+     "stock_refuses": true
+    }
+   ]
+  },
+  "name_cleaning": {
+   "pins": "4.1 how the web client reads a name",
+   "address": "f80fa94c09563a58d9aa0b722c7cf628",
+   "cases": [
+    {
+     "what": "a plain name",
+     "app_data": "93c405416c696365c090",
+     "stock_reads": "Alice",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "spaces at both ends",
+     "app_data": "93c4092020416c6963652020c090",
+     "stock_reads": "Alice",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "a tab inside",
+     "app_data": "93c406416c09696365c090",
+     "stock_reads": "Al\tice",
+     "web_client_reads": "Al ice"
+    },
+    {
+     "what": "a run of spaces, an em space among them",
+     "app_data": "93c408412020e280832042c090",
+     "stock_reads": "A    B",
+     "web_client_reads": "A B"
+    },
+    {
+     "what": "a zero-width space inside",
+     "app_data": "93c408416ce2808b696365c090",
+     "stock_reads": "Al​ice",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "a removed character between two spaces",
+     "app_data": "93c4076120e2808b2062c090",
+     "stock_reads": "a ​ b",
+     "web_client_reads": "a b"
+    },
+    {
+     "what": "a right-to-left override first",
+     "app_data": "93c408e280ae416c696365c090",
+     "stock_reads": "‮Alice",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "NEL (U+0085) first: white space, so a space, then dropped",
+     "app_data": "93c405c285426f62c090",
+     "stock_reads": "Bob",
+     "web_client_reads": "Bob"
+    },
+    {
+     "what": "a control character (BEL) last",
+     "app_data": "93c404426f6207c090",
+     "stock_reads": "Bob\u0007",
+     "web_client_reads": "Bob"
+    },
+    {
+     "what": "a byte-order mark first",
+     "app_data": "93c406efbbbf426f62c090",
+     "stock_reads": "﻿Bob",
+     "web_client_reads": "Bob"
+    },
+    {
+     "what": "70 characters, cut to 64",
+     "app_data": "93c44678787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878c090",
+     "stock_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "web_client_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+     "what": "cut to 64 it ends in a space, which is dropped",
+     "app_data": "93c4417878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878782079c090",
+     "stock_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx y",
+     "web_client_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+     "what": "cut to 64 it ends in U+200D, which is dropped",
+     "app_data": "93c4497878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878f09f91a8e2808df09f91a9c090",
+     "stock_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx👨‍👩",
+     "web_client_reads": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx👨"
+    },
+    {
+     "what": "U+200C and U+200D inside are kept",
+     "app_data": "93c40961e2808c62e2808d63c090",
+     "stock_reads": "a‌b‍c",
+     "web_client_reads": "a‌b‍c"
+    },
+    {
+     "what": "Anonymous Peer",
+     "app_data": "93c40e416e6f6e796d6f75732050656572c090",
+     "stock_reads": "Anonymous Peer",
+     "web_client_reads": null
+    },
+    {
+     "what": "ANONYMOUS PEER",
+     "app_data": "93c40e414e4f4e594d4f55532050454552c090",
+     "stock_reads": "ANONYMOUS PEER",
+     "web_client_reads": null
+    },
+    {
+     "what": "anonymous peer, with spaces to clean",
+     "app_data": "93c4132020616e6f6e796d6f75732020207065657220c090",
+     "stock_reads": "anonymous   peer",
+     "web_client_reads": null
+    },
+    {
+     "what": "bytes that are not UTF-8",
+     "app_data": "93c40341ff42c090",
+     "stock_reads": null,
+     "web_client_reads": null
+    },
+    {
+     "what": "only a zero-width space",
+     "app_data": "93c403e2808bc090",
+     "stock_reads": "​",
+     "web_client_reads": null
+    },
+    {
+     "what": "empty",
+     "app_data": "93c400c090",
+     "stock_reads": "",
+     "web_client_reads": null
+    },
+    {
+     "what": "the old form, with the announcing address's own first 12 hex",
+     "app_data": "93c414416c696365202866383066613934633039353629c090",
+     "stock_reads": "Alice (f80fa94c0956)",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "the old form, its hex in capitals",
+     "app_data": "93c414416c696365202846383046413934433039353629c090",
+     "stock_reads": "Alice (F80FA94C0956)",
+     "web_client_reads": "Alice"
+    },
+    {
+     "what": "the old form, with another address's hex",
+     "app_data": "93c414416c696365202830313233343536373839616229c090",
+     "stock_reads": "Alice (0123456789ab)",
+     "web_client_reads": "Alice (0123456789ab)"
+    },
+    {
+     "what": "square brackets",
+     "app_data": "93c414416c696365205b6638306661393463303935365dc090",
+     "stock_reads": "Alice [f80fa94c0956]",
+     "web_client_reads": "Alice [f80fa94c0956]"
+    },
+    {
+     "what": "nothing before the old ending",
+     "app_data": "93c40e2866383066613934633039353629c090",
+     "stock_reads": "(f80fa94c0956)",
+     "web_client_reads": "(f80fa94c0956)"
+    },
+    {
+     "what": "two endings: only the last comes off",
+     "app_data": "93c418416c69636520287829202866383066613934633039353629c090",
+     "stock_reads": "Alice (x) (f80fa94c0956)",
+     "web_client_reads": "Alice (x)"
+    },
+    {
+     "what": "no space before the bracket",
+     "app_data": "93c413416c6963652866383066613934633039353629c090",
+     "stock_reads": "Alice(f80fa94c0956)",
+     "web_client_reads": "Alice(f80fa94c0956)"
     }
    ]
   }

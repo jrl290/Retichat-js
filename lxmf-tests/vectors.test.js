@@ -98,6 +98,26 @@ test('delivery_announce_data (§4.1)', async () => {
   assert.equal(readDeliveryAppData(unhex(noName.app_data)).distro, false);
 });
 
+test('name_cleaning (§4.1)', () => {
+  const v = V.name_cleaning;
+  assert.equal(v.cases.length, 27);
+  for (const c of v.cases) {
+    const read = readDeliveryAppData(unhex(c.app_data), { address: unhex(v.address) });
+    assert.equal(read.stockDisplayName, c.stock_reads, `${c.what}: stock's reading`);
+    assert.equal(read.displayName, c.web_client_reads, `${c.what}: the web client's reading`);
+  }
+});
+
+test('invalid_utf8_keys (§2)', () => {
+  const v = V.invalid_utf8_keys;
+  assert.equal(v.cases.length, 5);
+  for (const c of v.cases) {
+    const payload = unhex(c.payload);
+    if (c.refused) assert.throws(() => checkPayload(payload), PayloadRefused, c.what);
+    else assert.doesNotThrow(() => checkPayload(payload), c.what);
+  }
+});
+
 test('sender_compression (§4.1)', () => {
   for (const c of V.sender_compression.cases) {
     const read = readDeliveryAppData(c.app_data === null ? null : unhex(c.app_data));
