@@ -361,6 +361,41 @@
     }
    ]
   },
+  "invalid_utf8_keys": {
+   "pins": "2 str keys that are not UTF-8",
+   "cases": [
+    {
+     "what": "one str key that is not UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc81a1ff01",
+     "refused": false,
+     "stock_refuses": true
+    },
+    {
+     "what": "two different str keys, neither UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a1fe02",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "a str key that is not UTF-8, and the empty str",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a002",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "the same str key, not UTF-8, twice",
+     "payload": "94cb41daac4f00900000c400c40081ccfc82a1ff01a1ff02",
+     "refused": true,
+     "stock_refuses": true
+    },
+    {
+     "what": "a str value that is not UTF-8",
+     "payload": "94cb41daac4f00900000c400c40081ccfc8101a1ff",
+     "refused": false,
+     "stock_refuses": true
+    }
+   ]
+  },
   "name_cleaning": {
    "pins": "4.1 how the web client reads a name",
    "address": "f80fa94c09563a58d9aa0b722c7cf628",

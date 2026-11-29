@@ -33,6 +33,7 @@ import hashlib
 import json
 import re
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -435,6 +436,31 @@ def build(work):
                       "stock_sender_compresses": m.auto_compress})
     v["sender_compression"] = {"pins": "4.1 what a stock sender compresses for", "cases": cases}
 
+    # 2 str keys that are not UTF-8. No msgpack writer makes such a str, so
+    # these payloads are written byte by byte. Whether stock LXMF refuses each
+    # is stock's own verdict (RNS's msgpack reading it, as LXMF reads a
+    # payload); whether the web client refuses it is the description's rule.
+    def payload_with(custom_data):
+        return (bytes([0x94, 0xCB]) + struct.pack(">d", T0 + 130) + bytes([0xC4, 0x00, 0xC4, 0x00])
+                + bytes([0x81, 0xCC, 0xFC]) + custom_data)
+    utf8_cases = []
+    for what, custom_data, refused in (
+        ("one str key that is not UTF-8", bytes([0x81, 0xA1, 0xFF, 0x01]), False),
+        ("two different str keys, neither UTF-8", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA1, 0xFE, 0x02]), True),
+        ("a str key that is not UTF-8, and the empty str", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA0, 0x02]), True),
+        ("the same str key, not UTF-8, twice", bytes([0x82, 0xA1, 0xFF, 0x01, 0xA1, 0xFF, 0x02]), True),
+        ("a str value that is not UTF-8", bytes([0x81, 0x01, 0xA1, 0xFF]), False),
+    ):
+        payload = payload_with(custom_data)
+        try:
+            umsgpack.unpackb(payload)
+            stock_refuses = False
+        except Exception as error:
+            stock_refuses = type(error).__name__ == "InvalidStringException"
+            assert stock_refuses, f"{what}: stock refused it for another reason ({error})"
+        utf8_cases.append({"what": what, "payload": h(payload), "refused": refused, "stock_refuses": stock_refuses})
+    v["invalid_utf8_keys"] = {"pins": "2 str keys that are not UTF-8", "cases": utf8_cases}
+
     # 4.1 how the web client reads a name. What it reads is what the web
     # client's own reader (Retichat-js lib/display_name.js at f550fce) makes of
     # each case; what stock LXMF reads is stock's own reading. The check reads
@@ -645,6 +671,20 @@ def check(v):
             assert isinstance(data[0], str) and data[0] == ex["web_client_reads"]["display_name"], "4.1 the web client reads a str too"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    for c in v["invalid_utf8_keys"]["cases"]:
+        payload = bytes.fromhex(c["payload"])
+        data = msgpack.unpackb(payload, raw=True, object_pairs_hook=list)
+        assert len(data) == 4 and data[3][0][0] == 0xFC
+        keys = []
+        for key, _ in data[3][0][1]:
+            if isinstance(key, bytes):
+                try:
+                    key = key.decode("utf-8")
+                except UnicodeDecodeError:
+                    key = ""
+            keys.append(key)
+        assert c["refused"] == (len(set(keys)) < len(keys)), "2 a str that is not UTF-8 is compared as the empty str: " + c["what"]
+        assert c["stock_refuses"] is True
     nc = v["name_cleaning"]
     assert nc["address"] == a["alice_lxmf_delivery"]
     for c in nc["cases"]:

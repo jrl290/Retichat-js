@@ -82,7 +82,8 @@ R§2.5 says the same for Reticulum's own msgpack.
 **Our rules on reading:**
 
 - A str whose bytes are not valid UTF-8 is read as the empty string, and the
-  rest as written (R§2.5).
+  rest as written (R§2.5). Stock LXMF refuses a payload holding such a str,
+  key or value.
 - A payload is refused whole in any of these cases, in any map or array at
   any depth:
   - a map repeats a key (keys compared as below);
@@ -107,6 +108,15 @@ R§2.5 says the same for Reticulum's own msgpack.
 
   An array key is never compared with another key, so a repeated array key
   that holds no map is no repeat.
+
+  **Our rule: a str key that is not UTF-8** (2026-11-29). It reads as the
+  empty str, as any such str does (above), and is compared as it reads. So
+  two such keys in one map, or one of them and the empty str, are one key,
+  and the payload is refused. One such key alone is no repeat. Stock LXMF
+  refuses all of these payloads, since each holds a str that is not UTF-8.
+
+  *Vector: `invalid_utf8_keys`* (five payloads, with whether the web client
+  refuses each and stock LXMF's own verdict).
 
   **Depth.** The payload itself is at depth 0. Its elements, the fields map
   among them, are at depth 1, and a field's key and value at depth 2.
@@ -708,7 +718,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 
 | Vector | Pins |
 |---|---|
-| `payload_nesting` | §2 |
+| `payload_nesting`, `invalid_utf8_keys` | §2 |
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
 | `delivery_announce_data`, `name_cleaning`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
