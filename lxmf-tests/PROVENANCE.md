@@ -1,6 +1,7 @@
 # Provenance of the web client's LXMF code
 
-The code in `lib/lxmf/` and its tests in `lxmf-tests/` were written with AI
+The code in `lib/lxmf/` and its tests in `lxmf-tests/` (where this note
+sits) were written with AI
 assistance (Claude, an AI model made by Anthropic), working in a Claude Code
 session from the written description `LXMF_BEHAVIOUR.md` and the vectors in
 `vectors/lxmf_vectors.json`. They are MIT licensed, under the notice in this

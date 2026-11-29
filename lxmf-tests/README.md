@@ -1,8 +1,10 @@
-# lib/lxmf: the web client's LXMF code
+# The web client's LXMF code (lib/lxmf/)
 
 Written from `LXMF_BEHAVIOUR.md` (§ numbers below are its sections) on the
 browser's Reticulum library in `lib/reticulum/`. ES modules on WebCrypto; no
-build step. Import from `lib/lxmf/index.js`.
+build step. Import from `lib/lxmf/index.js`. This note, the questions
+(`LXMF_QUESTIONS.md`) and the provenance (`PROVENANCE.md`) sit here beside
+the tests, so that `deploy.sh`, which ships `lib/`, never ships them.
 
 ```js
 import { Endpoint, Identity } from '../reticulum/index.js';
