@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 import types
+import unicodedata
 
 try:
     import RNS
@@ -516,6 +517,44 @@ def build(work):
     RNS.loglevel = level
     v["name_cleaning"] = {"pins": "4.1 how the web client reads a name", "address": h(alice_in.hash), "cases": cases}
 
+    # 4.1 what stock LXMF removes from a name, and trims off its ends. Each
+    # Unicode scalar value c is read by stock in the name c+"a"+c+"b"+c: "ab"
+    # means c is removed wherever it is, "a"+c+"b" that it is trimmed off the
+    # ends, anything else would be a third way, which the assert refuses.
+    removed, trimmed = [], []
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        c = chr(cp)
+        reads = LXMFconst.display_name_from_app_data(umsgpack.packb([(c + "a" + c + "b" + c).encode("utf-8"), None, []]))
+        if reads == "ab":
+            removed.append(cp)
+        elif reads == "a" + c + "b":
+            trimmed.append(cp)
+        else:
+            assert reads == c + "a" + c + "b" + c, f"U+{cp:04X}: stock reads {reads!r}"
+    cases = []
+    for what, app_data in (
+        ("white space of three kinds at both ends", umsgpack.packb([" \t Alice 　".encode(), None, []])),
+        ("U+001C to U+001F at the ends: trimmed", umsgpack.packb(["\x1c\x1dAlice\x1e\x1f".encode(), None, []])),
+        ("U+001F inside: kept", umsgpack.packb(["Al\x1fice".encode(), None, []])),
+        ("U+200B and U+FEFF at the ends: kept", umsgpack.packb(["​Alice﻿".encode(), None, []])),
+        ("a control (BEL) at an end: kept", umsgpack.packb(["\x07Alice".encode(), None, []])),
+        ("U+0000 removed wherever it is", umsgpack.packb(["Al\x00ice\x00".encode(), None, []])),
+        ("U+0000 goes first, so the space behind it is trimmed", umsgpack.packb(["\x00 Alice".encode(), None, []])),
+        ("white space inside: kept as it is", umsgpack.packb(["A \t　 B".encode(), None, []])),
+        ("the old form, not an array: nothing removed or trimmed", " Alice\x00 ".encode()),
+    ):
+        cases.append({"what": what, "app_data": h(app_data), "stock_reads": LXMFconst.display_name_from_app_data(app_data)})
+    v["stock_name_trimming"] = {
+        "pins": "4.1 what stock LXMF removes from a name, and trims off its ends",
+        "how": "each Unicode scalar value c in the name c+'a'+c+'b'+c, read by stock's display_name_from_app_data",
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}", "unicode": unicodedata.unidata_version,
+        "removed_everywhere": [f"{cp:04X}" for cp in removed],
+        "trimmed_off_the_ends": [f"{cp:04X}" for cp in trimmed],
+        "cases": cases,
+    }
+
     assert not I.stray, f"randomness drawn in background threads: {I.stray}"
     return v
 
@@ -703,6 +742,21 @@ def check(v):
         data = unpack(bytes.fromhex(c["app_data"]))
         assert isinstance(data, list) and len(data) == 3 and isinstance(data[0], bytes)
         assert web_client_name(data[0], nc["address"]) == c["web_client_reads"], "4.1 the web client's reading: " + c["what"]
+    st = v["stock_name_trimming"]
+    assert st["removed_everywhere"] == ["0000"], "4.1 stock removes U+0000 wherever it is"
+    trimmed = {int(x, 16) for x in st["trimmed_off_the_ends"]}
+    assert trimmed == WHITE_SPACE | set(range(0x1C, 0x20)) and len(trimmed) == 29, "4.1 stock trims White_Space and U+001C to U+001F"
+    for c in st["cases"]:
+        b = bytes.fromhex(c["app_data"])
+        if 0x90 <= b[0] <= 0x9F or b[0] == 0xDC:
+            name = unpack(b)[0].decode("utf-8").replace("\x00", "")
+            while name and ord(name[0]) in trimmed:
+                name = name[1:]
+            while name and ord(name[-1]) in trimmed:
+                name = name[:-1]
+        else:
+            name = b.decode("utf-8")
+        assert name == c["stock_reads"], "4.1 stock's reading of a name: " + c["what"]
     n = v["payload_nesting"]
     assert n["limit"] == 493
     for c in n["cases"]:

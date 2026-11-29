@@ -163,9 +163,16 @@ Stock LXMF announces `[name or nil, cost or nil, [0]]`. A stock sender reads
 the app data it remembers from the recipient's last announce (R§6.3), and
 takes from it:
 
-- the name from element 0, a bin of UTF-8, with any NUL removed and the ends
-  trimmed. A str there, or bytes that are not UTF-8, gives no name. App data
-  that is not an array is the name itself, from old clients;
+- the name from element 0, a bin of UTF-8. Every U+0000 in it is removed,
+  wherever it is. Then white space is trimmed off both ends, as much as there
+  is. White space here is what Python counts as white space: a character of
+  Unicode's category Zs, or of bidirectional class WS, B or S. That is
+  Unicode's White_Space characters (listed in step 2 below) and U+001C to
+  U+001F as well, 29 in all. Nothing else comes off. Other controls, U+200B
+  and U+FEFF stay, even at an end, and white space inside the name stays as
+  it is. A str there, or bytes that are not UTF-8, gives no name. App data
+  that is not an array is the name itself, from old clients, with nothing
+  removed or trimmed;
 - the stamp cost from element 1;
 - whether to compress. Only one form says no: an array of three or more
   elements whose element 2 is an array without `0`. Everything else says
@@ -253,7 +260,10 @@ go to the RFed node over its link, and reach the network through the gateway
 *Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
 reads from it, and for the name written as a str what the web client reads),
 *`name_cleaning`* (27 names, each with what stock LXMF reads and what the web
-client reads), *`sender_compression`* (seven forms of app data, and whether
+client reads), *`stock_name_trimming`* (what stock LXMF removes from a name
+and what it trims off the ends, found by giving stock's own reader every
+Unicode scalar value, and nine app data with stock's reading of each, the last
+in the old form), *`sender_compression`* (seven forms of app data, and whether
 a stock sender compresses for each, as stock LXMF decides it).
 
 ### 4.2 Propagation nodes
@@ -769,7 +779,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 |---|---|
 | `payload_nesting`, `invalid_utf8_keys` | §2 |
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
-| `delivery_announce_data`, `name_cleaning`, `sender_compression` | §4.1 |
+| `delivery_announce_data`, `name_cleaning`, `stock_name_trimming`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
 | `message_opportunistic` | §5, §6.1 |
 | `message_opportunistic_largest` | §5.3, §6.1 |
