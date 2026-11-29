@@ -614,8 +614,11 @@ the message that carried it is marked delivered; that is how a propagated
 message gets marked. Any notification with such a ticket counts, whatever
 its signature state and whoever its source. The ticket travelled inside the
 message, encrypted to the recipient, so only the recipient could send it
-back. A message that carries an attachment is always a
-message, never a notification. LXMF's own `[expires, ticket]` is never looked
+back. Until it is recognised, a notification is handled as any message is
+(§7.4): the privacy filter, the proof, and the seen hashes. So its hash is
+recorded, and a repeated notification is dropped as a repeated message is.
+A message that carries an attachment is always a message, never a
+notification. LXMF's own `[expires, ticket]` is never looked
 up as one of these tickets. The web client sends no notifications itself.
 
 *Vectors: `message_with_fields` (attachments, an image, `d1`, and the
