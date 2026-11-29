@@ -19,7 +19,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, copyFileSync } from 'node:fs';
+import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -33,6 +33,9 @@ const post = path.resolve(process.env.RETICULUM_POST || path.join(repo, '..', 'R
 const venv = path.resolve(process.env.RETICULUM_VENV || path.join(repo, '..', '.venv'));
 const phpBinary = process.env.PHP_BINARY || 'php';
 const peerScript = path.join(repo, 'lxmf-tests', 'e2e', 'peer.py');
+// RFed's node in Python (RFed main), run as a black box like rnsd and lxmd:
+// started, and read only through its log and status.json.
+const rfedSource = path.resolve(process.env.RFED_PYTHON || path.join(repo, '..', 'RFed', 'python'));
 const work = process.env.E2E_DIR ? path.resolve(process.env.E2E_DIR) : mkdtempSync(path.join(os.tmpdir(), 'retichat-app-e2e-'));
 mkdirSync(work, { recursive: true });
 const children = [];
@@ -60,9 +63,52 @@ function start(name, command, args, { cwd = work, env = {}, pipeStdout = false }
 }
 
 async function stopAll() {
-  for (const child of children) if (child.exitCode === null) child.kill('SIGTERM');
-  await new Promise((r) => setTimeout(r, 1500));
-  for (const child of children) if (child.exitCode === null) child.kill('SIGKILL');
+  // The RFed node first (SIGTERM closes the devices' links), then the rest,
+  // each given up to 5 s to exit before it is killed.
+  const stop = async (list) => {
+    for (const child of list) if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    const deadline = Date.now() + 5000;
+    while (list.some((c) => c.exitCode === null && c.signalCode === null) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    for (const child of list) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  };
+  await stop(children.filter((c) => c.rfed));
+  await stop(children.filter((c) => !c.rfed));
+}
+
+/**
+ * The RFed node (RFed main, Python): its own config folder and Reticulum
+ * config folder (never ~/.reticulum), on rnsd's TCP port, no AutoInterface,
+ * share_instance off; the NAS node's settings without its peers, and its
+ * propagation kept apart from lxmd's. Resolves to its status.json once its
+ * log says it is up.
+ */
+async function startRfed(tcpPort) {
+  const dir = path.join(work, 'rfed-node');
+  mkdirSync(path.join(dir, 'reticulum'), { recursive: true });
+  writeFileSync(
+    path.join(dir, 'config'),
+    ['[node]', 'name = rfed', '', '[policy.default]', 'stamp_cost = 8', 'stamp_flexibility = 3', '', '[propagation]', 'autopeer = no', ''].join('\n'),
+  );
+  writeFileSync(
+    path.join(dir, 'reticulum', 'config'),
+    ['[reticulum]', '  enable_transport = No', '  share_instance = No', '  panic_on_interface_error = No', '  discover_interfaces = No', '[logging]', '  loglevel = 4', '[interfaces]', '  [[To rnsd]]', '    type = TCPClientInterface', '    enabled = Yes', '    target_host = 127.0.0.1', `    target_port = ${tcpPort}`, ''].join('\n'),
+  );
+  const log = path.join(dir, 'rfed.log');
+  const child = start('rfed', path.join(venv, 'bin', 'python'), ['-m', 'rfed', '--config', dir, '--rnsconfig', path.join(dir, 'reticulum'), '--logfile', log], { cwd: dir, env: { PYTHONPATH: rfedSource } });
+  child.rfed = true;
+  await waitFor('the RFed node saying it is up', 60, () => existsSync(log) && /RFed node \S+ is up/.test(readFileSync(log, 'utf8')));
+  const status = await waitFor("the RFed node's status.json", 20, () => JSON.parse(readFileSync(path.join(dir, 'status.json'), 'utf8')));
+  return { dir, log, status };
+}
+
+/** After the run: the node's log and status kept in the work folder, its folder (its identity) deleted. */
+function removeRfed(rfed) {
+  if (!rfed) return;
+  for (const name of ['rfed.log', 'status.json']) {
+    const from = path.join(rfed.dir, name);
+    if (existsSync(from)) copyFileSync(from, path.join(work, `rfed-node-${name}`));
+  }
+  rmSync(rfed.dir, { recursive: true, force: true });
 }
 
 async function waitFor(what, seconds, check) {
@@ -239,7 +285,14 @@ async function main() {
   const nodeAnnounce = await peer.next('node_announce', { seconds: 60 });
   peer.command({ cmd: 'set_node', destination: nodeAnnounce.destination });
 
-  const info = { nodeUrl, peer: { destination: ready.destination, identity: ready.identity }, propagationNode: nodeAnnounce.destination };
+  let rfed = null;
+  if (process.env.E2E_RFED !== '0') {
+    rfed = await startRfed(tcpPort);
+    activeRfed = rfed;
+    console.log(`RFed node: identity ${rfed.status.identity}, status ${JSON.stringify(rfed.status.destinations)}`);
+  }
+
+  const info = { nodeUrl, peer: { destination: ready.destination, identity: ready.identity }, propagationNode: nodeAnnounce.destination, rfed: rfed ? rfed.status : null };
   let stopping = false;
   const stop = async () => {
     if (stopping) return;
@@ -247,6 +300,7 @@ async function main() {
     peer.command({ cmd: 'quit' });
     server.close();
     await stopAll();
+    removeRfed(rfed);
     console.log(`stopped; logs: ${work}`);
     process.exit(0);
   };
@@ -258,8 +312,11 @@ async function main() {
   process.on('SIGTERM', stop);
 }
 
+let activeRfed = null;
+
 main().catch(async (error) => {
   console.error(`\nFAILED: ${error.message}\nlogs: ${work}`);
   await stopAll();
+  removeRfed(activeRfed);
   process.exit(1);
 });

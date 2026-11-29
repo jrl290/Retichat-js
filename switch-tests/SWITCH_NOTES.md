@@ -33,6 +33,32 @@ messages each way, propagated messages, and Groups between two web clients
 on two origins (invite, accept, the creator's status, posts each way, and a
 post to a member who was away, fetched from `lxmd` when it came back).
 
+With the local RFed node (`switch-tests/app-e2e/run.js` starts it; see
+"The local RFed node"), two web clients, A and B, then B taking A's Distro
+as the user's second device:
+- the RFed link: the node's announce read (version 3, a post's cost, takes
+  backups), identify, `/hello` accepted, LXMF's terms at the node, the
+  propagation `/get`, and `/backup` answered with no node to name;
+- Channels: join (subscribe), a post with its stamp, and live delivery to
+  the other subscriber each way; a new subscriber gets only what arrives
+  after it subscribes (RFed.md §3.2);
+- Distros: `/distro/register` and `/distro/announce` from both devices; a
+  stock peer's propagated message to the Distro fanned out to both; a direct
+  message sent as the Distro, signed as it and proved, with its sent copy as
+  Distro Sync (a Resource, proved by the node) filed on B as the user's own;
+  Channel membership syncs (join, leave) applied on B; Group syncs (create,
+  post) applied on B; a Channel post signed as the Distro filed on B as the
+  user's own; and B pulling what was queued while it was away (`/distro/pull`
+  at its next hello);
+- a stock peer's propagated message to B's own address pushed live over the
+  RFed link and kept (`lib/lxmf` answerPush).
+
+Seen on the way, not changed (as before the switch): a Distro message a
+device drops (a Channel sync whose name the join form refuses) is answered
+`[false]`, so the node keeps it queued and hands it in again at each hello
+until it expires. Stock LXMF takes minutes here to make a propagation stamp
+at the node's cost of 16.
+
 ## Read for the switch
 
 - From Retichat-js: `index.html`, `app.js`, the `*.js` files directly in
@@ -78,6 +104,25 @@ post to a member who was away, fetched from `lxmd` when it came back).
   browser run: a member's accept failed "closed by this end"). A real
   announce still closes the held link, as before; that link is now
   `lib/lxmf`'s, which direct messages share.
+
+## The local RFed node
+
+The app runs use RFed's node in Python (`~/Offline/Reticulum/RFed/python` on
+RFed main, the code the NAS's new node runs) as a black box, as the
+coordinator set it up (2026-11-29): started with its own `--config` and
+`--rnsconfig` folders on the harness's `rnsd`, read only through its log and
+`status.json`; no file under `RFed/python` is opened. What it should do is
+RFed's spec, `RFed/spec/RFed.md`. One RFed node at a time on this Mac, and
+nothing left running after a run; its folder (and so its identity) is
+deleted after each run.
+
+Left for the staging run, because a local run cannot cover them:
+1. **Push bridges** (RFed.md §6.4). The bridges are Rust programs that need
+   Apple's and Google's keys, and nothing gets a Rust build on this Mac.
+   Live delivery over the RFed link (§3.4) is covered here.
+2. **A backup answer that names another node** (§7). With one node, the
+   backup answer names no other node; the case where a second node is named
+   needs two nodes.
 
 ## Questions
 
