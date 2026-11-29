@@ -83,17 +83,45 @@ R§2.5 says the same for Reticulum's own msgpack.
 
 - A str whose bytes are not valid UTF-8 is read as the empty string, and the
   rest as written (R§2.5).
-- A payload is refused whole in any of these cases:
-  - a map in it repeats a key;
-  - a map has a map as a key, or an array that holds a map;
-  - it nests deeper than 493 levels.
+- A payload is refused whole in any of these cases, in any map or array at
+  any depth:
+  - a map repeats a key (keys compared as below);
+  - a map has a map as a key, or an array that holds a map at any depth;
+  - a value is nested deeper than 493 (depth counted as below).
 
-  Keys are compared as stock LXMF compares them: 1, 1.0 and true are one
-  key, and a str is never equal to a bin. Stock LXMF cannot read such a
-  payload and drops the message, so taking it would show the web client a
-  message the other clients never see (James, 2026-10-11; RFed SPEC §17.14).
-  Pinned by `repeated_keys.test.mjs`, and by the refused, key-equality and
-  nesting vectors of `distro_group_sync_vectors.json`.
+  Stock LXMF cannot read such a payload and drops the message, so taking it
+  would show the web client a message the other clients never see (James,
+  2026-10-11; RFed SPEC §17.14). Pinned by `repeated_keys.test.mjs`.
+
+  **When two keys are one.** Two keys of a map are one key when stock LXMF
+  takes them as equal:
+  - numbers and booleans of one value, whatever their encoding: 1 as a
+    fixint or as `cc 01`, 1.0 as float32 or float64, and true are one key;
+    so are 0, −0.0 and false. Values are compared exactly: 2^64 − 1 is not
+    the float 2^64. NaN equals no key, not even NaN;
+  - str of the same code points, compared as written and never normalised;
+    bin of the same bytes. A str never equals a bin;
+  - nil and nil;
+  - ext of the same type and data, whatever its encoding. A timestamp (ext
+    type −1) is compared by the instant it names, to the microsecond.
+
+  An array key is never compared with another key, so a repeated array key
+  that holds no map is no repeat.
+
+  **Depth.** The payload itself is at depth 0. Its elements, the fields map
+  among them, are at depth 1, and a field's key and value at depth 2.
+  Anything in an array or a map, keys included, is one deeper than the array
+  or map that holds it. Every value counts, a scalar as much as an array or a
+  map, and any value deeper than 493 refuses the payload. So a field can hold
+  492 nested arrays or maps when the innermost is empty, or 491 when the
+  innermost holds anything. 493 is where stock LXMF 1.1.1 (on CPython 3.13,
+  with its recursion limit of 1000) stops reading a propagated message on its
+  delivery path. LXMF-rust's `tests/delivery_nesting_probe.py` measured it
+  end to end, and the web client and the phones use that one limit on every
+  path.
+
+  *Vector: `payload_nesting`* (nine messages at and past the limit, with
+  their depth and whether each is refused).
 
 ## 3. Addresses
 
@@ -125,9 +153,9 @@ Stock LXMF announces `[name or nil, cost or nil, [0]]`. A stock sender reads
 the app data it remembers from the recipient's last announce (R§6.3), and
 takes from it:
 
-- the name from element 0, as UTF-8, with any NUL removed and the ends
-  trimmed (app data that is not an array is the name itself, from old
-  clients);
+- the name from element 0, a bin of UTF-8, with any NUL removed and the ends
+  trimmed. A str there, or bytes that are not UTF-8, gives no name. App data
+  that is not an array is the name itself, from old clients;
 - the stamp cost from element 1;
 - whether to compress. Only one form says no: an array of three or more
   elements whose element 2 is an array without `0`. Everything else says
@@ -140,6 +168,16 @@ takes from it:
 
 When the answer is yes, the sender compresses a direct message's Resource
 whenever bzip2 makes it smaller (R§10.2).
+
+**Our rule: how the web client reads a name** (LXMF-rust `DISPLAY_NAMES.md`
+§2.2, §3 and §5.1, shared with the phones). It takes element 0 whether it is
+a bin or a str, from its bytes as written, and cleans it as
+`DISPLAY_NAMES.md` §3 says. A name that cleans to "Anonymous Peer", in any
+case, counts as none. App data that is not an array is the name itself, as
+for stock LXMF. The web client's own old form, which it announced until
+2026-09-23, was the name, a space, then the first 12 hex characters of its
+address in brackets; that ending is taken off (`DISPLAY_NAMES.md` §5.4).
+Where the web client shows a name sent as a str, stock LXMF shows none.
 
 **What the web client announces:** `[name or nil, nil, []]`, every time.
 
@@ -171,8 +209,9 @@ up. A new name goes out with the next announce. A Distro Address's announces
 go to the RFed node over its link, and reach the network through the gateway
 (Reticulum-post `spec/POST.md` §15).
 
-*Vectors: `delivery_announce_data`* (four app data, each with what stock LXMF
-reads from it), *`sender_compression`* (seven forms of app data, and whether
+*Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
+reads from it, and for the name written as a str what the web client reads),
+*`sender_compression`* (seven forms of app data, and whether
 a stock sender compresses for each, as stock LXMF decides it).
 
 ### 4.2 Propagation nodes
@@ -362,7 +401,10 @@ For a Resource upload, the proof says only that the transfer finished.
   by `lxmf_dedupe.test.mjs`.
 - It goes at once when the direct attempt fails. Otherwise it goes when no
   proof has come within 5 seconds, or within 1 second for a contact known to
-  be unreachable.
+  be unreachable. The wait starts when the send starts, before any link is
+  opened for it. While a direct Resource of the message is moving, only time
+  without progress counts: the copy goes once the transfer has shown no
+  progress for that long.
 - A message to a Distro Address goes only through the node, at once.
 
 *Vector: `message_propagated`* (the message, the LXMF data, the transient id,
@@ -400,6 +442,13 @@ Someone may open a link to the web client's `lxmf.delivery` (R§8.1). On it:
   kilobytes. A larger one is refused at its advertisement (R§10.7).
 
 Pinned by `lxmf_delivery_limit.test.mjs`.
+
+**Our rule** (2026-11-29, from James's ruling of 2026-09-30 that a message
+the web client drops gets no proof): a packed message on this link whose
+destination hash is not the web client's own `lxmf.delivery` is dropped
+before anything else is done with it, and is not proved. A Resource has
+already been proved on assembly (R§10.6) by then. Stock LXMF proves the link
+packet first, then drops a message for an address it does not hold.
 
 ### 7.3 A message fetched from a propagation node
 
@@ -482,6 +531,24 @@ and `propagated_purge.test.mjs`):
 - It purges every message the node returned, whatever it made of the message:
   kept, dropped by the filter, or unreadable. It sends all of these, together
   with the listed ones it already held, in one `[nil, ids]` at the end.
+
+**A pushed message** (RFed's standard, `RFed.md` §3.3 and §3.4). The RFed
+node also sends the web client each new message it holds for the web
+client's address, over its RFed link: a request to the path
+`/lxmf/delivery` whose data is one LXMF data (bin), exactly as `/get` would
+return it, the destination hash then the encrypted rest, without the stamp.
+Its transient id is its SHA-256, as for `/get`. The web client takes it as a
+fetched message (§7.3), and notes its transient id as held, so the next
+`/get` purges it without downloading it (above). It answers:
+- `[true]` when it holds the message: kept, held already, or dropped by the
+  filter;
+- `[false, "failed"]` when it cannot read the message, which then waits at
+  the node for the next `/get`, or when the message is for neither its own
+  address nor its Distro's;
+- `[false, "invalid"]` when the data is not a bin of more than 16 bytes.
+
+A push for the web client's Distro goes to its Distro handling, which is
+RFed's.
 
 *Vector: `propagation_get`* (each request's data, the web client's request
 for one message among them, the answers, and the refusals).
@@ -576,8 +643,14 @@ notification, a message with these three marks:
 A received message with all three marks is a notification, and is never shown
 or stored as a message. When its ticket is one the web client is waiting on,
 the message that carried it is marked delivered; that is how a propagated
-message gets marked. A message that carries an attachment is always a
-message, never a notification. LXMF's own `[expires, ticket]` is never looked
+message gets marked. Any notification with such a ticket counts, whatever
+its signature state and whoever its source. The ticket travelled inside the
+message, encrypted to the recipient, so only the recipient could send it
+back. Until it is recognised, a notification is handled as any message is
+(§7.4): the privacy filter, the proof, and the seen hashes. So its hash is
+recorded, and a repeated notification is dropped as a repeated message is.
+A message that carries an attachment is always a message, never a
+notification. LXMF's own `[expires, ticket]` is never looked
 up as one of these tickets. The web client sends no notifications itself.
 
 *Vectors: `message_with_fields` (attachments, an image, `d1`, and the
@@ -601,6 +674,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 
 | Vector | Pins |
 |---|---|
+| `payload_nesting` | §2 |
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
 | `delivery_announce_data`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
