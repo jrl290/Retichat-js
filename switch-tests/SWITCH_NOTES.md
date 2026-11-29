@@ -174,3 +174,14 @@ bin replaces broken UTF-8; a Group id of 32 hex is read lowercased; member
 keys must be whole base64 keys, the last of a repeat winning. Left: the old
 reader's own wrapper around `extractGroupFields` (`groupInfo`), and
 `groupFieldsOfPayload`, which the description session offers to move too.
+
+*S2, done (lxmf-description d0821fb, merge aa30b17; 9daab09):* both moved,
+with `pickEntries` and `fieldsOffset`; `decodeValue` now decodes with
+`lib/reticulum`'s msgpack. The record carries `groupFields`, the Group
+entries and custom triple as the payload's bytes hold them, as the old
+reader did; its Group info and every routing read take it. The
+Distro-marker rule the stand-in had is gone (the old reader had none).
+The same merge brought the repository's own copies of the display name,
+Retichat field and Group status vectors (byte for byte LXMF-rust's, checked
+against it only when that folder is there), and
+`tools/group_status_vectors.mjs --check` passes against both copies.
