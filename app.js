@@ -2251,7 +2251,7 @@ const PrivacyFilter = {
         // The custom triple is read under integer keys only, a str or bin
         // each (lib/message_fields.js customText), as both
         // phones read it.
-        if (distroSentCopyFromFields(lxmfMsg.fields) !== null) {
+        if (distroSentCopyFromFields(lxmfMsg.groupFields) !== null) {
             console.log(`[retichat] ${path} message from ${src.slice(0, 12)}: DROPPED distro sent-copy marker outside fan-out (RFed SPEC §17.11)`);
             Harness.event("sent-copy-drop", { src: src.slice(0, 12), path });
             return false;
@@ -2267,14 +2267,14 @@ const PrivacyFilter = {
         // (a malformed one goes on as a message); and beside a group id the
         // marker means nothing, as on Android (DeliveryPolicy.directRoute):
         // the group id decides, read as the handler reads it.
-        const distroType = distroControlType(lxmfMsg.fields);
+        const distroType = distroControlType(lxmfMsg.groupFields);
         if (distroType !== null && distroType !== DISTRO_TRANSFER_TYPE && !lxmfMsg.groupInfo?.groupId) {
             console.log(`[retichat] ${path} message from ${src.slice(0, 12)}: DROPPED Distro control message ${distroType} outside Distro Fanout`);
             Harness.event("distro-control-drop", { src: src.slice(0, 12), path, type: distroType });
             return false;
         }
         let accepted;
-        if (distroTransferKeyFromFields(lxmfMsg.fields) !== null) {
+        if (distroTransferKeyFromFields(lxmfMsg.groupFields) !== null) {
             // An offer the user answers, checked before the allowlist on iOS
             // (handleIncomingMessage, ChatRepository.swift:1926-1933) and
             // Android (onMessageReceived, ChatRepository.kt:1365-1373) —
@@ -3531,7 +3531,7 @@ const RnsClient = {
             // read it: until 2026-10-11 a 0xFC that was no str or bin (5)
             // made a message with a group id a transfer here, lost for a
             // wrong key length, and a group message on the phones.
-            const distroKeyHex = distroTransferKeyFromFields(lxmfMsg.fields);
+            const distroKeyHex = distroTransferKeyFromFields(lxmfMsg.groupFields);
             if (distroKeyHex !== null) {
                 this._handleDistroIdentityTransfer(lxmfMsg, srcHash, distroKeyHex);
                 return;
@@ -9837,7 +9837,7 @@ const RnsClient = {
             // (lib/message_fields.js customText), never from msgpackr's
             // map: until 2026-10-11 an array [R] in 0xFC was R here, a float
             // key 251.0 the marker.
-            const sentCopy = distroSentCopyFromFields(fields);
+            const sentCopy = distroSentCopyFromFields(record.groupFields);
             if (sentCopy) {
                 // SPEC §17.11 receive rules, in order; the first drop ends it.
                 // Rule 1, source.
@@ -9895,7 +9895,7 @@ const RnsClient = {
                 const placeholder = !content.trim() && !found.length && !unreadable;
                 // M's LXMF hash, when the copy names it (key 12): a
                 // reaction to M then finds it here (§5.2).
-                const sentHash = sentHashFromFields(fields);
+                const sentHash = sentHashFromFields(record.groupFields);
                 const row = MsgStore.add(recipientHex, {
                     dir: "out", content: placeholder ? DISTRO_ATTACHMENT_PLACEHOLDER : content, status: "sent",
                     srcHash: myLxmfHash, destHash: recipientHex, via: "distro",
@@ -9930,7 +9930,7 @@ const RnsClient = {
             // Address) is no message: until 2026-10-24 it was stored as one,
             // "[Attachment not available …]" from the Distro Address in the
             // chat list (James: none of our sync packets may make a chat).
-            const distroType = distroControlType(fields);
+            const distroType = distroControlType(record.groupFields);
             if (distroType !== null) {
                 console.log(`[distro] Distro control message ${distroType} from ${srcHashHex.slice(0,12)} is no kind this build acts on — dropped, not a message`);
                 return dropped();

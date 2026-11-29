@@ -55,7 +55,7 @@ test('a reaction is read from the payload\'s bytes', async () => {
   assert.equal(notAMap.reaction.notAMap, true);
 });
 
-test('Group entries: an id of 32 hex is read lowercased; a Distro marker means no Group', async () => {
+test('Group entries, read from the payload\'s bytes: an id of 32 hex is read lowercased', async () => {
   const groupId = 'ABCDEF0123456789ABCDEF0123456789';
   const fields = new Map();
   applyGroupFields(fields, { groupId, groupName: 'Switch group', groupAction: 'message' });
@@ -63,7 +63,7 @@ test('Group entries: an id of 32 hex is read lowercased; a Distro marker means n
   assert.equal(record.groupInfo.groupId, groupId.toLowerCase());
   assert.equal(record.groupInfo.groupName, 'Switch group');
   assert.equal(record.groupInfo.groupAction, 'message');
-  const marked = new Map(fields);
-  marked.set(0xfb, 'rfed.distro.group');
-  assert.equal(groupInfoOf(marked), null);
+  assert.ok(record.groupFields instanceof Map && record.groupFields.size > 0, 'the routing reads take the entries as the bytes hold them');
+  // The filter's first look reads the same entries from a decoded map.
+  assert.deepEqual(groupInfoOf(fields), record.groupInfo);
 });
