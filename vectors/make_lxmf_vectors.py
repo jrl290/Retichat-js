@@ -1,0 +1,525 @@
+"""Writes lxmf_vectors.json: byte-exact vectors for LXMF_BEHAVIOUR.md.
+
+Every message, stamp and address in the file is made by stock LXMF 1.1.1 and
+RNS 1.5.2, used as libraries from the workspace venv. Only these are replaced,
+and only while a vector is being made:
+
+- the randomness: os.urandom returns bytes derived from the vector's label,
+  and the X25519 key generator returns fixed keys;
+- the clock: time.time returns a fixed second;
+- the transmit step: Transport.outbound records the packet instead of
+  sending it;
+- the stamp search runs in this process on every platform (LXMF uses worker
+  processes on Linux, whose randomness this script cannot fix).
+
+Data the web client builds and LXMF only reads (announce data, the /get
+request data) is made with RNS's own msgpack, and read back with LXMF's own
+parsers. After making the vectors, the script checks them against the rules
+written in LXMF_BEHAVIOUR.md, using only hashlib, the cryptography package
+and msgpack, never RNS or LXMF.
+
+Run with the workspace venv, from anywhere:
+
+    .venv/bin/python -I vectors/make_lxmf_vectors.py          # write the JSON
+    .venv/bin/python -I vectors/make_lxmf_vectors.py --check  # exit 1 if it drifted
+
+This script is ours (MIT, see the repository's LICENSE). LXMF and RNS keep
+their own licence; nothing of either is copied here, they are imported.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+
+try:
+    import RNS
+    import RNS.vendor.umsgpack as umsgpack
+    from RNS.Cryptography import X25519PrivateKey
+    import LXMF
+    from LXMF import LXMessage
+    import LXMF.LXStamper as LXStamper
+    import LXMF.LXMF as LXMFconst
+except ImportError:  # pragma: no cover - environment guard
+    sys.stderr.write("RNS/LXMF are not importable: run with the workspace .venv (RNS 1.5.2, LXMF 1.1.1)\n")
+    sys.exit(2)
+
+import msgpack
+from cryptography.hazmat.primitives import hashes, hmac
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT_PATH = os.path.join(HERE, "lxmf_vectors.json")
+
+ROOT = b"Retichat-js lxmf vectors v1"
+T0 = 1790000000.25   # a binary fraction, so every time below is exact
+STAMP_COST = 8        # small, so the stamp search is quick
+
+
+# --------------------------------------------------------------------------
+# Fixed randomness, clock and transmit
+# --------------------------------------------------------------------------
+
+def fixed(label, n=32):
+    out, i = b"", 0
+    while len(out) < n:
+        out += hashlib.sha256(ROOT + b"/" + label.encode() + b"/" + str(i).encode()).digest()
+        i += 1
+    return out[:n]
+
+
+def x25519_key(label):
+    k = bytearray(fixed(label))
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    return bytes(k)
+
+
+class Inputs:
+    def __init__(self):
+        self.label, self.count, self.x25519, self.now = None, 0, [], T0
+        self.sent, self.stray = [], []
+        self.ticking = False
+
+    def clock(self):
+        # While a stamp is searched for, LXMF times the search: the clock then
+        # moves on 1/1024 s at each reading, a fixed amount, so the time stays
+        # the same from run to run.
+        now = self.now
+        if self.ticking:
+            self.now += 1 / 1024
+        return now
+
+    def urandom(self, n):
+        if threading.current_thread() is not threading.main_thread():
+            self.stray.append((self.label, n))
+        if self.label is None:
+            raise AssertionError(f"LXMF or RNS drew {n} random bytes outside a vector step")
+        b = fixed(f"{self.label}/urandom/{self.count}", n)
+        self.count += 1
+        return b
+
+    @contextlib.contextmanager
+    def step(self, label, x25519_keys=(), now=None, ticking=False):
+        assert self.label is None
+        self.label, self.count, self.x25519 = label, 0, list(x25519_keys)
+        if now is not None:
+            self.now = now
+        self.ticking = ticking
+        try:
+            yield
+        finally:
+            self.label = None
+            self.ticking = False
+        assert not self.x25519, f"{label}: {len(self.x25519)} fixed X25519 keys were not used"
+
+
+I = Inputs()
+
+
+def patch(work):
+    RNS.loglevel = RNS.LOG_ERROR
+    os.urandom = I.urandom
+    time.time = I.clock
+
+    def generate(cls):
+        if not I.x25519:
+            raise AssertionError(f"{I.label}: an X25519 key was generated that the step did not fix")
+        return cls.from_private_bytes(I.x25519.pop(0))
+    X25519PrivateKey.generate = classmethod(generate)
+    for sub in ("storage", "cache", "resources"):
+        os.makedirs(os.path.join(work, sub))
+    RNS.Reticulum.storagepath = os.path.join(work, "storage")
+    RNS.Reticulum.cachepath = os.path.join(work, "cache")
+    RNS.Reticulum.resourcepath = os.path.join(work, "resources")
+    RNS.Reticulum._Reticulum__transport_enabled = False
+    RNS.Reticulum._Reticulum__use_implicit_proof = True
+    RNS.Reticulum._Reticulum__link_mtu_discovery = RNS.Reticulum.LINK_MTU_DISCOVERY
+    RNS.Transport.owner = types.SimpleNamespace(is_connected_to_shared_instance=False)
+    stub = types.SimpleNamespace(
+        get_first_hop_timeout=lambda h: RNS.Reticulum.DEFAULT_PER_HOP_TIMEOUT,
+        is_blackholed=lambda h: False, get_packet_rssi=lambda h: None,
+        get_packet_snr=lambda h: None, get_packet_q=lambda h: None,
+        shared_instance_interface=None)
+    RNS.Reticulum.get_instance = staticmethod(lambda: stub)
+
+    def transmit(packet):
+        if not packet.packed:
+            packet.pack()
+        packet.sent, packet.receipt = True, None
+        I.sent.append(bytes(packet.raw))
+        return True
+    RNS.Transport.outbound = staticmethod(transmit)
+    # The stamp search in this process, with the fixed randomness.
+    LXStamper.job_linux = LXStamper.job_simple
+    LXStamper.job_linux_managed = LXStamper.job_simple
+    LXStamper.job_android = LXStamper.job_simple
+
+
+def h(b):
+    return b.hex() if b is not None else None
+
+
+def identity(name):
+    ident = RNS.Identity.from_bytes(x25519_key(f"{name}/x25519") + fixed(f"{name}/ed25519"))
+    assert ident is not None
+    return ident
+
+
+def public_only(ident):
+    p = RNS.Identity(create_keys=False)
+    p.load_public_key(ident.get_public_key())
+    return p
+
+
+# --------------------------------------------------------------------------
+# Making the vectors with LXMF
+# --------------------------------------------------------------------------
+
+def build(work):
+    patch(work)
+    v = {}
+    alice, bob, node = identity("alice"), identity("bob"), identity("node")
+    alice_in = RNS.Destination(alice, RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "delivery")
+    bob_in = RNS.Destination(bob, RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "delivery")
+    bob_out = RNS.Destination(public_only(bob), RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery")
+    node_prop = RNS.Destination(node, RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "propagation")
+    # Bob knows Alice's key, as from her announce, so her signatures can be checked.
+    RNS.Identity.remember(fixed("alice/announce", 32), alice_in.hash, alice.get_public_key(), None)
+
+    for name, ident in (("alice", alice), ("bob", bob), ("node", node)):
+        v[f"identity_{name}"] = {
+            "pins": "3 addresses", "private_key": h(ident.get_private_key()),
+            "public_key": h(ident.get_public_key()), "identity_hash": h(ident.hash),
+        }
+    v["addresses"] = {
+        "pins": "3 addresses",
+        "alice_lxmf_delivery": h(alice_in.hash), "bob_lxmf_delivery": h(bob_in.hash),
+        "node_lxmf_propagation": h(node_prop.hash),
+    }
+
+    # 4 announce data
+    entries = []
+    for label, data in (
+        ("the web client, no name", [None, None, []]),
+        ("the web client, with its Announce Display Name", ["Alice".encode("utf-8"), None, []]),
+        ("a stock LXMF client with a name and a stamp cost", ["Bob".encode("utf-8"), STAMP_COST, [LXMFconst.SF_COMPRESSION]]),
+        ("a Distro Address", [None, None, [0xD0]]),
+    ):
+        packed = umsgpack.packb(data)
+        entries.append({
+            "what": label, "app_data": h(packed),
+            "stock_reads": {
+                "display_name": LXMFconst.display_name_from_app_data(packed),
+                "stamp_cost": LXMFconst.stamp_cost_from_app_data(packed),
+                "compression": LXMFconst.compression_support_from_app_data(packed),
+            },
+        })
+    v["delivery_announce_data"] = {"pins": "4.1 delivery announces", "examples": entries}
+    pn_data = umsgpack.packb([False, int(T0), True, 256, 10240, [16, 3, 18], {LXMFconst.PN_META_NAME: b"Example node"}])
+    assert LXMFconst.pn_announce_data_is_valid(pn_data)
+    v["propagation_announce_data"] = {
+        "pins": "4.2 propagation node announces", "app_data": h(pn_data),
+        "stock_reads": {"valid": True, "stamp_cost": LXMFconst.pn_stamp_cost_from_app_data(pn_data),
+                        "name": LXMFconst.pn_name_from_app_data(pn_data)},
+    }
+
+    # 5 messages
+    def message(label, content, now, title="", fields=None, method=LXMessage.DIRECT, stamp_cost=None,
+                ticket=None, eph=None):
+        with I.step(label, x25519_keys=[eph] if eph else [], now=now, ticking=stamp_cost is not None):
+            m = LXMessage(bob_out, alice_in, content, title, fields or {}, desired_method=method, stamp_cost=stamp_cost)
+            if stamp_cost is not None or ticket is not None:
+                m.defer_stamp = False
+            if ticket is not None:
+                m.outbound_ticket = ticket
+            m.pack()
+        got = LXMessage.unpack_from_bytes(m.packed)
+        assert got.signature_validated and got.hash == m.hash, f"{label}: LXMF does not read its own message"
+        return m
+
+    def entry(m, pins, **more):
+        e = {"pins": pins, "from": "identity_alice", "to": "identity_bob", "timestamp": m.timestamp,
+             "title": h(m.title), "content": h(m.content), "packed": h(m.packed), "hash": h(m.hash),
+             "signature": h(m.signature), "method": {1: "opportunistic", 2: "direct", 3: "propagated"}[m.method],
+             "representation": {1: "packet", 2: "resource"}.get(m.representation)}
+        e.update(more)
+        return e
+
+    eph = x25519_key("opportunistic/ephemeral")
+    m = message("opportunistic", "Hello Bob", T0 + 10, method=LXMessage.OPPORTUNISTIC)
+    with I.step("opportunistic-packet", x25519_keys=[eph]):
+        RNS.Packet(bob_out, m.packed[16:]).send()
+    packet = I.sent[-1]
+    p = RNS.Packet(None, packet)
+    assert p.unpack()
+    p.destination = bob_in
+    got = []
+    bob_in.set_packet_callback(lambda data, pkt: got.append(data))
+    assert bob_in.receive(p) and got == [m.packed[16:]]
+    v["message_opportunistic"] = entry(m, "5 the message; 6.1 opportunistic",
+                                       packet=h(packet), packet_ephemeral_private_key=h(eph))
+
+    m = message("direct-packet", "x" * 300, T0 + 20)
+    assert m.representation == LXMessage.PACKET and len(m.packed) <= RNS.Link.MDU
+    v["message_direct_packet"] = entry(m, "5.3 sizes; 6.2 direct, as a link packet")
+    m = message("direct-resource", "y" * 320, T0 + 30)
+    assert m.representation == LXMessage.RESOURCE
+    v["message_direct_resource"] = entry(m, "5.3 sizes; 6.2 direct, as a Resource")
+
+    target = fixed("message/target", 32)
+    fields = {
+        LXMFconst.FIELD_FILE_ATTACHMENTS: [["notes.txt", b"attachment bytes"]],
+        LXMFconst.FIELD_IMAGE: ["webp", fixed("image", 24)],
+        0xD1: {0: "Alice".encode("utf-8")},
+        LXMFconst.FIELD_TICKET: "0123456789abcdef",
+    }
+    m = message("fields", "With fields", T0 + 40, title="Title", fields=fields)
+    v["message_with_fields"] = entry(m, "5.1 the payload; 9 fields")
+    m = message("reaction", "", T0 + 50, fields={LXMFconst.FIELD_REACTION: {LXMFconst.REACTION_TO: target,
+                                                                           LXMFconst.REACTION_CONTENT: "\U0001F44D".encode("utf-8")}})
+    v["message_reaction"] = entry(m, "9 fields: a reaction", reacts_to=h(target))
+    expires = int(T0) + 21 * 24 * 3600
+    ticket = fixed("ticket", 16)
+    m = message("ticket-field", "Here is a ticket", T0 + 60, fields={LXMFconst.FIELD_TICKET: [expires, ticket]})
+    v["message_with_ticket"] = entry(m, "8.2 tickets", ticket_expires=expires, ticket=h(ticket))
+
+    m = message("stamped", "A stamped message", T0 + 70, stamp_cost=STAMP_COST)
+    workblock = LXStamper.stamp_workblock(m.message_id)
+    assert LXStamper.stamp_valid(m.stamp, STAMP_COST, workblock)
+    v["message_stamped"] = entry(m, "8.1 message stamps; 5.2 the hash leaves the stamp out",
+                                 stamp=h(m.stamp), stamp_cost=STAMP_COST,
+                                 stamp_value=LXStamper.stamp_value(workblock, m.stamp),
+                                 workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS,
+                                 workblock_sha256=h(hashlib.sha256(workblock).digest()))
+    m = message("ticket-stamped", "Stamped with a ticket", T0 + 80, ticket=ticket)
+    v["message_ticket_stamped"] = entry(m, "8.2 a ticket as a stamp", ticket=h(ticket), stamp=h(m.stamp))
+
+    # 6.3 propagated, with a propagation stamp
+    eph = x25519_key("propagated/ephemeral")
+    m = message("propagated", "Through the node", T0 + 90, method=LXMessage.PROPAGATED, eph=eph)
+    lxmf_data = m.packed[:16] + m._LXMessage__pn_encrypted_data
+    assert m.transient_id == RNS.Identity.full_hash(lxmf_data)
+    with I.step("propagation-stamp", now=T0 + 91, ticking=True):
+        stamp = m.get_propagation_stamp(target_cost=STAMP_COST)
+        m.propagation_stamp = stamp
+        m.packed = None
+        upload_time = I.now
+        m.pack()
+    validated = LXStamper.validate_pn_stamp(lxmf_data + stamp, STAMP_COST)
+    assert validated[0] == m.transient_id
+    opened = bob_in.decrypt(lxmf_data[16:])
+    assert opened == m.packed[16:]
+    v["message_propagated"] = entry(
+        m, "6.3 propagated; 8.3 propagation stamps; 7 fetching",
+        ephemeral_private_key=h(eph), lxmf_data=h(lxmf_data), transient_id=h(m.transient_id),
+        propagation_stamp=h(stamp), propagation_stamp_cost=STAMP_COST,
+        propagation_stamp_value=validated[2], propagation_workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS_PN,
+        upload=h(m.propagation_packed), upload_time=upload_time)
+
+    # 7 the /get request data, and the answers
+    tid = m.transient_id
+    v["propagation_get"] = {
+        "pins": "7 fetching from a propagation node",
+        "path": "/get", "path_hash": h(RNS.Identity.truncated_hash(b"/get")),
+        "list_request": h(umsgpack.packb([None, None])),
+        "list_answer": h(umsgpack.packb([tid])),
+        "get_request": h(umsgpack.packb([[tid], [], LXMF.LXMRouter.DELIVERY_LIMIT])),
+        "get_answer": h(umsgpack.packb([lxmf_data])),
+        "purge_request": h(umsgpack.packb([None, [RNS.Identity.full_hash(lxmf_data)]])),
+        "errors": {"no_identity": 0xF0, "no_access": 0xF1, "invalid_stamp": 0xF5},
+        "upload_refusal": h(umsgpack.packb([0xF5])),
+    }
+    assert not I.stray, f"randomness drawn in background threads: {I.stray}"
+    return v
+
+
+# --------------------------------------------------------------------------
+# Checking the vectors against LXMF_BEHAVIOUR.md, without RNS or LXMF
+# --------------------------------------------------------------------------
+
+def sha256(b):
+    return hashlib.sha256(b).digest()
+
+
+def unpack(b):
+    return msgpack.unpackb(b, raw=False)
+
+
+def hkdf(ikm, salt, length):
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=b"").derive(ikm)
+
+
+def token_open(key, token):
+    mac = hmac.HMAC(key[:32], hashes.SHA256())
+    mac.update(token[:-32])
+    mac.verify(token[-32:])
+    dec = Cipher(algorithms.AES(key[32:]), modes.CBC(token[:16])).decryptor()
+    padded = dec.update(token[16:-32]) + dec.finalize()
+    return padded[:-padded[-1]]
+
+
+def open_to(identity_private, identity_hash, ciphertext):
+    """RETICULUM_BEHAVIOUR §3.3, with the identity key."""
+    prv = x25519.X25519PrivateKey.from_private_bytes(identity_private[:32])
+    shared = prv.exchange(x25519.X25519PublicKey.from_public_bytes(ciphertext[:32]))
+    return token_open(hkdf(shared, identity_hash, 64), ciphertext[32:])
+
+
+def elements(payload):
+    """The raw bytes of each element of a msgpack array of at most 15 elements."""
+    assert 0x90 <= payload[0] <= 0x9F, "the payload is a fixarray"
+    up = msgpack.Unpacker(raw=True)
+    up.feed(payload[1:])
+    out, pos = [], 1
+    for _ in range(payload[0] & 0x0F):
+        up.skip()
+        end = 1 + up.tell()
+        out.append(payload[pos:end])
+        pos = end
+    assert pos == len(payload)
+    return out
+
+
+def workblock(material, rounds):
+    """8.1: HKDF of the material, 256 bytes, salted with the hash of the
+    material and the round's number in msgpack, for each round."""
+    return b"".join(hkdf(material, sha256(material + msgpack.packb(n)), 256) for n in range(rounds))
+
+
+def stamp_ok(wb, stamp, cost):
+    return int.from_bytes(sha256(wb + stamp), "big") <= (1 << (256 - cost))
+
+
+def check(v):
+    ids = {}
+    for name in ("alice", "bob", "node"):
+        e = v[f"identity_{name}"]
+        prv = bytes.fromhex(e["private_key"])
+        pub = (x25519.X25519PrivateKey.from_private_bytes(prv[:32]).public_key().public_bytes_raw()
+               + ed25519.Ed25519PrivateKey.from_private_bytes(prv[32:]).public_key().public_bytes_raw())
+        assert pub.hex() == e["public_key"] and sha256(pub)[:16].hex() == e["identity_hash"]
+        ids[name] = (prv, pub, sha256(pub)[:16])
+    a = v["addresses"]
+    for key, name, aspect in (("alice_lxmf_delivery", "alice", "lxmf.delivery"), ("bob_lxmf_delivery", "bob", "lxmf.delivery"),
+                              ("node_lxmf_propagation", "node", "lxmf.propagation")):
+        assert sha256(sha256(aspect.encode())[:10] + ids[name][2])[:16].hex() == a[key], "3 addresses"
+    alice_dest, bob_dest = bytes.fromhex(a["alice_lxmf_delivery"]), bytes.fromhex(a["bob_lxmf_delivery"])
+
+    for ex in v["delivery_announce_data"]["examples"]:
+        data = unpack(bytes.fromhex(ex["app_data"]))
+        assert isinstance(data, list) and len(data) == 3
+        name = data[0].decode("utf-8") if data[0] is not None else None
+        assert name == ex["stock_reads"]["display_name"], "4.1 the name"
+        assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
+        assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    pn = unpack(bytes.fromhex(v["propagation_announce_data"]["app_data"]))
+    assert len(pn) == 7 and pn[2] is True and pn[5][0] == v["propagation_announce_data"]["stock_reads"]["stamp_cost"]
+
+    for key in ("message_opportunistic", "message_direct_packet", "message_direct_resource", "message_with_fields",
+                "message_reaction", "message_with_ticket", "message_stamped", "message_ticket_stamped",
+                "message_propagated"):
+        e = v[key]
+        packed = bytes.fromhex(e["packed"])
+        assert packed[:16] == bob_dest and packed[16:32] == alice_dest, "5 the destination, then the source"
+        signature, payload = packed[32:96], packed[96:]
+        els = elements(payload)
+        assert len(els) in (4, 5)
+        assert els[0][0] == 0xCB and unpack(els[0]) == e["timestamp"], "5.1 the time, a float64"
+        assert els[1][0] in (0xC4, 0xC5, 0xC6) and unpack(els[1]).hex() == e["title"], "5.1 the title, bin"
+        assert els[2][0] in (0xC4, 0xC5, 0xC6) and unpack(els[2]).hex() == e["content"], "5.1 the content, bin"
+        assert isinstance(unpack(els[3]), dict), "5.1 the fields, a map"
+        four = bytes([0x94]) + b"".join(els[:4])
+        hashed = packed[:32] + four
+        assert sha256(hashed).hex() == e["hash"], "5.2 the hash"
+        assert ed25519.Ed25519PublicKey.from_public_bytes(ids["alice"][1][32:]).verify(signature, hashed + sha256(hashed)) is None
+        content_size = len(payload) - 16
+        if e["method"] == "opportunistic":
+            assert content_size <= 295, "5.3 fits a packet to the destination"
+        elif e["method"] == "direct":
+            assert (content_size <= 319) == (e["representation"] == "packet"), "5.3 a link packet, or a Resource"
+        if len(els) == 5:
+            stamp = unpack(els[4])
+            assert stamp.hex() == e["stamp"]
+            if key == "message_stamped":
+                wb = workblock(bytes.fromhex(e["hash"]), e["workblock_rounds"])
+                assert sha256(wb).hex() == e["workblock_sha256"] and stamp_ok(wb, stamp, e["stamp_cost"]), "8.1 the stamp"
+            else:
+                assert stamp == sha256(bytes.fromhex(e["ticket"]) + bytes.fromhex(e["hash"]))[:16], "8.2 a ticket stamp"
+
+    e = v["message_opportunistic"]
+    raw = bytes.fromhex(e["packet"])
+    assert raw[0] == 0x00 and raw[2:18] == bob_dest and raw[18] == 0x00
+    assert open_to(ids["bob"][0], ids["bob"][2], raw[19:]) == bytes.fromhex(e["packed"])[16:], "6.1 the packet carries the message less its destination"
+
+    e = v["message_with_fields"]
+    f = unpack(elements(bytes.fromhex(e["packed"])[96:])[3])
+    assert f[0x05] == [["notes.txt", b"attachment bytes"]] and f[0x06][0] == "webp" and isinstance(f[0x06][1], bytes)
+    assert f[0xD1] == {0: b"Alice"} and f[0x0C] == "0123456789abcdef", "9 fields"
+    e = v["message_reaction"]
+    f = unpack(elements(bytes.fromhex(e["packed"])[96:])[3])
+    assert f[0x40] == {0x00: bytes.fromhex(e["reacts_to"]), 0x01: "\U0001F44D".encode()}, "9 a reaction"
+    e = v["message_with_ticket"]
+    f = unpack(elements(bytes.fromhex(e["packed"])[96:])[3])
+    assert f[0x0C] == [e["ticket_expires"], bytes.fromhex(e["ticket"])], "8.2 the ticket field"
+
+    e = v["message_propagated"]
+    lxmf_data, stamp = bytes.fromhex(e["lxmf_data"]), bytes.fromhex(e["propagation_stamp"])
+    assert lxmf_data[:16] == bob_dest
+    assert open_to(ids["bob"][0], ids["bob"][2], lxmf_data[16:]) == bytes.fromhex(e["packed"])[16:], "6.3 encrypted to the recipient"
+    tid = sha256(lxmf_data)
+    assert tid.hex() == e["transient_id"], "6.3 the transient id"
+    assert stamp_ok(workblock(tid, e["propagation_workblock_rounds"]), stamp, e["propagation_stamp_cost"]), "8.3 the propagation stamp"
+    upload = bytes.fromhex(e["upload"])
+    assert upload[:2] == bytes([0x92, 0xCB]), "6.3 the upload: [time, [messages]]"
+    t, messages = unpack(upload)
+    assert t == e["upload_time"] and messages == [lxmf_data + stamp]
+
+    g = v["propagation_get"]
+    assert bytes.fromhex(g["path_hash"]) == sha256(b"/get")[:16]
+    assert unpack(bytes.fromhex(g["list_request"])) == [None, None]
+    assert unpack(bytes.fromhex(g["list_answer"])) == [tid]
+    assert unpack(bytes.fromhex(g["get_request"])) == [[tid], [], 1000]
+    assert unpack(bytes.fromhex(g["get_answer"])) == [lxmf_data], "7 the node answers without the stamp"
+    assert unpack(bytes.fromhex(g["purge_request"])) == [None, [tid]]
+    assert unpack(bytes.fromhex(g["upload_refusal"])) == [0xF5]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--check", action="store_true", help="exit 1 if the JSON on disk differs")
+    args = ap.parse_args()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        vectors = build(work)
+    check(vectors)
+    doc = {
+        "about": ("Byte-exact vectors for LXMF_BEHAVIOUR.md, made by stock LXMF "
+                  f"{LXMF.__version__} and RNS {RNS.__version__} with fixed keys and randomness by "
+                  "make_lxmf_vectors.py. All byte strings are hex. 'pins' names the sections each vector pins."),
+        "lxmf_version": LXMF.__version__, "rns_version": RNS.__version__,
+        "vectors": vectors,
+    }
+    text = json.dumps(doc, indent=1, ensure_ascii=False) + "\n"
+    if args.check:
+        with open(OUT_PATH) as f:
+            if f.read() != text:
+                print("lxmf_vectors.json differs from what LXMF makes now", file=sys.stderr)
+                sys.exit(1)
+        print("lxmf_vectors.json matches, and the description's rules hold")
+    else:
+        with open(OUT_PATH, "w") as f:
+            f.write(text)
+        print(f"wrote {OUT_PATH} ({len(text)} bytes); the description's rules hold")
+
+
+if __name__ == "__main__":
+    main()
