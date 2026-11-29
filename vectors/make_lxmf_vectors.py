@@ -356,6 +356,59 @@ def build(work):
         "errors": {"no_identity": 0xF0, "no_access": 0xF1, "invalid_stamp": 0xF5},
         "upload_refusal": h(umsgpack.packb([0xF5])),
     }
+    # 2 payloads refused whole: how deeply a payload may nest. Each message is
+    # packed by stock LXMF (whose msgpack recurses once per level, so the
+    # recursion limit is raised while they are written); the depth of its
+    # deepest value is known from how it is built, and whether it is refused
+    # follows the description's rule. The check counts the depth again from
+    # the bytes.
+    def arrays(n, inner):
+        for _ in range(n):
+            inner = [inner]
+        return inner
+
+    def maps(n):
+        inner = {}
+        for _ in range(n):
+            inner = {0: inner}
+        return inner
+
+    def tuples(n):
+        inner = ()
+        for _ in range(n):
+            inner = (inner,)
+        return inner
+
+    nesting_limit = 493
+    recursion = sys.getrecursionlimit()
+    sys.setrecursionlimit(20000)
+    try:
+        nesting = []
+        for i, (label, value, deepest) in enumerate((
+            ("492 arrays nested in a field, the innermost empty", arrays(491, []), 493),
+            ("493 arrays nested in a field, the innermost empty", arrays(492, []), 494),
+            ("491 arrays nested in a field, the innermost holding 0", arrays(490, [0]), 493),
+            ("492 arrays nested in a field, the innermost holding 0", arrays(491, [0]), 494),
+            ("492 maps {0: ...} nested in a field, the innermost empty", maps(491), 493),
+            ("493 maps {0: ...} nested in a field, the innermost empty", maps(492), 494),
+            ("a map in a field whose one key is 491 nested arrays, the innermost empty", {tuples(490): 0}, 493),
+            ("a map in a field whose one key is 492 nested arrays, the innermost empty", {tuples(491): 0}, 494),
+            ("600 arrays nested in a field, the innermost empty", arrays(599, []), 601),
+        )):
+            with I.step(f"nesting/{i}", now=T0 + 100 + i):
+                m = LXMessage(bob_out, alice_in, "", "", {0x77: value}, desired_method=LXMessage.DIRECT)
+                m.pack()
+            nesting.append({"what": label, "deepest": deepest, "refused": deepest > nesting_limit,
+                            "packed": h(m.packed)})
+    finally:
+        sys.setrecursionlimit(recursion)
+    v["payload_nesting"] = {
+        "pins": "2 payloads refused whole: depth", "limit": nesting_limit,
+        "counting": ("the payload at depth 0; its elements, the fields map among them, at 1; a field's key "
+                     "and value at 2; anything in an array or a map, keys too, one deeper than it"),
+        "cases": nesting,
+    }
+
     # 4.1 whether a stock sender compresses for a recipient: its own decision,
     # made from the app data it remembers of the recipient's last announce
     cases = []
@@ -438,6 +491,48 @@ def stamp_ok(wb, stamp, cost):
     return int.from_bytes(sha256(wb + stamp), "big") <= (1 << (256 - cost))
 
 
+def deepest(b):
+    """The depth of the deepest value in the msgpack value b: b at 0, and
+    anything in an array or a map (a key too) one deeper than it."""
+    sizes = {0xC4: 1, 0xC5: 2, 0xC6: 4, 0xD9: 1, 0xDA: 2, 0xDB: 4}
+    fixed_len = {0xC0: 0, 0xC2: 0, 0xC3: 0, 0xCA: 4, 0xCB: 8, 0xCC: 1, 0xCD: 2, 0xCE: 4, 0xCF: 8,
+                 0xD0: 1, 0xD1: 2, 0xD2: 4, 0xD3: 8}
+    left, pos, most = [], 0, 0
+    while True:
+        most = max(most, len(left))
+        t, n = b[pos], 0
+        if t <= 0x7F or t >= 0xE0:
+            pos += 1
+        elif t <= 0x8F:
+            n, pos = 2 * (t & 0x0F), pos + 1
+        elif t <= 0x9F:
+            n, pos = t & 0x0F, pos + 1
+        elif t <= 0xBF:
+            pos += 1 + (t & 0x1F)
+        elif t in fixed_len:
+            pos += 1 + fixed_len[t]
+        elif t in sizes:
+            k = sizes[t]
+            pos += 1 + k + int.from_bytes(b[pos + 1:pos + 1 + k], "big")
+        elif t in (0xDC, 0xDD, 0xDE, 0xDF):
+            k = 2 if t in (0xDC, 0xDE) else 4
+            n = int.from_bytes(b[pos + 1:pos + 1 + k], "big") * (2 if t >= 0xDE else 1)
+            pos += 1 + k
+        else:
+            raise AssertionError(f"deepest: no reading of {t:02x} here")
+        if n:
+            left.append(n)
+            continue
+        while left:
+            left[-1] -= 1
+            if left[-1]:
+                break
+            left.pop()
+        if not left:
+            assert pos == len(b)
+            return most
+
+
 def check(v):
     ids = {}
     for name in ("alice", "bob", "node"):
@@ -460,6 +555,15 @@ def check(v):
         assert name == ex["stock_reads"]["display_name"], "4.1 the name"
         assert data[1] == ex["stock_reads"]["stamp_cost"], "4.1 the stamp cost"
         assert (0x00 in data[2]) == ex["stock_reads"]["compression"], "4.1 compression support"
+    n = v["payload_nesting"]
+    assert n["limit"] == 493
+    for c in n["cases"]:
+        packed = bytes.fromhex(c["packed"])
+        assert packed[:16] == bob_dest and packed[16:32] == alice_dest
+        hashed = packed[:32] + packed[96:]
+        assert ed25519.Ed25519PublicKey.from_public_bytes(ids["alice"][1][32:]).verify(packed[32:96], hashed + sha256(hashed)) is None
+        assert deepest(packed[96:]) == c["deepest"], "2 the depth, counted from the bytes"
+        assert c["refused"] == (c["deepest"] > n["limit"]), "2 refused past depth 493"
     for c in v["sender_compression"]["cases"]:
         b = bytes.fromhex(c["app_data"]) if c["app_data"] else b""
         says_no = False

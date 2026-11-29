@@ -83,17 +83,45 @@ R§2.5 says the same for Reticulum's own msgpack.
 
 - A str whose bytes are not valid UTF-8 is read as the empty string, and the
   rest as written (R§2.5).
-- A payload is refused whole in any of these cases:
-  - a map in it repeats a key;
-  - a map has a map as a key, or an array that holds a map;
-  - it nests deeper than 493 levels.
+- A payload is refused whole in any of these cases, in any map or array at
+  any depth:
+  - a map repeats a key (keys compared as below);
+  - a map has a map as a key, or an array that holds a map at any depth;
+  - a value is nested deeper than 493 (depth counted as below).
 
-  Keys are compared as stock LXMF compares them: 1, 1.0 and true are one
-  key, and a str is never equal to a bin. Stock LXMF cannot read such a
-  payload and drops the message, so taking it would show the web client a
-  message the other clients never see (James, 2026-10-11; RFed SPEC §17.14).
-  Pinned by `repeated_keys.test.mjs`, and by the refused, key-equality and
-  nesting vectors of `distro_group_sync_vectors.json`.
+  Stock LXMF cannot read such a payload and drops the message, so taking it
+  would show the web client a message the other clients never see (James,
+  2026-10-11; RFed SPEC §17.14). Pinned by `repeated_keys.test.mjs`.
+
+  **When two keys are one.** Two keys of a map are one key when stock LXMF
+  takes them as equal:
+  - numbers and booleans of one value, whatever their encoding: 1 as a
+    fixint or as `cc 01`, 1.0 as float32 or float64, and true are one key;
+    so are 0, −0.0 and false. Values are compared exactly: 2^64 − 1 is not
+    the float 2^64. NaN equals no key, not even NaN;
+  - str of the same code points, compared as written and never normalised;
+    bin of the same bytes. A str never equals a bin;
+  - nil and nil;
+  - ext of the same type and data, whatever its encoding. A timestamp (ext
+    type −1) is compared by the instant it names, to the microsecond.
+
+  An array key is never compared with another key, so a repeated array key
+  that holds no map is no repeat.
+
+  **Depth.** The payload itself is at depth 0. Its elements, the fields map
+  among them, are at depth 1, and a field's key and value at depth 2.
+  Anything in an array or a map, keys included, is one deeper than the array
+  or map that holds it. Every value counts, a scalar as much as an array or a
+  map, and any value deeper than 493 refuses the payload. So a field can hold
+  492 nested arrays or maps when the innermost is empty, or 491 when the
+  innermost holds anything. 493 is where stock LXMF 1.1.1 (on CPython 3.13,
+  with its recursion limit of 1000) stops reading a propagated message on its
+  delivery path. LXMF-rust's `tests/delivery_nesting_probe.py` measured it
+  end to end, and the web client and the phones use that one limit on every
+  path.
+
+  *Vector: `payload_nesting`* (nine messages at and past the limit, with
+  their depth and whether each is refused).
 
 ## 3. Addresses
 
@@ -601,6 +629,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 
 | Vector | Pins |
 |---|---|
+| `payload_nesting` | §2 |
 | `identity_alice`, `identity_bob`, `identity_node`, `addresses` | §3 |
 | `delivery_announce_data`, `sender_compression` | §4.1 |
 | `propagation_announce_data` | §4.2 |
