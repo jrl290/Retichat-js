@@ -53,6 +53,11 @@ as the user's second device:
 - a stock peer's propagated message to B's own address pushed live over the
   RFed link and kept (`lib/lxmf` answerPush).
 
+After S1 (our helpers from `lib/message_fields.js`), attachments each way
+with the stock peer: the web client's file and GIF reached it in fields 0x05
+and 0x06 (`"gif"`), proved; the peer's file and WebP image were filed here as
+"peer-notes.txt" (0x05) and "webp" (0x06), as before the switch.
+
 Seen on the way, not changed (as before the switch): a Distro message a
 device drops (a Channel sync whose name the join form refuses) is answered
 `[false]`, so the node keeps it queued. It came back once, in the
