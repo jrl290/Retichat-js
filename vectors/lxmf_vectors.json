@@ -206,6 +206,25 @@
    "workblock_rounds": 3000,
    "workblock_sha256": "b1f7187f587a271a1d562bb83146f0b25a1141576931813211f90f1483156ffa"
   },
+  "message_stamped_goes_direct": {
+   "pins": "8.4 the stamp counts in the content size",
+   "from": "identity_alice",
+   "to": "identity_bob",
+   "timestamp": 1790000075.25,
+   "title": "",
+   "content": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+   "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6287213e0734f8c5e235837b4cbc85459bfe05136a125817aca9efd1aea36cda9f339f7bcb318c5a8e50ef962105aff3dcbb83648b46217b64052169f2a7f9e790f95cb41daac4ef2d00000c400c5010e7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a80c42065ffa4d27576c5e129800a96e0d8dea964e9c92b42f9f687787c127af65a5473",
+   "hash": "3b446954fa007d4aad35f39422ab241f36fd5f603274ae5dd49bd06023b59f26",
+   "signature": "7213e0734f8c5e235837b4cbc85459bfe05136a125817aca9efd1aea36cda9f339f7bcb318c5a8e50ef962105aff3dcbb83648b46217b64052169f2a7f9e790f",
+   "method": "direct",
+   "representation": "packet",
+   "desired_method": "opportunistic",
+   "content_size_without_stamp": 270,
+   "stamp": "65ffa4d27576c5e129800a96e0d8dea964e9c92b42f9f687787c127af65a5473",
+   "stamp_cost": 8,
+   "workblock_rounds": 3000,
+   "workblock_sha256": "8cd444e4ba275793ea009c1bffee3262f66195d90c4b73f5b31bba04f45505a2"
+  },
   "message_ticket_stamped": {
    "pins": "8.2 a ticket as a stamp",
    "from": "identity_alice",

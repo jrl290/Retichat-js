@@ -323,6 +323,18 @@ def build(work):
                                  stamp_value=LXStamper.stamp_value(workblock, m.stamp),
                                  workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS,
                                  workblock_sha256=h(hashlib.sha256(workblock).digest()))
+    # 8.4 the stamp counts in the content size: 270 bytes of content would go
+    # opportunistically, but with a 32-byte stamp the content size is 304, so
+    # stock LXMF sends the message directly.
+    m = message("stamped-goes-direct", "z" * 270, T0 + 75, method=LXMessage.OPPORTUNISTIC, stamp_cost=STAMP_COST)
+    assert m.method == LXMessage.DIRECT and m.representation == LXMessage.PACKET
+    workblock = LXStamper.stamp_workblock(m.message_id)
+    assert LXStamper.stamp_valid(m.stamp, STAMP_COST, workblock)
+    v["message_stamped_goes_direct"] = entry(
+        m, "8.4 the stamp counts in the content size", desired_method="opportunistic",
+        content_size_without_stamp=270, stamp=h(m.stamp), stamp_cost=STAMP_COST,
+        workblock_rounds=LXStamper.WORKBLOCK_EXPAND_ROUNDS,
+        workblock_sha256=h(hashlib.sha256(workblock).digest()))
     m = message("ticket-stamped", "Stamped with a ticket", T0 + 80, ticket=ticket)
     v["message_ticket_stamped"] = entry(m, "8.2 a ticket as a stamp", ticket=h(ticket), stamp=h(m.stamp))
 
@@ -710,7 +722,7 @@ def check(v):
     pn = unpack(bytes.fromhex(v["propagation_announce_data"]["app_data"]))
     assert len(pn) == 7 and pn[2] is True and pn[5][0] == v["propagation_announce_data"]["stock_reads"]["stamp_cost"]
 
-    for key in ("message_opportunistic", "message_opportunistic_largest", "message_direct_packet", "message_direct_resource", "message_with_fields",
+    for key in ("message_opportunistic", "message_opportunistic_largest", "message_stamped_goes_direct", "message_direct_packet", "message_direct_resource", "message_with_fields",
                 "message_reaction", "message_with_ticket", "message_stamped", "message_ticket_stamped",
                 "message_propagated"):
         e = v[key]
@@ -735,7 +747,7 @@ def check(v):
         if len(els) == 5:
             stamp = unpack(els[4])
             assert stamp.hex() == e["stamp"]
-            if key == "message_stamped":
+            if "stamp_cost" in e:
                 wb = workblock(bytes.fromhex(e["hash"]), e["workblock_rounds"])
                 assert sha256(wb).hex() == e["workblock_sha256"] and stamp_ok(wb, stamp, e["stamp_cost"]), "8.1 the stamp"
             else:
@@ -745,6 +757,11 @@ def check(v):
     raw = bytes.fromhex(e["packet"])
     assert raw[0] == 0x00 and raw[2:18] == bob_dest and raw[18] == 0x00
     assert open_to(ids["bob"][0], ids["bob"][2], raw[19:]) == bytes.fromhex(e["packed"])[16:], "6.1 the packet carries the message less its destination"
+
+    e = v["message_stamped_goes_direct"]
+    payload = bytes.fromhex(e["packed"])[96:]
+    assert len(payload) - 16 == e["content_size_without_stamp"] + 34 > 295, "8.4 a 32-byte stamp adds 34 bytes"
+    assert e["method"] == "direct" and e["representation"] == "packet", "8.4 the method is chosen with the stamp counted"
 
     e = v["message_opportunistic_largest"]
     raw, packed = bytes.fromhex(e["packet"]), bytes.fromhex(e["packed"])

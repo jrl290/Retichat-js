@@ -28,7 +28,8 @@ hold messages for it while it is away. It is never a propagation node itself.
 - sending opportunistically, directly over a link, and through a propagation
   node, and receiving each of those;
 - the propagation node's `/get`, and propagation stamps;
-- tickets, which it remembers;
+- message stamps, for recipients who ask them, and tickets, which it
+  remembers and stamps with;
 - the announce data of delivery addresses and of propagation nodes;
 - the fields it reads and writes.
 
@@ -36,8 +37,7 @@ hold messages for it while it is away. It is never a propagation node itself.
 - being a propagation node, or a node's peer (offers, syncing, peering
   keys);
 - paper messages;
-- stamps on the messages it sends: it makes none (§8.1), and asks none of
-  others;
+- asking stamps of others: it asks none (§4.1), and gives no tickets;
 - compression: it announces none (§4.1);
 - telemetry, commands, threads, icons and the other fields it does not use;
 - group destinations.
@@ -466,7 +466,8 @@ the stamp and the upload).
 | up to 319 bytes | directly, as a link packet |
 | larger | directly, as a Resource |
 
-A propagated copy follows as §6.3 says. Stock LXMF sends directly unless the
+The content size counts the message's stamp, if it has one (§8.4). A
+propagated copy follows as §6.3 says. Stock LXMF sends directly unless the
 application asks for opportunistic delivery, and when the content is over
 295 bytes it sends directly even then.
 
@@ -618,10 +619,10 @@ payload as its fifth element (§5.1), and is in neither the hash nor the
 signature (§5.2). "At least `cost` leading zero bits" is the same rule, except
 for the one number 2^(256 − cost) itself.
 
-The web client makes no message stamps, and asks for none. A recipient whose
-announce asks a cost, and which enforces it, drops the web client's messages.
-A stock recipient does so after it has proved the packet, and stock LXMF does
-not enforce stamps unless it is set to.
+The web client asks for none (§4.1), and makes them as §8.4 says. A
+recipient that asks a cost and enforces it drops a message without a good
+stamp. A stock recipient does so after it has proved the packet, and stock
+LXMF enforces stamps only when it is set to.
 
 *Vector: `message_stamped`* (cost 8; the workblock's SHA-256 is given).
 
@@ -637,7 +638,8 @@ Stock LXMF gives tickets that last 21 days.
 The web client **remembers** the ticket of a validated message (§5.4) that the
 filter keeps, when the ticket has that form and has not expired. It keeps one
 per source, the newest in place of the one before, across reloads until it
-expires. It makes no ticket stamps yet. Pinned by `lxmf_tickets.test.mjs`.
+expires. It stamps its messages to that source with the ticket (§8.4).
+Pinned by `lxmf_tickets.test.mjs`.
 
 The web client also puts something else in field `0c`: see §9.
 
@@ -662,6 +664,49 @@ Stock LXMF clients stamp at the full announced cost. Pinned by
 `propagation_stamp_cost.test.mjs`.
 
 *Vector: `message_propagated`* (cost 8, its stamp and the stamp's value).
+
+### 8.4 Making a stamp for a recipient
+
+**Our rule** (James, 2026-11-29): the web client makes message stamps as
+stock LXMF 1.1.1 makes them.
+
+- **The cost.** The cost is element 1 of the recipient's latest delivery
+  announce (§4.1), path answers included. Each announce replaces what the
+  one before said, a nil included. The cost is kept across reloads, and
+  forgotten 45 days after the announce that told it. A cost of 1 to 254 asks
+  for a stamp. Nil, or no announce known, asks none. (Stock LXMF announces
+  only 1 to 254, and the web client takes anything else, from another
+  client, as no cost.) A message takes the cost known when it is sent; a
+  later announce does not change it.
+- **A ticket first.** The web client may hold an unexpired ticket from the
+  recipient (§8.2). Then it stamps the message with the ticket: the first 16
+  bytes of the SHA-256 of the ticket then the message hash. That takes no
+  work, and is used whatever the cost, also when the recipient asks none.
+- **Otherwise, the work.** With a cost asked and no ticket, the web client
+  finds a stamp worth at least the cost (§8.1), over the workblock of the
+  message hash, 3,000 rounds.
+- **Its place.** The stamp is the payload's fifth element (§5.1), and is in
+  neither the hash nor the signature (§5.2), so the message hash is known
+  before the work starts. The packed message includes it, and so does the
+  content size (§5.3): a 32-byte stamp adds 34 bytes, a ticket stamp 18. So
+  the method (§6.4) is chosen with the stamp counted. A message that would
+  have gone opportunistically may go directly once stamped. The propagated
+  copy (§6.3) carries the same stamp.
+- **Waiting for it.** The message is not sent until its stamp is ready. Its
+  send, with the waits of §6.3, starts then. Stamps that take work are made
+  one at a time, in the order the messages were sent; a ticket stamp is made
+  at once.
+- **No highest cost.** As stock LXMF does, the web client works on a stamp
+  until it finds one, whatever the cost. Only cancelling the message stops
+  the work, and the message is then not sent. Each point of cost doubles the
+  work.
+- **No tickets given.** The web client asks no stamp of anyone, and field
+  `0c` of its messages carries its delivery-notification ticket (§9), so it
+  gives no LXMF tickets.
+
+*Vectors: `message_stamped` (a stamp of cost 8), `message_ticket_stamped` (a
+ticket stamp, with no cost asked), `message_stamped_goes_direct` (270 bytes
+of content, which the stamp takes past the opportunistic limit).*
 
 ## 9. Fields
 
@@ -711,6 +756,7 @@ delivery-notification ticket), `message_reaction`.*
 | the transient ids of the propagated messages taken (§7.5) | the newest 2,000, across reloads |
 | the tickets remembered (§8.2) | one per source, across reloads, until each expires |
 | the propagation node's stamp cost and flexibility (§4.2) | across reloads, replaced by each announce of the node |
+| the stamp cost each recipient asks (§8.4) | across reloads, 45 days after the announce that told it |
 | the identity, its ratchets, and others' ratchets | as R§11 says |
 
 ## 11. The vectors
@@ -731,8 +777,9 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 | `message_with_fields` | §5.1, §9 |
 | `message_reaction` | §9 |
 | `message_with_ticket` | §8.2 |
-| `message_stamped` | §5.2, §8.1 |
-| `message_ticket_stamped` | §8.2 |
+| `message_stamped` | §5.2, §8.1, §8.4 |
+| `message_ticket_stamped` | §8.2, §8.4 |
+| `message_stamped_goes_direct` | §8.4 |
 | `message_propagated` | §6.3, §7.3, §8.3 |
 | `propagation_get` | §7.5 |
 
