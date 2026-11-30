@@ -120,3 +120,17 @@ else comes off. One change: app data that is not an array is stock's name
 with nothing removed or trimmed, where it was cleaned like element 0 here.
 The vector `stock_name_trimming` passes. This touches only stock's reading
 (`stockDisplayName`), which the web client does not show.
+
+**L15. A reaction that carries a ticket (§9).** *Answered (d1fab72):* a
+message whose field `40` is a map is a reaction, never a notification,
+whatever ticket it carries; a `40` that is no map is no reaction, and the
+message is tested as if it had none. lib/lxmf's `isDeliveryNotification`
+now says so, and the vector `delivery_notification_cases` (five messages
+stock LXMF made with the web client's ticket) passes.
+
+**L16. A title or content written as a str (§5.4).** *Answered (d1fab72):*
+a str title or content is read as the text it holds, as the web client
+before the switch and the phones read it; stock takes it and writes none.
+A payload whose time is not a number, whose title or content is neither bin
+nor str, or whose fields are not a map is still no message (our rule). The
+vector `payload_element_types` (nine payloads) passes.

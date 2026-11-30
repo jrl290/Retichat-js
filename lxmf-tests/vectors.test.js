@@ -17,6 +17,7 @@ import { pathHashOf } from '../lib/reticulum/requests.js';
 import { packMessage, readMessage, validityOf, Validity } from '../lib/lxmf/message.js';
 import { deliveryAppData, distroAppData, readDeliveryAppData, readPropagationAppData } from '../lib/lxmf/announce_data.js';
 import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
+import { Field, isDeliveryNotification } from '../lib/lxmf/fields.js';
 import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, stampValue, ticketStamp, workblock, digestMeetsCost } from '../lib/lxmf/stamps.js';
 import { GET_PATH, getOneRequest, isUploadRefusal, listRequest, lxmfData, openLxmfData, packUpload, purgeRequest, readGetAnswer, transientIdOf, NodeError } from '../lib/lxmf/propagation.js';
 
@@ -125,6 +126,34 @@ test('stock_name_trimming (§4.1)', () => {
   }
   assert.equal(v.cases.length, 9);
   for (const c of v.cases) assert.equal(readDeliveryAppData(unhex(c.app_data)).stockDisplayName, c.stock_reads, c.what);
+});
+
+test('payload_element_types (§5.4)', async () => {
+  const v = V.payload_element_types;
+  assert.equal(v.cases.length, 9);
+  for (const c of v.cases) {
+    const read = await readMessage(unhex(c.packed));
+    if (c.web_client === 'not a message') {
+      assert.equal(read, null, c.what);
+      continue;
+    }
+    assert.ok(read, c.what);
+    assert.equal(hex(read.hash), c.hash, `${c.what}: the hash, over the bytes as received`);
+    assert.equal(new TextDecoder().decode(read.title), c.web_client.title, `${c.what}: the title`);
+    assert.equal(new TextDecoder().decode(read.content), c.web_client.content, `${c.what}: the content`);
+  }
+});
+
+test('delivery_notification_cases (§9)', async () => {
+  const v = V.delivery_notification_cases;
+  assert.equal(v.cases.length, 5);
+  for (const c of v.cases) {
+    const read = await readMessage(unhex(c.packed));
+    assert.ok(read, c.what);
+    assert.equal(hex(read.hash), c.hash, c.what);
+    const as = isDeliveryNotification(read) ? 'notification' : read.fields.get(Field.REACTION) instanceof Map ? 'reaction' : 'message';
+    assert.equal(as, c.web_client_reads_as, c.what);
+  }
 });
 
 test('invalid_utf8_keys (§2)', () => {
