@@ -347,7 +347,9 @@ def build(work):
         _LXMRouter__delivery_callback=handed.append)
 
     def kind(x):
-        return {bytes: "bin", str: "str", type(None): "nil", int: "int", float: "float", dict: "map"}[type(x)]
+        kinds = {bytes: "bin", str: "str", type(None): "nil", bool: "bool", int: "int", float: "float",
+                 dict: "map", list: "array"}
+        return kinds.get(type(x), type(x).__name__)
 
     def getter(get):
         try:
@@ -355,23 +357,36 @@ def build(work):
         except Exception:
             return {"fails": True}
 
+    p = umsgpack.packb
     t = T0 + 210
     long_text = "Hello, this is a str of more than 32 bytes"
+
+    def shown(title, content, time=t):
+        return {"time": time, "title": title, "content": content, "fields": 0}
+
     cases = []
-    for i, (what, els, web_client) in enumerate((
-            ("a str title", [t, "Grüße", b"Hello", {}], {"title": "Grüße", "content": "Hello"}),
-            ("a str content", [t, b"", "Hello", {}], {"title": "", "content": "Hello"}),
-            ("both str, the content 32 bytes or more (d9)", [t, "Hi", long_text, {}],
-             {"title": "Hi", "content": long_text}),
-            ("a nil title", [t, None, b"Hello", {}], "not a message"),
-            ("an integer content", [t, b"", 5, {}], "not a message"),
-            ("a str time", ["now", b"", b"Hello", {}], "not a message"),
-            ("nil fields", [t, b"", b"Hello", None], "not a message"),
-            ("fields that are an array", [t, b"", b"Hello", []], "not a message"),
-            ("three elements", [t, b"", b"Hello"], "not a message"))):
-        payload = umsgpack.packb(els)
+    for i, (what, payload, web_client) in enumerate((
+            ("a str title", p([t, "Grüße", b"Hello", {}]), shown("Grüße", "Hello")),
+            ("a str content", p([t, b"", "Hello", {}]), shown("", "Hello")),
+            ("both str, the content 32 bytes or more (d9)", p([t, "Hi", long_text, {}]), shown("Hi", long_text)),
+            ("a nil title", p([t, None, b"Hello", {}]), shown("", "Hello")),
+            ("an integer content", p([t, b"", 5, {}]), shown("", "")),
+            ("a str time", p(["now", b"", b"Hello", {}]), shown("", "Hello", 0)),
+            ("nil fields", p([t, b"", b"Hello", None]), shown("", "Hello")),
+            ("fields that are an array", p([t, b"", b"Hello", []]), "not a message"),
+            ("three elements", p([t, b"", b"Hello"]), "not a message"),
+            ("an integer time", p([1764000000, b"", b"Hello", {}]), shown("", "Hello", 1764000000)),
+            ("a msgpack timestamp (ext -1) as the time",
+             b"\x94\xd6\xff" + struct.pack(">I", 1764000000) + p(b"") + p(b"Hello") + p({}), shown("", "Hello", 0)),
+            ("a byte after the payload", p([t, b"", b"Hello", {}]) + b"\xc0", shown("", "Hello")),
+            ("six elements: a stamp and one more", p([t, b"", b"Hello", {}, b"stamp", b"more"]), shown("", "Hello")),
+            ("a map of four with the keys 0 to 3", p({0: t, 1: b"", 2: b"Hello", 3: {}}), "not a message"),
+            ("not msgpack", b"\xc1", "not a message"))):
+        # The hashed part as LXMF makes it: a payload with a fifth element is
+        # hashed as its first four, packed again (5.2).
+        hashed_payload = p(umsgpack.unpackb(payload)[:4]) if 0x95 <= payload[0] <= 0x9F else payload
         with I.step(f"payload-types/{i}", now=t):
-            hashed = bob_out.hash + alice_in.hash + payload
+            hashed = bob_out.hash + alice_in.hash + hashed_payload
             message_hash = RNS.Identity.full_hash(hashed)
             packed = hashed[:32] + alice.sign(hashed + message_hash) + payload
             handed.clear()
@@ -390,13 +405,15 @@ def build(work):
         e["web_client"] = web_client
         cases.append(e)
     v["payload_element_types"] = {
-        "pins": "5.4 reading a message: a str title or content, and what stock LXMF checks",
-        "how": ("Each payload is packed by RNS's umsgpack and signed by Alice as LXMF signs a message, since "
-                "LXMF itself always writes a bin for the title and the content. Each is then given to LXMF's "
-                "own delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what "
-                "LXMF did: whether it handed the message on, the kinds it kept for elements 0 to 2 and the "
-                "fields, and what its title_as_string and content_as_string gave. 'web_client' is the reading "
-                "of LXMF_BEHAVIOUR.md 5.4."),
+        "pins": "5.4 reading a message: the payloads stock LXMF takes, and how the web client reads them",
+        "how": ("Each payload is packed by RNS's umsgpack, or written byte by byte where umsgpack would not "
+                "write it so, and signed by Alice as LXMF signs a message, since LXMF itself only writes a "
+                "float64 time and a bin title and content. Each is then given to LXMF's own delivery code "
+                "(LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what LXMF did: whether "
+                "it handed the message on, the kinds it kept for elements 0 to 2 and the fields, and what its "
+                "title_as_string and content_as_string gave. 'web_client' is the reading of "
+                "LXMF_BEHAVIOUR.md 5.4: the time, the title and the content, and the number of fields, or "
+                "'not a message'."),
         "cases": cases}
 
     m = message("stamped", "A stamped message", T0 + 70, stamp_cost=STAMP_COST)
@@ -783,17 +800,25 @@ def web_client_name(raw, address):
 
 def web_client_payload(payload):
     """A payload as LXMF_BEHAVIOUR.md §5.4 says the web client reads it: its
-    title and content as text, or "not a message"."""
-    els = unpack(payload)
+    time, title, content and number of fields, or "not a message"."""
+    up = msgpack.Unpacker(raw=False, ext_hook=lambda code, data: ("ext", code, data))
+    up.feed(payload)
+    try:
+        els = up.unpack()   # one value; the bytes after it are not read
+    except Exception:
+        return "not a message"
     if not isinstance(els, list) or len(els) < 4:
         return "not a message"
     t, title, content, fields = els[:4]
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or not isinstance(fields, dict):
+    fields = {} if fields is None else fields
+    if not isinstance(fields, dict):
         return "not a message"
-    if not all(isinstance(x, (bytes, str)) for x in (title, content)):
-        return "not a message"
-    text = lambda x: x.decode("utf-8") if isinstance(x, bytes) else x
-    return {"title": text(title), "content": text(content)}
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or (isinstance(t, int) and t > 2**63 - 1):
+        t = 0
+
+    def text(x):
+        return x.decode("utf-8") if isinstance(x, bytes) else x if isinstance(x, str) else ""
+    return {"time": t, "title": text(title), "content": text(content), "fields": len(fields)}
 
 
 def web_client_kind(payload):
@@ -952,10 +977,14 @@ def check(v):
     def as_received(e):
         packed = bytes.fromhex(e["packed"])
         assert packed[:16] == bob_dest and packed[16:32] == alice_dest, "5 the destination, then the source"
-        hashed = packed[:32] + packed[96:]
+        payload = packed[96:]
+        if 0x95 <= payload[0] <= 0x9F:
+            hashed = packed[:32] + bytes([0x94]) + b"".join(elements(payload)[:4])
+        else:
+            hashed = packed[:32] + payload
         assert sha256(hashed).hex() == e["hash"], "5.2 the hash, of the payload as received"
         assert alice_key.verify(packed[32:96], hashed + sha256(hashed)) is None, "5.2 the signature"
-        return packed[96:]
+        return payload
 
     for e in v["delivery_notification_cases"]["cases"]:
         assert web_client_kind(as_received(e)) == e["web_client_reads_as"], f"9 {e['what']}"
@@ -964,8 +993,13 @@ def check(v):
 
     c = v["payload_element_types"]["cases"]
     for e in c:
-        assert web_client_payload(as_received(e)) == e["web_client"], f"5.4 {e['what']}"
-    assert [e["stock"]["hands_on"] for e in c] == [True] * 7 + [False] * 2, "5.4 stock checks element 3 alone"
+        payload = as_received(e)
+        assert web_client_payload(payload) == e["web_client"], f"5.4 {e['what']}"
+        a_map = 0x80 <= payload[0] <= 0x8F
+        assert (e["web_client"] != "not a message") == (e["stock"]["hands_on"] and not a_map), \
+            f"5.4 the web client takes what stock takes, but a map: {e['what']}"
+    assert any(e["stock"]["hands_on"] for e in c if 0x80 <= bytes.fromhex(e["packed"])[96] <= 0x8F), \
+        "5.4 stock takes a map of four"
     assert c[0]["stock"]["keeps"][1] == "str" and c[0]["stock"]["title_as_string"] == {"fails": True}, \
         "5.4 stock keeps a str title as it came"
     assert c[1]["stock"]["keeps"][2] == "str" and c[1]["stock"]["content_as_string"] == {"gives": None}, \

@@ -225,8 +225,8 @@
    ]
   },
   "payload_element_types": {
-   "pins": "5.4 reading a message: a str title or content, and what stock LXMF checks",
-   "how": "Each payload is packed by RNS's umsgpack and signed by Alice as LXMF signs a message, since LXMF itself always writes a bin for the title and the content. Each is then given to LXMF's own delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what LXMF did: whether it handed the message on, the kinds it kept for elements 0 to 2 and the fields, and what its title_as_string and content_as_string gave. 'web_client' is the reading of LXMF_BEHAVIOUR.md 5.4.",
+   "pins": "5.4 reading a message: the payloads stock LXMF takes, and how the web client reads them",
+   "how": "Each payload is packed by RNS's umsgpack, or written byte by byte where umsgpack would not write it so, and signed by Alice as LXMF signs a message, since LXMF itself only writes a float64 time and a bin title and content. Each is then given to LXMF's own delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what LXMF did: whether it handed the message on, the kinds it kept for elements 0 to 2 and the fields, and what its title_as_string and content_as_string gave. 'web_client' is the reading of LXMF_BEHAVIOUR.md 5.4: the time, the title and the content, and the number of fields, or 'not a message'.",
    "cases": [
     {
      "what": "a str title",
@@ -248,8 +248,10 @@
       }
      },
      "web_client": {
+      "time": 1790000210.25,
       "title": "Grüße",
-      "content": "Hello"
+      "content": "Hello",
+      "fields": 0
      }
     },
     {
@@ -272,8 +274,10 @@
       }
      },
      "web_client": {
+      "time": 1790000210.25,
       "title": "",
-      "content": "Hello"
+      "content": "Hello",
+      "fields": 0
      }
     },
     {
@@ -296,8 +300,10 @@
       }
      },
      "web_client": {
+      "time": 1790000210.25,
       "title": "Hi",
-      "content": "Hello, this is a str of more than 32 bytes"
+      "content": "Hello, this is a str of more than 32 bytes",
+      "fields": 0
      }
     },
     {
@@ -319,7 +325,12 @@
        "gives": "Hello"
       }
      },
-     "web_client": "not a message"
+     "web_client": {
+      "time": 1790000210.25,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
     },
     {
      "what": "an integer content",
@@ -340,7 +351,12 @@
        "gives": null
       }
      },
-     "web_client": "not a message"
+     "web_client": {
+      "time": 1790000210.25,
+      "title": "",
+      "content": "",
+      "fields": 0
+     }
     },
     {
      "what": "a str time",
@@ -361,7 +377,12 @@
        "gives": "Hello"
       }
      },
-     "web_client": "not a message"
+     "web_client": {
+      "time": 0,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
     },
     {
      "what": "nil fields",
@@ -382,7 +403,12 @@
        "gives": "Hello"
       }
      },
-     "web_client": "not a message"
+     "web_client": {
+      "time": 1790000210.25,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
     },
     {
      "what": "fields that are an array",
@@ -397,6 +423,140 @@
      "what": "three elements",
      "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6280be5438885b3bb6ee4d050475ebf869b8cb7b49577e247f896ef4c4028f8d8bbe6d86a16363618b0fa0828cfd45350a47ccbe284fd55fe3490d287b39370470093cb41daac4f14900000c400c40548656c6c6f",
      "hash": "b01936e7819a5e5e1068abd39926cdb86eab9bf55f5717b3cf0000f6140f8e6f",
+     "stock": {
+      "hands_on": false
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "an integer time",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62862e03f9fae0ed44cab9d44e34fcc9611711245b93723a71d8a2bbf8c7f0988945b24d64c6b8d79d73ff89100681bc80df6c6c42069d33e5eeb33894acc08500b94ce69248100c400c40548656c6c6f80",
+     "hash": "f897af3c97eefd21969713a494071d581970b3d347deab9d4c82f1dab6690d25",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "int",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": {
+      "time": 1764000000,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
+    },
+    {
+     "what": "a msgpack timestamp (ext -1) as the time",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628319fcb67ddfc3f41d8902ef7221ca8fe08e6a93c85f7a6105b26bb14bc714d0a246b8051c3ed73212534e8aa681c174282da48807e07f7408e27622a91c7920a94d6ff69248100c400c40548656c6c6f80",
+     "hash": "d434c9515b9c2b7b5989d9e62359d284658519f3c3ad15cf4e42c05ebe9b1230",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "datetime",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": {
+      "time": 0,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
+    },
+    {
+     "what": "a byte after the payload",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628abefd739251e3798a80b4b08283ffdffca15859d83ce7e6cbdcca9200ed0f6879439c6e59927d1aeb3f4810ec04f4897c4b47125cf89e208bdcc1451f903070194cb41daac4f14900000c400c40548656c6c6f80c0",
+     "hash": "ac5db707a674748f3f0fa31a63e7e551d1f5eca36896f2f79710990aa1edd8cd",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": {
+      "time": 1790000210.25,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
+    },
+    {
+     "what": "six elements: a stamp and one more",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628e0c21248120d315fa38931c883334db28696d4eb2e640b2f299b3b81a7b19adfcc0d1f4cbc3105f95803af9e047a56bfdc9b46168193ba8c5d1f32c996b5f90296cb41daac4f14900000c400c40548656c6c6f80c4057374616d70c4046d6f7265",
+     "hash": "c1d3f7d8d22747a3b4d3aadeebb2e6eff05989c8873a1d55eebca9f1af5c7b86",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": {
+      "time": 1790000210.25,
+      "title": "",
+      "content": "Hello",
+      "fields": 0
+     }
+    },
+    {
+     "what": "a map of four with the keys 0 to 3",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628d128aa760080beb799b56137e2b054ab568f964a1ba0b1cadb3b186aa7e40afb85a29d01c1c314ae659d2b860903b7b1260a351c41de5c643cadb2c71562b4038400cb41daac4f1490000001c40002c40548656c6c6f0380",
+     "hash": "27e9d269da6345c96063b4784e7dae03b0ffc4e09ef53ca2c344a894f0338d12",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "not msgpack",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6284a07b333497fd123055970284398a163b477d41ce78a6c71392922586c9be4aa987ae0f9e2bec4745eb59d74acd4c39044efef06b534064205606be6f0880702c1",
+     "hash": "7438748b013d673cc93a253a19cdd87a1eba561ad1a3e8102b64856a226de2fa",
      "stock": {
       "hands_on": false
      },

@@ -360,26 +360,36 @@ LXMF sends such packets, so the web client takes them, and sends them itself
 ### 5.4 Reading a message
 
 A packed message is read as the destination hash, the source hash, the
-signature, then the payload. The payload must be a msgpack array whose
-elements 0 to 3 are a number, the title, the content and a map. The title and
-the content are each a bin or a str. A bin is read as UTF-8 (§5.1). A str is
-read as the text it holds, the same text the bin of its UTF-8 gives; one that
-is not UTF-8 reads as empty, as §2 says. Anything else is not a message.
+signature, then the payload. The web client takes the payloads stock LXMF
+takes and refuses those it refuses (2026-11-29), with two exceptions: a map
+(below), and a str that is not UTF-8 (§2).
 
-**A str title or content** (2026-11-29). Stock LXMF never writes one: given a
-str for either, it writes the str's UTF-8 as a bin. But it takes one. Its
-reader keeps elements 0 to 2 as they came, whatever they are, and checks only
-element 3, which must be a map, or nil for no fields. So stock hands such a
-message on, its signature checked over the bytes as received, with the str
-still a str. Stock's own text getters do not read it: `title_as_string` fails
-on a str, and `content_as_string` gives nothing. The phones (LXMF-rust) read a
-str there as its text, as the web client's earlier LXMF code did.
+- The payload is one msgpack value, an array of at least four elements. Bytes
+  after that value are not read, but they are still part of the payload as
+  received (§5.2). A payload that is not msgpack, or that §2 refuses whole,
+  is not a message.
+- Element 3, the fields, is a map, or nil for no fields. Anything else there
+  makes the payload no message.
+- A fifth element is the stamp (§8.1). Any elements after it are not read.
+- Elements 0 to 2 may hold anything, and stock keeps them as they came. Stock
+  itself writes only a float64 time and a bin title and content: given a str,
+  it writes the str's UTF-8 as a bin. Its own text getters read only a bin:
+  `title_as_string` fails on anything else, and `content_as_string` gives
+  nothing. Beyond that stock has no rule, so the web client reads these
+  elements as LXMF-rust reads them, and a message reads the same on the web
+  as on the phones:
+  - the time: a float or an integer is that number. Anything else reads as
+    0, and so does an integer above 2^63 − 1. The phones store and show such
+    a message at that time, 1 January 1970;
+  - the title and the content: a bin is read as UTF-8 (§5.1), and a str as
+    the text it holds (one that is not UTF-8 reads as empty, as §2 says).
+    Anything else reads as empty.
 
-**Our rule:** a payload whose element 0 is not a number, whose element 1 or 2
-is neither a bin nor a str, or whose element 3 is not a map is not a message.
-Stock takes all of these, and a nil element 3 is no fields to it.
+**Our rule: a map is no payload.** Stock also takes a map of four whose keys
+are 0 to 3, since it reads the elements by those numbers. Stock never writes
+one, and LXMF-rust refuses one, so the web client refuses it.
 
-*Vector: `payload_element_types`* (nine payloads, with what stock LXMF did
+*Vector: `payload_element_types`* (fifteen payloads, with what stock LXMF did
 with each and the web client's reading).
 
 The signature is checked with the source address's identity, known from its
