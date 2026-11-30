@@ -159,7 +159,7 @@ test('stamps that take work are made one at a time, in the order the messages we
   assert.ok(sends.every((o) => o.state === 'delivered'));
 });
 
-test('no highest cost: the work goes on until the send is cancelled, then it stops, and the message is not sent (§8.4)', async () => {
+test('with no highest cost set, the work goes on until the send is cancelled, then it stops, and the message is not sent (§8.4)', async () => {
   const { medium, a, b } = await pair();
   const got = messagesOf(b.client);
   await bobAsks(medium, b, 40);
@@ -181,6 +181,72 @@ test('no highest cost: the work goes on until the send is cancelled, then it sto
   const next = a.client.send(await a.client.compose({ to: b.client.address, content: 'cheaper', notify: false }), { method: 'opportunistic' });
   await medium.advance(3);
   assert.equal(next.state, 'delivered');
+});
+
+test('a stamp of work above the highest cost is not made: the send fails at once and nothing goes; a send may allow more; a ticket needs no work (the max stamp setting)', async () => {
+  const { medium, a, b } = await pair({ alice: { maxStampCost: 10 } });
+  const got = messagesOf(b.client);
+  await bobAsks(medium, b, 12);
+  const message = await a.client.compose({ to: b.client.address, content: 'dearer than the setting', notify: false });
+  const refused = a.client.send(message, { method: 'opportunistic' });
+  await assert.rejects(refused.ready, { code: 'stamp-cost' });
+  assert.equal(refused.state, 'failed');
+  assert.equal(refused.stampCostAsked, 12);
+  assert.equal(a.client.stamps.pending, 0, 'no work was started');
+  await medium.advance(2);
+  assert.equal(got.length, 0, 'nothing went');
+  const allowed = a.client.send(message, { method: 'opportunistic', maxStampCost: 12 });
+  assert.equal(allowed.state, 'stamping', 'the user allowed this one');
+  await allowed.ready;
+  await medium.advance(3);
+  assert.equal(allowed.state, 'delivered');
+  assert.equal(got.length, 1);
+  // A ticket stamp takes no work, so the setting does not stop it.
+  const ticket = new Uint8Array(16).fill(5);
+  b.client.send(await b.client.compose({ to: a.client.address, content: 'a ticket', fields: new Map([[Field.TICKET, [Math.floor(medium.clock.now()) + 86400, ticket]]]), notify: false }), { method: 'opportunistic' });
+  await medium.advance(1);
+  const withTicket = a.client.send(await a.client.compose({ to: b.client.address, content: 'with the ticket', notify: false }), { method: 'opportunistic' });
+  await withTicket.ready;
+  assert.equal(withTicket.message.stamp.length, 16);
+  await medium.advance(2);
+  assert.equal(withTicket.state, 'delivered');
+});
+
+test('a stamp of work tells its progress: when its work starts, then its tries against the 2^cost expected; the next one waits its turn (the indicator)', async () => {
+  const { medium, a, b } = await pair();
+  await bobAsks(medium, b, 19);
+  const [m1, m2] = [await a.client.compose({ to: b.client.address, content: 'first', notify: false }), await a.client.compose({ to: b.client.address, content: 'second', notify: false })];
+  const first = a.client.send(m1, { method: 'opportunistic' });
+  const second = a.client.send(m2, { method: 'opportunistic' });
+  assert.deepEqual([first.stampProgress?.tries, first.stampProgress?.expected, first.stampProgress?.cost], [0, 2 ** 19, 19], 'its work started');
+  assert.equal(second.stampProgress, null, 'the second waits its turn');
+  const reports = [];
+  first.on('stamp-progress', (p) => reports.push(p.tries));
+  const secondStarted = new Promise((resolve) => second.once('stamp-progress', resolve));
+  await first.ready;
+  assert.equal(first.stampProgress, null, 'done');
+  assert.ok(reports.every((n, i) => i === 0 || n >= reports[i - 1]), 'the tries only grow');
+  assert.equal((await secondStarted).tries, 0, "the second's work starts once the first's is done");
+  await second.ready;
+  await medium.advance(3);
+  assert.ok(first.state === 'delivered' && second.state === 'delivered');
+});
+
+test('the speed of stamps here is measured once, and gives the average time for a cost (the estimate)', async () => {
+  const page = new StampMaker({ worker: () => null });
+  const measured = await page.measure({ ms: 100 });
+  assert.ok(measured.triesPerSecond > 1000 && measured.workblockSeconds > 0);
+  assert.equal(await page.measure(), measured, 'measured once');
+  const at20 = await page.estimateSeconds(20);
+  assert.ok(Math.abs(at20 - (2 ** 20 / measured.triesPerSecond + measured.workblockSeconds)) < 1e-9);
+  assert.ok((await page.estimateSeconds(21)) - measured.workblockSeconds > 1.99 * (at20 - measured.workblockSeconds), 'each step of cost doubles the work');
+  // In a worker of its own, which ends after it.
+  const made = [];
+  const inWorker = new StampMaker({ worker: () => { const w = new FakeWorker(); made.push(w); return w; } });
+  const there = await inWorker.measure({ ms: 50 });
+  assert.ok(there.triesPerSecond > 1000);
+  assert.equal(made.length, 1);
+  assert.equal(made[0].terminated, true);
 });
 
 test('cancelling the stamp being made starts the next one in line, which then goes (§8.4)', async () => {
@@ -271,6 +337,10 @@ class FakeWorker extends EventTarget {
 
   postMessage(data) {
     this.jobs.push(data);
+    if (data.measure) {
+      queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('message'), { data: { id: data.id, measured: { triesPerSecond: 900000, workblockSeconds: 0.09 } } })));
+      return;
+    }
     if (this.fails) {
       queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('error'), { message: 'it did not load' })));
       return;
