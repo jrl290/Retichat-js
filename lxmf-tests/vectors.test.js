@@ -130,17 +130,21 @@ test('stock_name_trimming (§4.1)', () => {
 
 test('payload_element_types (§5.4)', async () => {
   const v = V.payload_element_types;
-  assert.equal(v.cases.length, 9);
+  assert.equal(v.cases.length, 15);
   for (const c of v.cases) {
     const read = await readMessage(unhex(c.packed));
     if (c.web_client === 'not a message') {
       assert.equal(read, null, c.what);
+      assert.equal(c.stock.hands_on && c.what !== 'a map of four with the keys 0 to 3', false, `${c.what}: stock refuses it too, but for the map (our rule)`);
       continue;
     }
     assert.ok(read, c.what);
+    assert.equal(c.stock.hands_on, true, `${c.what}: stock hands it on`);
     assert.equal(hex(read.hash), c.hash, `${c.what}: the hash, over the bytes as received`);
+    assert.equal(read.timestamp, c.web_client.time, `${c.what}: the time`);
     assert.equal(new TextDecoder().decode(read.title), c.web_client.title, `${c.what}: the title`);
     assert.equal(new TextDecoder().decode(read.content), c.web_client.content, `${c.what}: the content`);
+    assert.equal(read.fields.size, c.web_client.fields, `${c.what}: the fields`);
   }
 });
 

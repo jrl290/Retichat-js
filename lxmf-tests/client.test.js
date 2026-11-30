@@ -16,7 +16,7 @@ import { Emitter } from '../lib/reticulum/emitter.js';
 import { packMessage, readMessage } from '../lib/lxmf/message.js';
 import { readDeliveryAppData, distroAppData } from '../lib/lxmf/announce_data.js';
 import { Field } from '../lib/lxmf/fields.js';
-import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
+import { checkPayload, PayloadRefused, NotMsgpack } from '../lib/lxmf/payload.js';
 import { lxmfData, stampCostFor, transientIdOf } from '../lib/lxmf/propagation.js';
 import { PUSH_PATH } from '../lib/lxmf/client.js';
 import { Medium, addClient, addNode, introduce } from './helpers.js';
@@ -242,6 +242,31 @@ test('a payload that repeats a key, keys a map, or nests too deep is refused who
   await medium.advance(1);
   assert.equal(got.length, 0);
   assert.equal(await readMessage(good.packed).then((m) => m.text), 'x');
+});
+
+test('reading (§5.4): a time above 2^63 - 1 reads as 0; bytes that are not msgpack are not a message, not refused whole; the look reads past a byte after the payload', async () => {
+  const read = (payload) => readMessage(bytes.concat(new Uint8Array(96).fill(1), payload));
+  const withTime = (time) => bytes.concat(Uint8Array.of(0x94), time, Uint8Array.of(0xc4, 0x00, 0xc4, 0x00, 0x80));
+  assert.equal((await read(withTime(bytes.fromHex('cf7fffffffffffffff')))).timestamp, Number((1n << 63n) - 1n), '2^63 - 1 is that number');
+  assert.equal((await read(withTime(bytes.fromHex('cf8000000000000000')))).timestamp, 0, '2^63 reads as 0');
+  assert.equal((await read(withTime(bytes.fromHex('d3ffffffffffffffff')))).timestamp, -1, 'a negative integer is that number');
+  assert.equal((await read(withTime(Uint8Array.of(0xc3)))).timestamp, 0, 'true is no number');
+  const whole = withTime(bytes.fromHex('cb41daac4f14900000'));
+  const cut = whole.subarray(0, whole.length - 1);
+  assert.throws(() => checkPayload(cut), NotMsgpack, 'a value that ends early');
+  assert.throws(() => checkPayload(Uint8Array.of(0xc1)), NotMsgpack, 'a byte that is no msgpack type');
+  assert.equal(await read(cut), null);
+  assert.equal(await read(Uint8Array.of(0xc1)), null);
+  // The client takes a message with a byte after its payload, and the filter's look sees its fields.
+  const looks = [];
+  const { medium, a, b } = await pair({ bob: { filter: (x) => (looks.push(x.peekFields()), 'source') } });
+  const got = messagesOf(b.client);
+  const sent = await packMessage({ source: a.identity, destinationHash: b.client.address, sourceHash: a.client.address, timestamp: 1, content: 'trailing', fields: new Map([[Field.TICKET, 'abc']]) });
+  await a.endpoint.send(b.client.address, bytes.concat(sent.packed.subarray(16), Uint8Array.of(0xc0)));
+  await medium.advance(1);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].message.text, 'trailing');
+  assert.equal(looks[0].get(Field.TICKET), 'abc');
 });
 
 test('two keys are one when stock LXMF takes them as equal; an array key is never compared (Our rule §2)', () => {
