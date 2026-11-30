@@ -366,8 +366,10 @@ takes and refuses those it refuses (2026-11-29), with two exceptions: a map
 
 - The payload is one msgpack value, an array of at least four elements. Bytes
   after that value are not read, but they are still part of the payload as
-  received (§5.2). A payload that is not msgpack, or that §2 refuses whole,
-  is not a message.
+  received (§5.2). Bytes that are not msgpack, such as an invalid byte or a
+  value that ends early, are not a message. A payload §2 refuses whole is
+  refused whole, which is a different case: the two get different answers
+  when pushed (§7.5).
 - Element 3, the fields, is a map, or nil for no fields. Anything else there
   makes the payload no message.
 - A fifth element is the stamp (§8.1). Any elements after it are not read.
@@ -629,7 +631,8 @@ fetched message (§7.3), and answers:
   purges it without downloading it (above);
 - `[false, "failed"]` when it cannot take the message in: shorter than 48
   bytes, for neither its own address nor its Distro's, impossible to
-  decrypt, or decrypted to something that is not a message. The message then
+  decrypt, or decrypted to something that is not a message (§5.4), bytes
+  that are not msgpack among them. The message then
   waits at the node, and the next `/get` downloads it and purges it unread;
 - `[false, "invalid"]` when the data is not a bin of more than 16 bytes.
 
@@ -760,6 +763,22 @@ The fields the web client reads and writes:
 | `d1` Retichat's field | a map with small integer keys. Key `0` is the Message Display Name (bin of UTF-8); the other keys are Retichat's own (Groups, reactions). A `d1` that is not a map is ignored, and so are keys not known. | ours: LXMF-rust `DISPLAY_NAMES.md` §2.1 and §10 |
 | `fb`, `fc`, `fd` | a custom type (str), its data, its metadata | LXMF's slots; the web client uses them for RFed's Distro messages (types `rfed.distro.…`, RFed SPEC §17.9 and §17.11) |
 
+**Our rule: field numbers** (RFed SPEC §17.14). A field is found only under a
+msgpack integer key, of any width: `cc 0c`, and a uint 64 or an int 64
+holding 12, are field `0c` as `0c` is, and an integer key is compared by its
+exact value. An entry under a float key is no field, even an integral one
+such as the float 64 12.0, and no other key (a str, a bin, nil, a boolean) is
+a field number either. The keys inside `d1` and inside a reaction (`40`) are
+read the same way. Stock LXMF differs: it finds a field by Python's equality,
+as it compares keys (§2). So to stock a float key of an integral value is that
+field: a ticket under 12.0 is remembered, and an image under 6.0 is field
+`06`. True is field `01` to stock. Stock never writes such a key, and the
+phones read fields as above, so the web client does too.
+
+*Vector: `field_keys`* (ten messages, each with one field under a key written
+another way, with what stock LXMF found under it and the fields the web
+client reads).
+
 **Our rule: the delivery-notification ticket.** Every message the web client
 sends to a contact carries its own ticket in field `0c`: 8 random bytes,
 written as 16 lower-case hex characters, a str (`b0`, then the 16
@@ -827,7 +846,7 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 | `message_direct_packet`, `message_direct_resource` | §5.3, §6.2 |
 | `payload_element_types` | §5.4 |
 | `message_with_fields` | §5.1, §9 |
-| `message_reaction`, `delivery_notification_cases` | §9 |
+| `message_reaction`, `delivery_notification_cases`, `field_keys` | §9 |
 | `message_with_ticket` | §8.2 |
 | `message_stamped` | §5.2, §8.1, §8.4 |
 | `message_ticket_stamped` | §8.2, §8.4 |

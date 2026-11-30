@@ -115,7 +115,10 @@ about the web client's behaviour stays.
 5. **The filter's first look reads a float key inside 0xD1 as its number**;
    the record (the bytes) reads none, and decides at the second step, so
    such a message is never kept. Tests expect that outcome; a float key at
-   the top level is no field at either step now.
+   the top level is no field at either step now. *Since 4383319 (L13):*
+   the first look reads no float key inside 0xD1 either, as the record does;
+   only an integer key of any width is a field number, at every level, and
+   a str, bin, nil or boolean key is no field.
 6. **A send the interface refused starts no §1 watch.** It never left the
    device, and fails at once in front of the user (D3); lib/reticulum never
    reports it as handed on, so nothing waits for its answer. A test expects

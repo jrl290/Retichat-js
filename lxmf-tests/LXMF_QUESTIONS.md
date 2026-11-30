@@ -118,7 +118,16 @@ fields are "a map with integer keys". How is a key read that is written as a
 float (`cb`, 5.0), or as a 64-bit integer (`cf`, 5)? *For now, as the old
 web client and the phones read them: an integer of any width is the field
 number; an entry under a float key is no field; any other key is as
-decoded.*
+decoded.* *Answered (4383319, §9, Our rule: field numbers):* a field is
+found only under a msgpack integer key, of any width, by its exact value; a
+float key (even 12.0), a str, a bin, nil or a boolean is no field, and the
+keys inside `d1` and inside a reaction (`40`) are read the same way. lib/lxmf
+reads them so now, at every level; the vector `field_keys` passes.
+
+**L17. Bytes that are not msgpack (§5.4, §7.5).** *Answered (4383319):* an
+invalid byte, or a value that ends early, is not a message, so a push of it
+is answered `[false, "failed"]`; a payload §2 refuses whole is answered
+`[true]` and held. lib/lxmf did so since 73bc69d (`NotMsgpack`).
 
 **L14. Which characters stock trims off a name's ends (§4.1).** *Answered
 (19c89d9):* Python's white space, the 29 characters assumed here (Unicode's
