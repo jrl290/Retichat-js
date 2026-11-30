@@ -352,6 +352,8 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
             return new FakeLink(node, options);
         },
         requestPath: async (hash) => { pathRequests.push(nameOf(byLinkAddress(toHex(hash))?.hash ?? toHex(hash))); },
+        // §2.7: the round trip of the link to the RFed node, each time it comes up.
+        setConnectionRoundTrip() {},
     };
     const exchange = { isDown: false };
     const lxmfPropagation = [];
@@ -948,6 +950,8 @@ test("a start: LXMF goes to the lxmf.propagation of the node in use, and a key k
             loadConfig: async () => ({ rfedNodeHash: home.hashHex, lxmfPropagationOverride: "", propagationNodePubKey: keptKey,
                 exchangeUrl: "https://node.example/reticulum", interfaceName: "Retichat Web" }),
             ContactStore: { resetPropagationTimers() {} }, rnsLog() {},
+            // The page's localStorage, which connect() clears of old builds' exchange sessions.
+            localStorage: Object.defineProperty({}, "removeItem", { value(key) { delete this[key]; } }),
             Endpoint: class { constructor() { throw STOP; } },
         };
         await compile("async connect()", env)(self)().catch((e) => { if (e !== STOP) throw e; });

@@ -163,13 +163,15 @@ const OUTBOX_METHODS = [
     "_distroAttemptOpen(entry, link)", "_unprovedSince(entry, comingUp)", "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)",
     "_dropMembershipOwedToOtherDistros()", "_distroOwedOutcome(entry, how, error)", "_distroOwedNeverLeft(entry, error)",
     "async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
-    "_uploadForDistro(link, syncData, entry)", "_onDistroSyncRefused(entry, read)", "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
+    "_uploadForDistro(link, syncData, entry)", "_requestKeptWhenLost(link, path, data, options, heardLost)", "_onDistroSyncRefused(entry, read)",
+    "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
 ];
 
 /**
  * A stand-in rfed.link as _uploadForDistro uses it (lib/reticulum's Link): a
  * request goes with request(path, data, options), which gives it at once in a
- * PendingRequest's shape (`sentAs`, `response`, its "delivered" event); one
+ * PendingRequest's shape (`sentAs`, `packetHash`, `response`, its "delivered"
+ * event); one
  * that fits a packet (its data and about 28 bytes within the link MDU) is
  * handed on as a packet, "delivered" in a later microtask (the node holds it
  * at the send). Its answer, `response`, is given by the node at once
@@ -193,6 +195,7 @@ function rfedLink(sent, { answers = "auto" } = {}) {
             assert.equal(link.state, LinkState.ACTIVE, "nothing is sent on a link that is not up");
             assert.ok(request.raw.length + 28 <= LINK_MDU, "a Distro Sync here fits one packet");
             request.sentAs = "packet";
+            request.packetHash = sha256(Buffer.concat([request.raw, Buffer.from(String(sent.length))]));
             queueMicrotask(() => request.emit("delivered", request));
             if (answers === "auto") queueMicrotask(() => request.answer([true]));
             return request;
@@ -252,6 +255,7 @@ async function makeSend({ distro, deviceHash, answers = "auto", linkUp = true })
         _requestPath() {},
         _registerDistro: () => Promise.resolve(true),
         _heardOn() {},
+        _lossWatch: new Map(),
         _distroUploads: new DistroUploads({ log: { error() {}, warn() {} } }),
     };
     const DistroManager = distro
@@ -769,13 +773,13 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     assert.match(upload, /upload\.onLost = unproved;\s*if \(upload\.settled === "lost"\) unproved\(\);\s*upload\.outcome\.then\(/,
         "the decision: given to the upload, and run for an upload decided before it left");
     assert.equal(count(code, /\bonLost\b/g), 1, "the page gives an upload its onLost once, and calls it nowhere");
-    // An upload is decided never left (James, 2026-10-06) only by DistroUploads.neverLeft, which the page calls for a request
-    // that never left the device; its record is made only by the owner's onNeverLeft, which records no failure, and
-    // ended by an upload begun for the message and by forget().
+    // An upload is decided never left (James, 2026-10-06) only by DistroUploads.neverLeft, which the page calls for a packet
+    // the exchange reports `unsent` and for a request that could not leave the device; its record is made only by the
+    // owner's onNeverLeft, which records no failure, and ended by an upload begun for the message and by forget().
     assert.equal(count(code, /\bonNeverLeft\b/g), 1, "the page gives an upload its onNeverLeft once, and calls it nowhere");
     assert.equal(count(upload, /upload\.onNeverLeft = neverLeft;/g), 1);
-    assert.equal(count(code, /\.\s*neverLeft\s*\(/g), 3, "neverLeft: the upload's decision, and two reads of the record (the return's list and its check)");
-    assert.equal(count(code, /_distroUploads\.neverLeft\(/g), 1, "decided in one place");
+    assert.equal(count(code, /\.\s*neverLeft\s*\(/g), 4, "neverLeft: the upload's two decisions, and two reads of the record (the return's list and its check)");
+    assert.equal(count(code, /_distroUploads\.neverLeft\(/g), 2, "decided in two places: the exchange's report that its packet never left, and a request that could not leave");
     assert.equal(count(code, /_distroUnproved\.recordNeverLeft\(/g), 1, "the record is made in one place: the upload's onNeverLeft");
     assert.equal(count(code, /_distroUnproved\.clearNeverLeft\(/g), 1, "and ended when an upload of the message begins");
     assert.match(upload, /^\s*const flight = \{ link, packed: entry\.packed \};\s*this\._distroOutboxInFlight\.set\(entry\.id, flight\);\s*this\._distroUnproved\.clearNeverLeft\(entry\);/,
@@ -784,27 +788,43 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
         "recorded while this message is the one owed under its id, with no coming-up: a never-left upload is no failure");
     assert.equal(count(upload, /_distroOwedNeverLeft\(/g), 1, "a never-left upload is said as no failure, in one place");
 
-    // An upload is decided by DistroUploads.lost and .cut, at today's four places.
-    assert.equal(count(code, /_distroUploads/g), 9, "the field and its eight calls: no alias");
-    assert.deepEqual(code.match(/\.\s*(?:lost|cut)\s*\(/g), [".lost(", ".lost(", ".cut(", ".cut("],
+    // An upload is decided by DistroUploads.lost and .cut, at today's five places.
+    assert.equal(count(code, /_distroUploads/g), 11, "the field and its ten calls: no alias");
+    assert.deepEqual(code.match(/\.\s*(?:lost|cut)\s*\(/g), [".lost(", ".lost(", ".lost(", ".cut(", ".cut("],
         "nothing else in the page is told .lost or .cut");
-    // The exchange's loss report (James, 2026-10-04, 2026-10-06): today it decides no upload in the page's handler
-    // (_onPacketsLost logs it); lib/reticulum fails the request whose packet it reports lost, saying `unsent` when that
-    // packet never left, and _uploadForDistro decides the upload from the request's failure (below). The two lists above
-    // catch any new decision in the handler. (Whether the request should keep waiting for the node's answer after such a
-    // report, as it did with lib/rns's keepWhenLost, is distro_sync.test.mjs's.)
+    // The exchange's loss report (James, 2026-10-04, 2026-10-06): the request of a Distro Sync keeps waiting for the
+    // node's answer after it (lib/reticulum's failOnLost false, _requestKeptWhenLost), which watches its packet by its
+    // hash once it is delivered as a packet (_lossWatch); the page's handler of the report (_onPacketsLost) tells that
+    // watch, once, and the watch decides the upload: lost, or never left when the packet went into no request.
     assert.equal(count(code, /_onPacketsLost/g), 2, "the loss report's handler and its one call");
     assert.match(method("_followExchange(iface)"), /iface\.on\("lost", \(lost\) => \{\s*if \(current\(\)\) this\._onPacketsLost\(lost\);\s*\}\);/,
         "the loss report is the exchange's \"lost\"");
+    assert.match(method("_onPacketsLost({ hashes = [], reason, unsent = [] })"),
+        /for \(const hash of hashes\) \{\s*const heardLost = this\._lossWatch\.get\(hash\);\s*if \(!heardLost\) continue;\s*this\._lossWatch\.delete\(hash\);\s*heardLost\(\{ unsent: unsent\.includes\(hash\), reason \}\);\s*\}/,
+        "each lost packet's watch is told once, and whether that packet never left");
+    assert.deepEqual(sites(code, "_lossWatch", spans), ["RnsClient._lossWatch", "RnsClient._onPacketsLost", "RnsClient._onPacketsLost",
+        "RnsClient._requestKeptWhenLost", "RnsClient._requestKeptWhenLost", "RnsClient._requestKeptWhenLost"],
+        "the watches: made, told and taken out by the loss report, and set and forgotten by the request they watch, and nowhere else");
+    assert.deepEqual(sites(code, "_requestKeptWhenLost", spans), ["RnsClient._requestKeptWhenLost", "RnsClient._uploadForDistro", "RnsClient.sendChannelMessage"],
+        "a Distro Sync's request and a channel post's publish, and no other");
+    const kept = method("_requestKeptWhenLost(link, path, data, options, heardLost)");
+    assert.match(kept, /^\s*const request = link\.request\(path, data, \{ \.\.\.options, failOnLost: false \}\);/,
+        "the request keeps waiting for the node's answer when its packet is reported lost");
+    assert.match(kept, /request\.once\("delivered", \(\) => \{\s*if \(request\.sentAs !== "packet" \|\| !request\.packetHash\) return;\s*watched = toHex\(request\.packetHash\);\s*this\._lossWatch\.set\(watched, heardLost\);\s*\}\);[\s\S]*request\.response\.then\(forget, forget\);/,
+        "its packet watched once it is handed on as a packet (a request Resource's own failure decides one sent as a Resource), and no longer once the answer settles it");
     const forDistro = method("_uploadForDistro(link, syncData, entry)");
-    assert.equal(count(forDistro, /_distroUploads\.lost\(/g), 2);
+    assert.equal(count(forDistro, /_distroUploads\.lost\(/g), 3);
     assert.match(forDistro, /^\s*if \(this\._rfedCarrier\(\) !== link\) return null;/, "nothing leaves on a link that no longer carries the outbox");
-    assert.match(forDistro, /const upload = this\._distroUploads\.track\(label, link, "packet"\);[\s\S]*?const request = link\.request\(Rfed\.PATH\.DISTRO_SYNC, msgpack\.raw\(data\), \{ watch: false(?:, failOnLost: false)? \}\);/,
-        "a request on the link checked to carry the outbox in the same task, its upload tracked on that link, with the upload's own §1 watch");
+    assert.match(forDistro, /const upload = this\._distroUploads\.track\(label, link, "packet"\);[\s\S]*?const request = this\._requestKeptWhenLost\(link, Rfed\.PATH\.DISTRO_SYNC, msgpack\.raw\(data\), \{ watch: false \}, \(\{ unsent, reason \}\) => \{\s*if \(unsent\) this\._distroUploads\.neverLeft\(upload, `its packet never left: \$\{reason\}`\);\s*else this\._distroUploads\.lost\(upload, `its packet was lost \(\$\{reason\}\)`\);\s*\}\);/,
+        "a request on the link checked to carry the outbox in the same task, its upload tracked on that link, with the upload's own §1 watch; "
+        + "the exchange's loss report decides it while the request waits for the node's answer (James, 2026-10-04), and its report that the packet "
+        + "never left is no loss (James, 2026-10-06)");
     assert.match(forDistro, /request\.once\("delivered", \(\) => \{\s*upload\.how = request\.sentAs \?\? upload\.how;\s*this\._distroUploads\.left\(upload\);\s*\}\);/,
         "the §1 watch starts when the node holds the request");
-    assert.match(forDistro, /request\.response\.then\(\(\{ data: answer \}\) => \{\s*this\._heardOn\(link\);\s*const read = Rfed\.readAccepted\(answer\);\s*if \(read\.ok\) \{\s*this\._distroUploads\.proved\(upload\);\s*return;\s*\}\s*this\._distroUploads\.lost\(upload, `the node did not take it \(\$\{Rfed\.describe\(read\)\}\)`\);\s*this\._onDistroSyncRefused\(entry, read\);\s*\}, \(error\) => \{\s*if \(error\?\.code === "no-interface" \|\| \(error\?\.code === "lost" && error\.unsent\)\) \{\s*this\._distroUploads\.neverLeft\(upload, `its request never left: \$\{error\.message\}`\);\s*\} else \{\s*this\._distroUploads\.lost\(upload, `its request failed \(\$\{error\?\.message \?\? error\}\)`\);\s*\}\s*\}\);/,
-        "the node's [true] proves it; a refusal, decided before it is acted on (a close it makes would cut it as closed), and no answer are losses (RFed.md §5.5); a request that never left the device is no loss (James, 2026-10-06)");
+    assert.match(forDistro, /request\.response\.then\(\(\{ data: answer \}\) => \{\s*this\._heardOn\(link\);\s*const read = Rfed\.readAccepted\(answer\);\s*if \(read\.ok\) \{\s*this\._distroUploads\.proved\(upload\);\s*return;\s*\}\s*this\._distroUploads\.lost\(upload, `the node did not take it \(\$\{Rfed\.describe\(read\)\}\)`\);\s*this\._onDistroSyncRefused\(entry, read\);\s*\}, async \(error\) => \{\s*let cause = error\?\.code;\s*if \(cause === "failed" && request\.upload\?\.done\) cause = await request\.upload\.done\.then\(\(\) => cause, \(e\) => e\?\.code \?\? cause\);\s*if \(cause === "no-interface" \|\| \(cause === "lost" && error\.unsent\)\) \{\s*this\._distroUploads\.neverLeft\(upload, `its request never left: \$\{error\.message\}`\);\s*\} else \{\s*this\._distroUploads\.lost\(upload, `its request failed \(\$\{error\?\.message \?\? error\}\)`\);\s*\}\s*\}\);/,
+        "the node's [true] proves it, also after a loss report (onLateProof); a refusal, decided before it is acted on (a close it makes would cut it as closed), "
+        + "and no answer are losses (RFed.md §5.5); a request that never left the device is no loss (James, 2026-10-06), and one sent as a Resource "
+        + "is read by its Resource's own failure: one whose first advertisement the interface refused never left (James, 2026-10-10)");
     const ensure = method("_ensureRfedLink()");
     assert.equal(count(linkListener(ensure, "closed"), /this\._distroUploads\.cut\("rfed\.link closed before the node answered it", link\);/g), 1,
         "rfed.link's own close (James, 2026-10-03, of the link that carried the outbox then)");
@@ -841,9 +861,11 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
         "close in the page's code: the closes above (the backup's among them: a backup node of another version left, "
         + "the link held at a node left, a link of its own, RFed.md §7.3), a group's two closes, and two dialogs' own close");
     assert.deepEqual(sites(code, /(["'`])(?:closed?|lost)\1/g, spans), ["RnsClient._followExchange", "RnsClient._dmPacketLost", "RnsClient._dmPacketLost",
-        "RnsClient._uploadOwed", "RnsClient._uploadForDistro", "RnsClient._sendPacket", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed"],
+        "RnsClient._uploadOwed", "RnsClient._uploadForDistro", "RnsClient._sendPacket", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed",
+        "RnsClient._rfedOpening"],
         "\"closed\", \"close\" and \"lost\": rfed.link's close listener (the one link whose close the page listens to), the loss report's listener, "
-        + "a re-drive's reason, an upload's state, a lost DM said, and two requests' and packets' failures read by their code (a DM's packet, a Distro Sync's request)");
+        + "a re-drive's reason, an upload's state, a lost DM said, two requests' and packets' failures read by their code (a DM's packet, a Distro Sync's "
+        + "request), and the backup's reading of a link the exchange's loss closed (RFed.md §7.3)");
     assert.deepEqual([...sites(shape, "emit", spans), ...sites(code, /(["'`])emit\1/g, spans)], [],
         "the page fires no event of its own, so no link's coming-up, close or loss report, however it is written (link[\"emit\"](…) too)");
     const fired = [...code.matchAll(/\.\s*emit\s*(\?\.)?\s*\(\s*([^,)]*)/g)].map((m) => m[2].trim());
@@ -851,7 +873,7 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     const { lib, scripts } = await libScripts();
     assert.ok(scripts.includes("distro_upload.js") && scripts.includes("reticulum/link.js") && scripts.includes("post/post_interface.js") && scripts.includes("rfed.js"));
     const libraries = /^(?:reticulum|post|lxmf)\//;
-    const named = /_uploadOwed|_uploadForDistro|_oweDistro|_sendDistroSentCopy|_sendDistroChannelSync|_syncChannelMembership|_onPacketsLost|_distroUploads|_rfedCarrier/;
+    const named = /_uploadOwed|_uploadForDistro|_oweDistro|_sendDistroSentCopy|_sendDistroChannelSync|_syncChannelMembership|_onPacketsLost|_distroUploads|_rfedCarrier|_lossWatch|_requestKeptWhenLost/;
     const closesAndLosses = {};
     for (const file of scripts) {
         const source = withoutComments(await readFile(new URL(file, lib), "utf8"));
@@ -890,8 +912,9 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     assert.deepEqual(sites(code, "_oweDistroMessage", spans), ["RnsClient._sendDistroSentCopy", "RnsClient._oweDistroMessage", "RnsClient._sendDistroChannelSync", "RnsClient._sendDistroGroupSync"],
         "the packing of what is owed, and its three calls");
     assert.match(method("async _oweDistroMessage({ fields, title = \"\", content = \"\", label, entry })"),
-        /const message = await packMessage\(\{\s*source: DistroManager\.identity,\s*destinationHash: fromHex\(distroHash\),\s*sourceHash: fromHex\(distroHash\),[\s\S]*?\}\);\s*const packed = Buffer\.from\(message\.packed\);\s*const sealed = await this\._sealForDistroSync\(packed, label\);\s*this\._oweDistro\(\{\s*\.\.\.entry\(message, packed\),\s*distro: distroHash, distroKey: DistroManager\.pubKey, packed: packed\.toString\("base64"\),\s*\.\.\.sealed,\s*label,\s*\}\);/,
-        "it owes the message it has just packed, as D to D, sealed for Distro Sync in the same write (both kinds: James, 2026-10-10, Q1)");
+        /^\s*const identity = DistroManager\.identity;\s*const distroHash = DistroManager\.lxmfDeliveryHash;\s*const distroKey = DistroManager\.pubKey;\s*const message = await packMessage\(\{\s*source: identity,\s*destinationHash: fromHex\(distroHash\),\s*sourceHash: fromHex\(distroHash\),[\s\S]*?\}\);\s*const packed = Buffer\.from\(message\.packed\);\s*const sealed = await this\._sealForDistroSync\(packed, label\);\s*this\._oweDistro\(\{\s*\.\.\.entry\(message, packed\),\s*distro: distroHash, distroKey, packed: packed\.toString\("base64"\),\s*\.\.\.sealed,\s*label,\s*\}\);/,
+        "it owes the message it has just packed, as D to D, sealed for Distro Sync in the same write (both kinds: James, 2026-10-10, Q1), "
+        + "under the distro it read before anything waited");
     for (const signature of ["async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sendDistroChannelSync(op, ch, atMs)", "_sendDistroGroupSync(op, group, extra = null)"]) {
         assert.equal(count(method(signature), /this\._oweDistroMessage\(\{/g), 1, `${signature} owes one message, packed for it there`);
     }
@@ -946,20 +969,22 @@ test("Distro Sync (RFed.md §5.5): both kinds are sealed where they are packed, 
     const build = method("async _buildDistroSync(entry, distroKey)");
     assert.match(build, /const stored = sGet\("rfedLxmfTerms"\);\s*const terms = this\._rfedLxmfTerms\s*\?\? \(stored\?\.node === this\._rfedNodeInUse\(\) && Number\.isInteger\(stored\.cost\) && Number\.isInteger\(stored\.flexibility\) \? stored : null\);\s*if \(!terms\) \{\s*this\._askRfedPropagationAnnounce\("Distro Sync"\);\s*throw new Error\([^\n]*\);\s*\}/,
         "at LXMF's terms at the RFed node in use (home, or the backup while it is activated: RFed.md §7.3), heard from its lxmf.propagation announce or kept for that node; with none, the announce is asked for and nothing is guessed");
-    assert.match(build, /const sealed = (?:await )?this\._distroSealed\(entry, distroKey\);\s*const cost = Rfed\.propagationAsks\(terms\);\s*const data = await Rfed\.distroSyncMessage\(sealed, cost, \(material, target\) => this\._computePropagationStamp\(material, target\)\);/,
+    assert.match(build, /const sealed = await this\._distroSealed\(entry, distroKey\);\s*const cost = Rfed\.propagationAsks\(terms\);\s*const data = await Rfed\.distroSyncMessage\(sealed, cost, \(material, target\) => this\._computePropagationStamp\(material, target\)\);/,
         "the sealed message, marked and stamped with LXMF's stamper at the cost less the flexibility");
     assert.deepEqual(sites(code, /\bdistroSyncMessage\(/g, spans), ["RnsClient._buildDistroSync"], "one place marks and stamps");
     assert.deepEqual(sites(code, "_distroSealed", spans), ["RnsClient._buildDistroSync", "RnsClient._distroSealed"]);
     assert.match(method("_distroSealed(entry, distroKey)"),
-        /if \(typeof entry\.sealed === "string" && entry\.sealed !== ""\) \{\s*const sealed = Buffer\.from\(entry\.sealed, "base64"\);\s*if \(sealed\.length > 16 && sealed\.toString\("base64"\) === entry\.sealed\) return sealed;\s*console\.error\([^\n]*\);\s*Harness\.error\("distro-sync-proof", [^\n]*\);\s*\}\s*const packed = Buffer\.from\(entry\.packed, "base64"\);\s*const distro = (?:await )?Identity\.fromPublicKey\(Buffer\.from\(distroKey, "hex"\)\);\s*return Buffer\.concat\(\[packed\.subarray\(0, 16\), (?:await )?distro\.encrypt\(packed\.subarray\(16\)\)\]\);/,
+        /if \(typeof entry\.sealed === "string" && entry\.sealed !== ""\) \{\s*const sealed = Buffer\.from\(entry\.sealed, "base64"\);\s*if \(sealed\.length > 16 && sealed\.toString\("base64"\) === entry\.sealed\) return sealed;\s*console\.error\([^\n]*\);\s*Harness\.error\("distro-sync-proof", [^\n]*\);\s*\}\s*const packed = Buffer\.from\(entry\.packed, "base64"\);\s*return Identity\.fromPublicKey\(Uint8Array\.from\(Buffer\.from\(distroKey, "hex"\)\)\)\s*\.then\(\(distro\) => distro\.encrypt\(packed\.subarray\(16\)\)\)\s*\.then\(\(encrypted\) => Buffer\.concat\(\[packed\.subarray\(0, 16\), Buffer\.from\(encrypted\)\]\)\);/,
         "the stored sealed bytes, never sealed again; broken ones are said and recorded, and the message is encrypted to its distro again; an entry owed before entries were sealed is encrypted at each send");
 
     // Sent in one place, as /distro/sync on the link that carries the outbox.
     assert.deepEqual(sites(code, /\bRfed\.distroSync\(/g, spans), ["RnsClient._uploadForDistro"]);
     assert.deepEqual(sites(code, /\bRfed\.PATH\.DISTRO_SYNC\b/g, spans), ["RnsClient._uploadForDistro"]);
     assert.match(method("_uploadForDistro(link, syncData, entry)"),
-        /const request = link\.request\(Rfed\.PATH\.DISTRO_SYNC, msgpack\.raw\(data\), \{ watch: false(?:, failOnLost: false)? \}\);\s*request\.once\("delivered", \(\) => \{\s*upload\.how = request\.sentAs \?\? upload\.how;\s*this\._distroUploads\.left\(upload\);\s*\}\);/,
-        "its own §1 watch from the moment the node holds it (its \"delivered\")");
+        /const request = this\._requestKeptWhenLost\(link, Rfed\.PATH\.DISTRO_SYNC, msgpack\.raw\(data\), \{ watch: false \}, \(\{ unsent, reason \}\) => \{[\s\S]*?\}\);\s*request\.once\("delivered", \(\) => \{\s*upload\.how = request\.sentAs \?\? upload\.how;\s*this\._distroUploads\.left\(upload\);\s*\}\);/,
+        "its own §1 watch from the moment the node holds it (its \"delivered\"), and a lost packet decided by the page while the request waits for the node's answer");
+    assert.match(method("_requestKeptWhenLost(link, path, data, options, heardLost)"), /const request = link\.request\(path, data, \{ \.\.\.options, failOnLost: false \}\);/,
+        "the request is kept when its packet is reported lost (lib/reticulum's failOnLost false, as lib/rns's keepWhenLost)");
     assert.deepEqual(sites(code, "_onDistroSyncRefused", spans), ["RnsClient._uploadForDistro", "RnsClient._onDistroSyncRefused"]);
     assert.match(method("_onDistroSyncRefused(entry, read)"),
         /if \(Rfed\.isRefused\(read, Rfed\.REASON\.STAMP_INVALID\)\) \{\s*this\._askRfedPropagationAnnounce\([^\n]*\);\s*\} else if \(Rfed\.isRefused\(read, Rfed\.REASON\.NOT_REGISTERED\)\) \{\s*if \(DistroManager\.has && DistroManager\.lxmfDeliveryHash === entry\.distro\) \{[^}]*this\._registerDistro\(\);\s*\} else \{[\s\S]*?\}\s*\} else \{\s*this\._rfedRefusalClosesLink\(read, [^\n]*\);\s*\}/,
@@ -1410,7 +1435,8 @@ async function blobFor(distro, { signer = distro, sourceHash = null, fields, con
  * The receiver of a blob for the distro, as the page runs it: the shipped
  * _handleDistroBlob (the queue) and _handleDistroBlobNow, with the record
  * the page makes of the message (_recordOfRead, lib/retichat_message.js
- * receivedRecord), over stores that record what is kept. The handler runs to
+ * receivedRecord; the source's key, _identityFor: none is held here), over
+ * stores that record what is kept. The handler runs to
  * its end on every blob: it fails the test, rather than reading as a drop,
  * when it throws (its catch logs "Failed to handle blob").
  */
@@ -1421,7 +1447,7 @@ function makeReceiver(distro, deviceHash) {
     const MsgStore = { add: (hash, m) => { const s = { id: String(stored.length), timestamp: -1, ...m }; stored.push({ hash, msg: s }); return s; } };
     // The rows the receiver keeps: keep() only, a hidden row (James,
     // 2026-10-02: a distro message makes no contact); no add() to call.
-    const ContactStore = { keep: (h) => contacts.add(h), touch() {}, acceptMessageName() { return false; } };
+    const ContactStore = { get: () => null, keep: (h) => contacts.add(h), touch() {}, acceptMessageName() { return false; } };
     const DistroSeen = { check: (k) => { if (seen.has(k)) return true; seen.add(k); return false; }, forget: (k) => seen.delete(k) };
     const harness = [];
     const Harness = { event: (name, data) => harness.push({ name, data }), error() {} };
@@ -1445,9 +1471,9 @@ function makeReceiver(distro, deviceHash) {
         readMessage, validityOf, Validity, receivedRecord, refuseAsPython, isRefusal, PayloadRefused,
         readChannelSync, readGroupSync, groupEntriesOfPayload, distroSentCopyFromFields, distroControlType, sentHashFromFields,
         isDeliveryNotification, notificationTicketOf, DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"),
-        toHex, fromHex, sentTimeMs, ownLxmfDestinationHash: () => deviceHash,
+        toHex, fromHex, sentTimeMs, ownLxmfDestinationHash: () => deviceHash, Identity, addressHexOf, Field,
     }, ["_handleDistroBlob(distroHash, blob)", "async _handleDistroBlobNow(distroHash, blob)", "async _recordOfRead(message, method)",
-        "_recordOf(event)", "_knownIdentity(sourceHex)"]);
+        "_recordOf(event)", "async _identityFor(sourceHex)", "_knownIdentity(sourceHex)"]);
     const run = async (blob) => {
         const kept = await self._handleDistroBlob(null, blob);
         assert.deepEqual(failures, [], "the handler ran to its end");

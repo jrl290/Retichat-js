@@ -26,12 +26,14 @@
  * the node's announce, whose cost may have changed.
  *
  * These run the shipped sendChannelMessage, _setChannelPostStatus,
- * _handleChannelPacket, _servePushes, _onRfedLinkPush, _onPacketsLost,
- * _rfedLinkFor, _rfedPostCost, _askRfedAnnounce, _requestPath,
- * _rfedRefusalClosesLink and disconnect over the real ChannelMsgStore, the
- * real channel envelope (lib/rfed_channel.js), the real ChannelPublishes
- * and a real lib/reticulum link between two endpoints joined in process
- * (test_link_pair.mjs): the client's rfed.link and rfed's end of it, which
+ * _handleChannelPacket, _requestKeptWhenLost, _onPacketsLost,
+ * _ensureRfedLink (with _sayHello and _onRfedLinkEstablished), _servePushes,
+ * _onRfedLinkPush, _rfedLinkFor, _rfedPostCost, _askRfedAnnounce,
+ * _requestPath, _rfedRefusalClosesLink and disconnect over the real
+ * ChannelMsgStore, the real channel envelope (lib/rfed_channel.js), the
+ * real ChannelPublishes and a real lib/reticulum link between two endpoints
+ * joined in process (test_link_pair.mjs): the client's rfed.link and rfed's
+ * end of it, which
  * the test drives as rfed does (the request, its answer, its Channel Fanout
  * pushed back as `/channel/delivery [channel, post]`, §4.3). All on the
  * pair's virtual clock (lib/reticulum VirtualClock): the library's timers
@@ -44,7 +46,9 @@
  * `/channel/publish` request whatever its size (one packet, or a request
  * Resource over the link MDU: the link sizes it), with `watch: false`, since
  * lib/channel_publish.js keeps the §1 watch on its answer (one line per
- * silence).
+ * silence). It goes with `failOnLost: false` (_requestKeptWhenLost): a lost
+ * packet fails the post through _onPacketsLost, and rfed's answer, should
+ * it still come, decides it.
  *
  * Run: node --test channel_send_status.test.mjs
  */
@@ -63,7 +67,7 @@ import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { app, build, constValue, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
+import { app, build, constValue, fn, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
 import { packets, rfedPair, within } from "./test_link_pair.mjs";
 
 const CHANNEL = "public.indicator";
@@ -71,10 +75,9 @@ const quiet = { log() {}, warn() {}, error() {} };
 const RFED_HELLO_RENEW_MS = constValue("RFED_HELLO_RENEW_MS");
 /** What _ensureRfedLink opens rfed.link with: app.js RFED_LINK_MAX_REQUEST_SIZE. */
 const RFED_LINK_MAX_REQUEST_SIZE = 1_000_129;
+const rttMs = fn("rttMs", "link", {});
 /** Real milliseconds: a failure bound only, never a wait. */
 const BOUND_MS = 60_000;
-/** A value as the link hands it over: packed by one end, decoded by lib/reticulum's msgpack. */
-const asSent = (value) => msgpack.decode(msgpack.encode(value));
 const sha256 = (...parts) => createHash("sha256").update(Buffer.concat(parts)).digest();
 
 // LXMF's stamp worth, recomputed here from LXStamper's definition (the
@@ -130,21 +133,24 @@ const violations = (log) => log.lines.filter((l) => /DESIGN_PRINCIPLES §1 viola
 
 /**
  * A client that holds #public.indicator, with its rfed.link (`link`) up to
- * rfed's end, a node of a pair (test_link_pair.mjs), opened as
- * _ensureRfedLink opens it and served by the shipped _servePushes.
- * `rfed.publishes` holds each /channel/publish request rfed took (`data` as
- * the link decoded it: `[channel, post, stamp | nil]`, and the node's end of
- * the link); `rfed.answer(i, value)` answers one, resolving once the answer
+ * rfed's end, a node of a pair (test_link_pair.mjs): opened by the shipped
+ * _ensureRfedLink, which identifies, says the hello (the node accepts it),
+ * reports the link's round trip to the endpoint as it comes up, and serves
+ * the node's pushes (_servePushes). `rfed.publishes` holds each
+ * /channel/publish request rfed took (`data` as the link decoded it:
+ * `[channel, post, stamp | nil]`, and the node's end of the link);
+ * `rfed.answer(i, value)` answers one, resolving once the answer
  * is on the wire and the pair has settled; `rfed.push(i)` is rfed's Channel
  * Fanout of it back to this device (a `/channel/delivery [channel, post]`
  * request on the link), resolving with the device's answer (its PendingRequest
  * is `.request`). `requests` holds each request the client made on the
  * link, with the options it gave. `events` holds every event the client
  * gives the UI, with the post's stored status then. `cost` is the post cost
- * the node's announce gives (RFed.md §2), `vipCost` the hello's position 6
- * when a hello was accepted (§3.2); `pathRequests` the announces asked of
- * the network. The app's Date and ChannelPublishes' timers are the pair's
- * clock.
+ * the node's announce gives (RFed.md §2), `vipCost` the position 6 of the
+ * hello the node accepts (§3.2; nil when not given); `pathRequests` the
+ * announces asked of the network; `linksAsked` each time the post asked for
+ * rfed.link once it was up. The app's Date and ChannelPublishes' timers are
+ * the pair's clock.
  */
 async function client({ subscribe = async () => null, drop = null, delay = null, cost = null, vipCost = undefined } = {}) {
     const pair = await rfedPair({ drop, delay });
@@ -158,22 +164,7 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
     const ChannelStore = { get: (n) => (n === CHANNEL ? channel : null), getByHash: (h) => (h === channel.channelHash ? channel : null), touch() {} };
     const own = addressHexOf(me.publicKey, "lxmf.delivery");
     const node = pair.nodeIdentity.hashHex;
-
-    // The device's rfed.link, opened as _ensureRfedLink opens it.
-    const link = pair.client.openLink(pair.destination.hash, { resources: "all", maxRequestSize: RFED_LINK_MAX_REQUEST_SIZE });
-    await eventually(pair, () => link.state === LinkState.ACTIVE, "rfed.link up");
-    // The round trip of the link to its RFed node, reported as API.md
-    // (§2.7) has the application report it each time that link comes up,
-    // so that the library's §1 watches are on, as on a fast connection
-    // (app.js reports none today: the switch session has that finding).
-    pair.client.setConnectionRoundTrip(link.rtt);
-    const requests = [];
-    const request = link.request.bind(link);
-    link.request = (path, data, options) => {
-        const pending = request(path, data, options);
-        requests.push({ path, options, request: pending });
-        return pending;
-    };
+    await pair.rfed.handle(Rfed.PATH.HELLO, () => [true, [], [], [], [], 0, vipCost ?? null]);
     const pathRequests = [];
     pair.client.requestPath = async (hash) => { pathRequests.push(toHex(hash)); };
 
@@ -184,7 +175,10 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
     });
 
     const env = {
-        IdMgr: { has: true, id: me, hash: me.hashHex }, Buffer, msgpack, Rfed, console: quiet, Date: AppDate, addressHexOf, fromHex,
+        IdMgr: { has: true, id: me, hash: me.hashHex }, Buffer, msgpack, Rfed, console: quiet, Date: AppDate, addressHexOf, fromHex, toHex,
+        LinkState, rttMs, RFED_LINK_MAX_REQUEST_SIZE, RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"),
+        RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"), RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"),
+        RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"), RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
         ChannelMsgStore, ChannelStore, channelLxmPack, channelLxmUnpack, CHANNEL_PUBLISH_PATH,
         ChannelPostNamesStore: new ChannelPostNames(names), ChannelSenderNamesStore: new ChannelSenderNames(names),
         OwnNames: { channel: null }, RFED_HELLO_RENEW_MS,
@@ -196,21 +190,22 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
     const self = {
         ...withoutBackup(),
         _endpoint: pair.client, ownHash: own,
-        _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingTimeouts: new Map(),
+        _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingTimeouts: new Map(), _lossWatch: new Map(),
         _channelPublishes: publishes, channelOnScreen: () => null,
-        _rfedLinks: new Map([["link", link]]), _rfedReopenArmed: new Set(["link"]),
+        _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedServiceReady: new Set(["link"]),
+        _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0, _rfedSubscriptionPromises: new Map(), _distroUploads: new DistroUploads(),
         _exchangeIsDown: () => false,
         _ensureChannelSubscribed: subscribe,
         _rfedLinkAvailable: () => true,
         _waitForRfedService: async () => assert.fail("rfed.link is known"),
-        _ensureRfedLink: async () => { linksAsked.push("link"); return link; },
+        _getRfedDest: () => pair.destination,
         _rfedHelloAgain: async () => assert.fail("the hello on the link is fresh"),
-        _heardOn() {},
+        _heardOn() {}, _onRfedLinkClosed() {}, _rfedCarrier: () => null, _sendDistroOutbox() {},
         // The node's rfed.link announce as read (RFed.md §2), and the hello
-        // the node accepted on the link (§3.2), when one is given.
+        // the node accepted on the link (§3.2), recorded as _takeHello does.
         _rfedNode: { name: "the node", cost, version: Rfed.VERSION, backup: false },
-        _rfedHello: vipCost === undefined ? null
-            : { link, answer: Rfed.readHello(asSent([true, [], [], [], [], 0, vipCost])), at: now() },
+        _rfedHello: null,
+        _takeHello: (link, hello) => { self._rfedHello = { link, answer: hello, at: now() }; },
         _cfg: { rfedNodeHash: node },
     };
     install(self, env, [
@@ -219,6 +214,10 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
         "_setChannelPostStatus(channelName, msgId, status)",
         "async _handleChannelPacket(packetData)",
         "_onPacketsLost({ hashes = [], reason, unsent = [] })",
+        "_requestKeptWhenLost(link, path, data, options, heardLost)",
+        "_ensureRfedLink()",
+        "async _sayHello(link)",
+        "_onRfedLinkEstablished(key, link, hello)",
         "_servePushes(link)",
         "_onRfedLinkPush(link, path, data)",
         "async _rfedLinkFor(path)",
@@ -228,8 +227,22 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
         "_rfedRefusalClosesLink(read, what)",
         "_closeRefusedRfedLink(key, what)",
     ]);
-    // _ensureRfedLink's own wiring of rfed.link: the node's pushes.
-    self._servePushes(link);
+    // rfed.link, up with its hello accepted.
+    const link = await within(self._ensureRfedLink(), BOUND_MS, "rfed.link up, its hello accepted");
+    assert.equal(link.state, LinkState.ACTIVE);
+    const ensure = self._ensureRfedLink;
+    self._ensureRfedLink = () => { linksAsked.push("link"); return ensure(); };
+    // What the client sends from now on (the link's handshake, identify and
+    // hello are behind it).
+    const sentBefore = pair.wire.client.length;
+    const sent = () => pair.wire.client.slice(sentBefore);
+    const requests = [];
+    const request = link.request.bind(link);
+    link.request = (path, data, options) => {
+        const pending = request(path, data, options);
+        requests.push({ path, options, request: pending });
+        return pending;
+    };
 
     const record = () => ChannelMsgStore.get(CHANNEL).find((m) => m.dir === "out");
     self._onMsg.push((msg, name) => events.push({ kind: msg?.kind ?? "status", name, status: record()?.status ?? null }));
@@ -262,7 +275,7 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
 
     /** Settle once the post's record says `status`. */
     const recordSays = (status, label = status) => eventually(pair, () => record()?.status === status, `the record says ${label}`);
-    return { pair, self, link, channel, node, rfed, events, record, recordSays, lines, own, linksAsked, pathRequests, requests };
+    return { pair, self, link, channel, node, rfed, events, record, recordSays, lines, own, linksAsked, pathRequests, requests, sent };
 }
 
 /** "sent", or "failed: <why>", once the post has its outcome (`.done` then). */
@@ -283,9 +296,9 @@ test("a post is one /channel/publish request on rfed.link; rfed pushes it back a
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "hello channel"));
     await c.rfed.took(0);
     assert.deepEqual(c.linksAsked, ["link"], "on rfed.link, the device's one link at its node");
-    assert.equal(sentWith(c.pair.wire.client, Context.REQUEST).length, 1, "one REQUEST packet");
-    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false }, "packet"]],
-        "the link's request, which fits one packet; its §1 watch is lib/channel_publish.js's, not the link's");
+    assert.equal(sentWith(c.sent(), Context.REQUEST).length, 1, "one REQUEST packet");
+    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false, failOnLost: false }, "packet"]],
+        "the link's request, which fits one packet; its §1 watch is lib/channel_publish.js's, not the link's, and a loss report leaves it waiting for rfed's answer");
     const [channel, post, stamp] = c.rfed.publishes[0].data;
     assert.equal(toHex(channel), c.channel.channelHash,
         "`/channel/publish [channel, post, stamp | nil]`: the channel, the first 16 bytes of its wire form");
@@ -385,14 +398,16 @@ test("a large post: its request Resource takes seconds, rfed answers as it inges
     // Resource and rfed's echo of it (a /channel/delivery request Resource)
     // each take several seconds. The answer is one packet.
     const c = await client({ delay: (raw) => (packets([raw])[0].context === Context.RESOURCE_PART ? 1.8 : 0) });
+    assert.equal(c.pair.client.fastConnection, true,
+        "the app reported rfed.link's round trip as it came up (API.md §2.7): the library's §1 watches are on");
     const text = "long post ".repeat(800);
     const startedAt = c.pair.clock.now();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, text));
     await c.rfed.took(0, { step: 0.25 });
     const tookAt = c.pair.clock.now();
     assert.ok(tookAt - startedAt > 5, `the request Resource took ${tookAt - startedAt} s: over 5 s, and not a §1 matter (bulk transfers)`);
-    assert.equal(sentWith(c.pair.wire.client, Context.REQUEST).length, 0, "no REQUEST packet: a request Resource");
-    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false }, "resource"]],
+    assert.equal(sentWith(c.sent(), Context.REQUEST).length, 0, "no REQUEST packet: a request Resource");
+    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false, failOnLost: false }, "resource"]],
         "the same request, which the link sizes: over the link MDU it goes as a request Resource");
     assert.equal((await channelLxmUnpack(CHANNEL, c.rfed.wire(0)))?.content, text);
 
@@ -422,12 +437,12 @@ test("an exchange that lost the request packet fails the post at once; rfed's an
     const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "into a failing exchange"));
     await c.rfed.took(0);
-    const request = c.pair.wire.client.find((raw) => packets([raw])[0].context === Context.REQUEST);
+    const request = c.sent().find((raw) => packets([raw])[0].context === Context.REQUEST);
     // PostInterface's "lost" (an exchange that failed, HTTP 502): the
     // endpoint is told first, then the app (_onPacketsLost).
     await c.pair.lose("client", [request]);
     c.self._onPacketsLost({ hashes: [toHex(await packetHash(request))], reason: "HTTP 502" });
-    assert.equal(await decided(sending), "failed: the request packet was reported lost");
+    assert.equal(await decided(sending), "failed: its packet was lost (HTTP 502)");
     assert.equal(c.record().status, "failed", "a definite failure: not the ceiling");
     assert.deepEqual(statusEvents(c), [["channel-send-pending", "sending"], ["status", "failed"], ["channel-send-complete", "failed"]],
         "the failure is shown");

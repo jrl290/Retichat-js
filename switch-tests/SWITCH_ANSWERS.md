@@ -114,3 +114,7 @@ about the web client's behaviour stays.
    the record (the bytes) reads none, and decides at the second step, so
    such a message is never kept. Tests expect that outcome; a float key at
    the top level is no field at either step now.
+6. **A send the interface refused starts no §1 watch.** It never left the
+   device, and fails at once in front of the user (D3); lib/reticulum never
+   reports it as handed on, so nothing waits for its answer. A test expects
+   no watch there (distro_channels).

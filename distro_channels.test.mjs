@@ -94,13 +94,6 @@ const NOT_KEPT = Rfed.pushAnswer(false);
 /** The stand-in stamp of a Distro Sync: 32 bytes, from what it is made over
  *  (LXMF's stamper is _computePropagationStamp's, not these tests'). */
 const stampOf = (material) => Buffer.from(sha256(Buffer.from(material)));
-/** What an upload whose request packet the exchange reported lost is
- *  decided with: lib/reticulum fails the request `lost` (its message), and
- *  _uploadForDistro says the request failed. */
-const LOST = "its request failed (the request packet was reported lost)";
-/** The line _distroOwedOutcome says for the owed `entry` whose upload was
- *  lost after it left: not proved, still owed. */
-const lostLine = (entry) => `${entry.label} was not proved by the RFed node: ${LOST} — still owed: it goes when rfed.link is next up`;
 
 /** The channel hash (hex) of each channel these tests name, worked out once:
  *  lib/rfed_channel.js channelHash is asynchronous. */
@@ -171,7 +164,8 @@ function fakeClock(t, start = 1_790_000_000_000, { tick = false } = {}) {
  *  import in `env`, compiled over `env` with its own parameter list, in a
  *  scope of its own. */
 function installExact(self, env, signature) {
-    const params = signature.slice(signature.indexOf("(") + 1, signature.lastIndexOf(")"));
+    // A default may read the object too (`endpoint = this._endpoint`).
+    const params = signature.slice(signature.indexOf("(") + 1, signature.lastIndexOf(")")).replaceAll("this.", "self.");
     const body = methodBody(signature).replaceAll("this.", "self.");
     const names = Object.keys(env);
     const make = new Function(...names, "self", `return ${signature.startsWith("async ") ? "async " : ""}function (${params}) {${body}};`);
@@ -236,6 +230,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
     const events = [];
     const ui = [];
     const contacts = new Set();
+    const rows = new Map();     // ContactStore's rows, by address
     const Harness = {
         event: (kind, detail) => events.push({ kind, detail }),
         error: (where, e) => events.push({ kind: "error", detail: { where, message: e?.message ?? String(e) } }),
@@ -293,8 +288,18 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"),
         IdMgr: { has: true, id: me, hash: me.hashHex },
         DistroManager, DistroSeen, Harness, ActiveTab: { held: true },
-        ContactStore: { keep: (h) => { contacts.add(h); return { publicKey: null }; }, _save() {}, touch() {}, acceptMessageName() {} },
+        // A row per address this device keeps, hidden (keep), with the key a post gave it.
+        ContactStore: {
+            keep: (h) => {
+                contacts.add(h);
+                if (!rows.has(h)) rows.set(h, { publicKey: null });
+                return rows.get(h);
+            },
+            get: (h) => rows.get(h) ?? null, _save() {}, touch() {}, acceptMessageName() {},
+        },
         MsgStore: { add: () => assert.fail("no direct message here"), get: () => [] },
+        // No ratchet is kept for a poster here (PeerRatchets, _rememberLxmfKey).
+        PeerRatchets: { load: () => null },
         ChannelStore, ChannelMsgStore,
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
         ChannelMembershipStore: new ChannelMembership(names), KnownSiblingsStore: new KnownSiblings(names),
@@ -356,15 +361,18 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         if (request.delivered || request.answered) return;
         request.delivered = true;
         request.state = "delivered";
+        request.upload?.resolve();
         request.emit("delivered", request);
     };
     let sentCount = 0;
     /**
      * A request on the stand-in rfed.link `link` (lib/reticulum Link.request,
      * as the shipped code uses it): given at once; a packet, whose id is its
-     * truncated hash, or a request Resource over the MDU, whose id is the
-     * request's; its "delivered" and its `response` come on later tasks, as
-     * the library's do.
+     * truncated hash and whose `packetHash` (bytes) is what the exchange's
+     * loss report names, or a request Resource over the MDU, whose id is the
+     * request's and whose `upload` is its Resource (`done` settles when the
+     * node has proved it); its "delivered" and its `response` come on later
+     * tasks, as the library's do.
      */
     const sendRequest = (link, path, data, options = {}) => {
         const bytes = Buffer.from(data instanceof msgpack.Raw ? data.bytes : msgpack.encode(data));
@@ -375,11 +383,16 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
             link, path, bytes, value, resource, options, answered: false, delivered: false, state: "sent",
             sentAs: resource ? "resource" : "packet",
             id: (resource ? Buffer.from(truncatedHash(bytes)) : packetHash.subarray(0, 16)).toString("hex"),
-            packetHash: packetHash.toString("hex"),
+            packetHash: resource ? null : packetHash,
         });
         request.idHex = request.id;
         request.response = new Promise((resolve, reject) => { request.resolve = resolve; request.reject = reject; });
         request.response.catch(() => {});
+        if (resource) {
+            request.upload = {};
+            request.upload.done = new Promise((resolve, reject) => Object.assign(request.upload, { resolve, reject }));
+            request.upload.done.catch(() => {});
+        }
         link.requests.push(request);
         if (link.state === LinkState.CLOSED) {
             queueMicrotask(() => conclude(request, "failed", new ReticulumError("closed", "the link is closed; nothing was sent")));
@@ -392,11 +405,15 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
             Object.assign(request, { mark: v.subarray(0, Rfed.SYNC_MARK.length), sealed, stamp: v.subarray(v.length - 32), packed: opened(sealed) });
         }
         if (exchange.down) {
-            // Refused: nothing of it was sent, and the send says so.
+            // Refused: nothing of it was sent, and the send says so (a
+            // Resource's own failure says why its request failed).
             refused.push(request);
-            queueMicrotask(() => conclude(request, "failed", resource
-                ? new ReticulumError("failed", "the request could not be delivered: the exchange with the PHP node is down")
-                : new ReticulumError("no-interface", "the exchange with the PHP node is down")));
+            const refusal = new ReticulumError("no-interface", "the exchange with the PHP node is down");
+            queueMicrotask(() => {
+                if (!resource) return conclude(request, "failed", refusal);
+                request.upload.reject(refusal);
+                return conclude(request, "failed", new ReticulumError("failed", `the request could not be delivered: ${refusal.message}`));
+            });
             return request;
         }
         if (path === Rfed.PATH.DISTRO_SYNC) {
@@ -480,20 +497,23 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
     };
     /**
      * The exchange's report that packets it took will never leave, or were
-     * lost (PostInterface "lost", RETICULUM_BEHAVIOUR.md §5.7): lib/reticulum
-     * fails each request packet named (by its hash, or by the request's id)
-     * that it handed on and that still waits for its answer, `lost`, with
-     * `unsent` for one that never left the device; the page hears the report
-     * too (_onPacketsLost).
+     * lost (PostInterface "lost", RETICULUM_BEHAVIOUR.md §5.7), each named by
+     * its packet hash (bytes or hex) or by its request's id: lib/reticulum
+     * fails each request packet named that it handed on and that still waits
+     * for its answer, `lost`, with `unsent` for one that never left the
+     * device, unless its sender asked it not to (failOnLost false); the page
+     * hears the report, the packets' full hashes in hex (_onPacketsLost).
      */
     const reportLost = ({ packetHashes = [], reason = "the exchange failed", unsent = [] }) => {
+        const hexOf = (h) => (typeof h === "string" ? h : toHex(h));
         const all = links.flatMap((link) => link.requests);
+        const never = new Set(unsent.map(hexOf));
         const hashes = [];
         const neverLeft = [];
-        for (const h of packetHashes) {
-            const request = all.find((r) => r.packetHash === h || r.id === h);
-            const hash = request?.packetHash ?? h;
-            const left = !unsent.includes(h);
+        for (const named of packetHashes.map(hexOf)) {
+            const request = all.find((r) => (r.packetHash && toHex(r.packetHash) === named) || r.id === named);
+            const hash = request?.packetHash ? toHex(request.packetHash) : named;
+            const left = !never.has(named) && !never.has(hash);
             hashes.push(hash);
             if (!left) neverLeft.push(hash);
             if (!request || request.resource || request.state !== "delivered" || request.options.failOnLost === false) continue;
@@ -503,12 +523,19 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         self._onPacketsLost({ hashes, reason, unsent: neverLeft });
     };
     /** What the page holds of its endpoint here (lib/reticulum Endpoint):
-     *  path requests, the keys it knows (none), its links (the lib/lxmf ones:
-     *  none), and rfed.link as the shipped _ensureRfedLink opens it
-     *  (shippedRfedLinks), PENDING until the test brings it up. */
+     *  path requests, the keys it knows (those the page handed it,
+     *  remember()), its links (the lib/lxmf ones: none), and rfed.link as the
+     *  shipped _ensureRfedLink opens it (shippedRfedLinks), PENDING until the
+     *  test brings it up. */
+    const remembered = new Map();   // the keys the page handed the endpoint, by address
     const endpoint = {
         requestPath: async (hash) => { pathRequests.push(toHex(hash)); },
-        known: () => null,
+        known: (hash) => remembered.get(toHex(hash)) ?? null,
+        remember: ({ publicKey, name }) => track((async () => {
+            const known = { hashHex: addressHexOf(publicKey, name), identity: await Identity.fromPublicKey(Uint8Array.from(publicKey)) };
+            remembered.set(known.hashHex, known);
+            return known;
+        })()),
         links: () => [],
         openLink: (hash, options) => {
             const link = rfedLink(`link${links.length + 1}`, { shipped: true });
@@ -525,7 +552,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         _rfedLinks: new Map(), _rfedReopenArmed: new Set(["link"]), _rfedHello: null, _rfedNode: null, _rfedLxmfTerms: { ...TERMS },
         _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(), _rfedOpenedChannelHashes: new Set(),
         _rfedPullState: new Map(), _rfedLinkGeneration: 1,
-        _pendingTickets: new Map(), _pendingTimeouts: new Map(),
+        _pendingTickets: new Map(), _pendingTimeouts: new Map(), _lossWatch: new Map(),
         _distroUploads: new DistroUploads({
             now: () => Date.now(), log,
             setTimer: (fn, ms) => { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; },
@@ -601,7 +628,9 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         "async _handleDistroBlobNow(distroHash, blob)",
         "async _recordOfRead(message, method)",
         "_recordOf(event)",
+        "async _identityFor(sourceHex)",
         "_knownIdentity(sourceHex)",
+        "_requestKeptWhenLost(link, path, data, options, heardLost)",
         "async _handleDistroChannelSync(marker, facts)",
         "_learnDistroSibling(d, by, what)",
     ]);
@@ -611,6 +640,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         "async _oweDistroMessage({ fields, title = \"\", content = \"\", label, entry })",
         "_onPacketsLost({ hashes = [], reason, unsent = [] })",
         "_requestPath(hex, what = hex.slice(0, 12))",
+        "async _rememberLxmfKey(publicKey, endpoint = this._endpoint)",
     ]) installExact(self, env, signature);
     // The user's join and leave owe C once its packing and sealing end
     // (_sendDistroChannelSync does not wait for them): each resolves once
@@ -836,9 +866,10 @@ test("readChannelSync: no marker for other types and other shapes; an unusable 0
 });
 
 /** A C payload whose at_ms is the 64-bit `value` (a BigInt) written as
- *  `type`: 0xd3 (int 64, as the web writes it) or 0xcf (uint 64, as rmpv and
- *  umsgpack write it). lib/reticulum's msgpack writes the placeholder as
- *  uint 64 (its smallest form). */
+ *  `type`: 0xd3 (int 64, as the web wrote it before the switch, still read)
+ *  or 0xcf (uint 64, as the web writes it now, lib/reticulum's smallest form,
+ *  and as rmpv and umsgpack write it: switch decision 2). The placeholder is
+ *  written as uint 64. */
 function payloadAt(value, type) {
     const placeholder = 0x7fff_ffff_ffff_ffffn;
     const fields = new Map([[0xFB, DISTRO_CHANNEL_TYPE], [0xFC, ["join", "public.tea", placeholder]], [0xFD, "cd".repeat(16)]]);
@@ -853,7 +884,7 @@ function payloadAt(value, type) {
 test("readChannelSync: at_ms is an integer from 0 to 2^53 − 1 in any integer encoding; from 2^53 up it is no at_ms (§17.12 rule 4)", async () => {
     const INT64 = 0xd3, UINT64 = 0xcf;
     const atMs = (value, type) => readChannelSync(payloadAt(value, type));
-    // The same value from the web (int 64) and from a phone (uint 64) is one action.
+    // The same value in int 64 (the old web's form) and in uint 64 (today's web's and a phone's) is one action.
     assert.deepEqual(atMs(1_790_000_000_123n, INT64), atMs(1_790_000_000_123n, UINT64));
     assert.equal(atMs(1_790_000_000_123n, UINT64).sync.atMs, 1_790_000_000_123, "uint 64, as rmpv writes it");
     assert.equal(atMs(2n ** 53n - 1n, UINT64).sync.atMs, 2 ** 53 - 1, "2^53 − 1 as uint 64");
@@ -1130,7 +1161,9 @@ test("a /channel/delivery push is answered by what became of it: [true] for a po
     const elsewhere = await channelLxmPack("public.elsewhere", await Identity.create(), "not here", DN.ABSENT, Date.now());
     assert.deepEqual(await deliver(elsewhere.wire, [a]), [NOT_KEPT], "a channel this device has not joined");
     assert.deepEqual(await push(a, Rfed.PATH.CHANNEL_DELIVERY, [post.wire.subarray(0, 8), post.wire.subarray(16)]), Rfed.PUSH_INVALID, "a channel of 8 bytes");
-    assert.deepEqual(await push(a, "/delivery", post.wire), Rfed.PUSH_INVALID, "no push of the standard's");
+    // Decision 1 (switch-tests/SWITCH_ANSWERS.md): a request on a path that is
+    // no push gets no answer; the node's request times out (RFed.md §3.4).
+    assert.equal(await push(a, "/delivery", post.wire), null, "no push of the standard's: no answer");
     assert.equal(a.ChannelMsgStore.get(CH).length, 1);
 });
 
@@ -1479,16 +1512,14 @@ test("C is said sent when the node answers its Distro Sync [true], never when th
     const sent = () => a.events.filter((e) => e.kind === "distro-channel-sync-sent").map((e) => [e.detail.op, e.detail.how]);
     assert.deepEqual(sent(), [], "not sent while unanswered");
     assert.equal(a.syncs[0].answered, false, "its answer is waited for");
-    // lib/reticulum fails a request whose packet the exchange reports lost,
-    // unless its sender asks not to (failOnLost).
-    assert.notEqual(a.syncs[0].options.failOnLost, false, "and the exchange's report of its packet");
+    assert.equal(a.self._lossWatch.has(toHex(a.syncs[0].packetHash)), true, "and the exchange's report of its packet");
     assert.equal(a.prove(), true);
     await settle();
     assert.deepEqual(sent(), [["join", "packet"]]);
     assert.deepEqual(a.logged, [], "a proof in time is no §1 violation");
     assert.equal(a.timers.length, 1);
     assert.equal(a.timers[0].cleared, true, "the §1 watch stopped at the proof");
-    assert.equal(a.self._distroOutboxInFlight.size, 0, "nothing of it is in flight any more");
+    assert.equal(a.self._lossWatch.size, 0, "nothing of it is watched any more");
 });
 
 test("C whose packet the exchange lost is reported lost, never said sent, not sent again on that link, and still owed: it goes once when the link next comes up", async (t) => {
@@ -1503,7 +1534,7 @@ test("C whose packet the exchange lost is reported lost, never said sent, not se
     await settle();
     assert.deepEqual(a.sentEvents(), []);
     assert.deepEqual(a.events.filter((e) => e.kind === "error").map((e) => [e.detail.where, e.detail.message]),
-        [["distro-channel-sync", LOST]]);
+        [["distro-channel-sync", "its packet was lost (the exchange failed)"]]);
     assert.equal(a.uploads.length, 1, "no second upload of its own accord (DESIGN_PRINCIPLES §3)");
     assert.deepEqual(a.channels(), [], "the leave stands here whatever became of C");
     assert.deepEqual(a.owed(), [["channel", "leave", "public.tea", clock.now]], "still owed: the node never proved it");
@@ -2145,7 +2176,7 @@ test("disconnect() decides every upload still waiting for its proof, with no §1
     await a.self._sendDistroSentCopy("0123456789abcdef0123456789abcdef", "", "sent as the distro");
     await settle();
     assert.equal(a.uploads.length, 2, "both left");
-    assert.equal(a.self._distroOutboxInFlight.size, 2, "both wait for their proof");
+    assert.equal(a.self._lossWatch.size, 2);
     disconnectOf(a)();
     await settle();
     // Review of 9f058e9: the proofs' entries were dropped and the uploads
@@ -2629,7 +2660,7 @@ test("two flushes on one link: what the newer one uploaded and saw lost, the ear
     assert.deepEqual(carried(a), ["join public.other"], "CH is being built for this link already");
     a.reportLost({ packetHashes: [a.proofKeys[0]], reason: "the exchange failed" });
     await settle();
-    assert.deepEqual(errorsOf(a), [["distro-channel-sync", LOST]]);
+    assert.deepEqual(errorsOf(a), [["distro-channel-sync", "its packet was lost (the exchange failed)"]]);
     hold.release();                       // no link event after the loss
     await flush;
     await settle();
@@ -2674,7 +2705,6 @@ for (const [kind, make, what] of [
             // X: uploaded at once, on the link that is up.
             await make(a);
             await settle();
-            const x = a.env.DistroOutboxStore.list().at(-1);
             assert.deepEqual(carried(a), ["join public.yyy", what]);
             const hold = holdFirstBuild(a);
             // The link, STALE, is heard from again: the flush lists [Y, X];
@@ -2684,7 +2714,7 @@ for (const [kind, make, what] of [
             assert.deepEqual(hold.built, ["join public.yyy"]);
             a.reportLost({ packetHashes: [a.proofKeys[1]], reason: "the exchange failed again" });
             await settle();
-            assert.ok(a.logged.some(([, line]) => line.includes(lostLine(x))), "X's loss is said: still owed");
+            assert.ok(a.logged.some(([, line]) => line.includes("(the exchange failed again) — still owed: it goes when rfed.link is next up")));
             hold.release();
             await flush;
             await settle();
@@ -2732,7 +2762,6 @@ for (const [kind, make, what] of [
             await a.self.joinChannel("public.yyy");
             await make(a);
             await settle();
-            const x = a.env.DistroOutboxStore.list().at(-1);
             assert.deepEqual(carried(a), []);
             let link = a.link();
             if (earlier === "recovered") {
@@ -2754,7 +2783,7 @@ for (const [kind, make, what] of [
             // X, the earlier flush's upload, is reported lost now.
             a.reportLost({ packetHashes: [a.proofKeys[1]], reason: "the exchange failed again" });
             await settle();
-            assert.ok(a.logged.some(([, line]) => line.includes(lostLine(x))), "X's loss is said: still owed");
+            assert.ok(a.logged.some(([, line]) => line.includes("(the exchange failed again) — still owed: it goes when rfed.link is next up")));
             hold.release();
             await flush;
             await settle();
@@ -2827,7 +2856,7 @@ test("an upload whose build fails while a flush that listed it builds an earlier
     assert.deepEqual(builds.map((b) => b.what), [`join ${CH}`, "join public.yyy"]);
     builds[0].reject(new Error("the stamp could not be made"));
     await settle();
-    assert.deepEqual(errorsOf(a), [["distro-channel-sync", LOST], ["distro-channel-sync", "the stamp could not be made"]]);
+    assert.deepEqual(errorsOf(a), [["distro-channel-sync", "its packet was lost (the exchange failed)"], ["distro-channel-sync", "the stamp could not be made"]]);
     builds[1].resolve();
     await flush;
     await settle();
@@ -3000,7 +3029,8 @@ for (const [kind, makeOlder, makeNewer] of [
             a.reportLost({ packetHashes: [a.proofKeys[3]], reason: "the exchange failed for the newer" });
             await settle();
             if (after) await decideOlder(after);
-            assert.ok(a.logged.some(([level, line]) => level === "warn" && line.includes(lostLine(newer))), JSON.stringify(a.logged));
+            assert.ok(a.logged.some(([level, line]) => level === "warn"
+                && line.includes("(the exchange failed for the newer) — still owed: it goes when rfed.link is next up")), JSON.stringify(a.logged));
             hold.release();
             await flush;
             for (let i = 0; i < 4; i++) await settle();
@@ -3316,7 +3346,7 @@ test("C lost after its packet left (reported lost, none of it unsent) does not g
     a.reportLost({ packetHashes: [hash], reason: "the exchange failed", unsent: [] });
     await settle();
     const entry = theEntry(a);
-    assert.deepEqual(errorsOf(a), [["distro-channel-sync", LOST]], "a loss is a failure, and is reported");
+    assert.deepEqual(errorsOf(a), [["distro-channel-sync", "its packet was lost (the exchange failed)"]], "a loss is a failure, and is reported");
     assert.equal(a.self._distroUnproved.neverLeft(entry), false, "not a packet that never left");
     assert.equal(a.self._distroUnproved.at(entry), a.self._propComingUps, "its failure is recorded at the coming-up it was decided at");
 
@@ -3347,7 +3377,7 @@ test("a loss reported with part of the batch unsent is told apart packet by pack
     // One exchange failed: the join was in its batch, the sent-copy still queued behind it (PostInterface "lost": packetHashes, unsent).
     a.reportLost({ packetHashes: [joinHash, copyHash], reason: "Failed to fetch", unsent: [copyHash] });
     await settle();
-    assert.deepEqual(errorsOf(a), [["distro-channel-sync", LOST]], "only the one that left is a failure");
+    assert.deepEqual(errorsOf(a), [["distro-channel-sync", "its packet was lost (Failed to fetch)"]], "only the one that left is a failure");
     await a.exchangeBack();
     await settle();
     assert.equal(a.uploads.length, 3, "the sent-copy goes, once");
@@ -3400,7 +3430,7 @@ test("a never-left C that goes at a coming-up and is then lost after it left is 
     assert.equal(a.self._distroUnproved.neverLeft(entry), false, "an upload of it has begun");
     a.reportLost({ packetHashes: [a.syncs[0].packetHash], reason: "the exchange failed", unsent: [] });
     await settle();
-    assert.deepEqual(errorsOf(a), [["distro-channel-sync", LOST]], "it left, and was lost: a failure");
+    assert.deepEqual(errorsOf(a), [["distro-channel-sync", "its packet was lost (the exchange failed)"]], "it left, and was lost: a failure");
     await a.exchangeBack();
     await settle();
     assert.equal(a.uploads.length, 1, "no retry on a failure at the exchange's return");

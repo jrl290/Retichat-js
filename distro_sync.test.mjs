@@ -130,21 +130,27 @@ const METHODS = [
     "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)", "_dropMembershipOwedToOtherDistros()",
     "_distroOwedOutcome(entry, how, error)", "_distroOwedNeverLeft(entry, error)",
     "async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
-    "_uploadForDistro(link, syncData, entry)", "_onDistroSyncRefused(entry, read)",
+    "_uploadForDistro(link, syncData, entry)", "_requestKeptWhenLost(link, path, data, options, heardLost)",
+    "_onPacketsLost({ hashes = [], reason, unsent = [] })", "_onDistroSyncRefused(entry, read)",
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
 ];
 
 /**
  * A stand-in rfed.link as _uploadForDistro uses it (lib/reticulum's Link): a
  * request goes with request(path, data, options) and is given at once, in a
- * PendingRequest's shape (`sentAs`, `response`, its "delivered" event). One
- * that fits a packet (its data and about 28 bytes within the link MDU) is
- * handed on as a packet, "delivered" in a later microtask (the node holds
- * it at the send); a longer one goes as a request Resource, delivered when
- * the test says (`delivered()`). Its answer comes when the test settles it
- * (`answer`, `fail`). Every request lands in `requests`, with its data as
- * it goes on the link (`raw`, the packed value).
+ * PendingRequest's shape (`sentAs`, `packetHash`, `response`, its
+ * "delivered" event). One that fits a packet (its data and about 28 bytes
+ * within the link MDU) is handed on as a packet, "delivered" in a later
+ * microtask (the node holds it at the send); a longer one goes as a request
+ * Resource, delivered when the test says (`delivered()`). Its answer comes
+ * when the test settles it (`answer`, `fail`). `reportLost({ unsent })` is
+ * the exchange's report that its packet was lost, as lib/reticulum's request
+ * hears it: it fails at once (`lost`) unless it went with failOnLost false.
+ * Every request lands in `requests`, with its data as it goes on the link
+ * (`raw`, the packed value).
  */
+let sentPackets = 0;
+
 function rfedLink(requests) {
     const link = {
         state: LinkState.ACTIVE,
@@ -170,6 +176,11 @@ function rfedLink(requests) {
                 return request;
             }
             request.sentAs = request.raw.length + 28 <= LINK_MDU ? "packet" : "resource";
+            if (request.sentAs === "packet") request.packetHash = sha256Now(Buffer.concat([request.raw, Buffer.from(String(++sentPackets))]));
+            request.reportLost = ({ unsent = false } = {}) => {
+                if (request.options.failOnLost === false) return;
+                request.fail(Object.assign(new ReticulumError("lost", unsent ? "the request packet never left" : "the request packet was reported lost"), { unsent }));
+            };
             request.delivered = () => request.emit("delivered", request);
             if (request.sentAs === "packet") queueMicrotask(request.delivered);
             return request;
@@ -233,6 +244,7 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
         },
         _registerDistro: () => { registrations.push(DistroManager.lxmfDeliveryHash); return Promise.resolve(true); },
         _heardOn() {},
+        _lossWatch: new Map(),
     };
     install(self, env, METHODS);
     // A membership message is owed by a write the user's action starts and
@@ -248,6 +260,14 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
         await tick();
         return link;
     };
+    /** The exchange reports the packet of `request` lost (`unsent`: it never
+     *  left): lib/reticulum's request hears it, and so does the page, from
+     *  the exchange's "lost" (_followExchange: _onPacketsLost). */
+    const lose = (request, { unsent = false } = {}) => {
+        const hash = toHex(request.packetHash);
+        request.reportLost({ unsent });
+        self._onPacketsLost({ hashes: [hash], reason: "the exchange failed", unsent: unsent ? [hash] : [] });
+    };
     /** The link `link` closes: the page lets go of it, as its "closed" listener does (_ensureRfedLink). */
     const closed = (link) => {
         link.state = LinkState.CLOSED;
@@ -255,7 +275,7 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
         self._distroUploads.cut("rfed.link closed before the node answered it", link);
     };
     return {
-        self, env, storage, distro, hold, requests, minedOver, pathRequests, registrations, logged, events, hello, closed, derived, rfed,
+        self, env, storage, distro, hold, requests, minedOver, pathRequests, registrations, logged, events, hello, closed, lose, derived, rfed,
         owed: () => env.DistroOutboxStore.list(),
         errors: () => logged.filter(([level]) => level === "error").map(([, line]) => line),
         sendCopy: async (content = "hello from the web") => { await self._sendDistroSentCopy(R, "", content); await tick(); },
@@ -309,7 +329,8 @@ test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed whe
         assert.deepEqual(d.minedOver.map(({ material, target }) => [material.toString("hex"), target]), [[first.material.toString("hex"), 8]],
             `${kind}: one stamp, over the mark and the message, at what the node's lxmf.propagation asks (16) less its flexibility (8)`);
         assert.equal(request.options.watch, false, "the upload's own §1 watch (lib/distro_upload.js, from the request's \"delivered\"), not the link's");
-        assert.deepEqual(request.listened, ["delivered"], "the page hears when the node holds it (the request's \"delivered\")");
+        assert.deepEqual([...new Set(request.listened)], ["delivered"],
+            "the page hears when the node holds it (the request's \"delivered\": the upload's §1 watch starts, and its packet is watched for a loss report, _requestKeptWhenLost)");
 
         // No answer: still owed, and the next coming-up sends it again.
         request.fail(new ReticulumError("timeout", "the request timed out"));
@@ -338,14 +359,31 @@ test("a Distro Sync's request keeps waiting for the node's answer when the excha
     // answer, since the node may have taken the batch before the exchange
     // failed, and its [true] then is the truth (_uploadOwed's onLateProof:
     // owed no more, not sent again). lib/reticulum's request does that with
-    // failOnLost false; with its default a request whose packet is reported
-    // lost fails at once and a later answer is dropped.
+    // failOnLost false (the page's _requestKeptWhenLost); with its default a
+    // request whose packet is reported lost fails at once and a later answer
+    // is dropped.
     for (const kind of ["sent", "channel"]) {
         const d = await device();
         if (kind === "sent") await d.sendCopy(); else await d.join();
         await d.hello();
         assert.equal(d.requests.length, 1, `${kind}: sent`);
-        assert.equal(d.requests[0].options.failOnLost, false, `${kind}: a lost packet decided by the page while the request waits for the node's answer`);
+        const [request] = d.requests;
+        assert.equal(request.options.failOnLost, false, `${kind}: a lost packet decided by the page while the request waits for the node's answer`);
+        // The exchange that carried its packet failed: the request hears it, and so does the page.
+        d.lose(request);
+        await tick();
+        assert.deepEqual(harnessErrors(d), [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync", "its packet was lost (the exchange failed)"]],
+            `${kind}: decided by the page from the exchange's report, a loss, said`);
+        assert.equal(d.owed().length, 1, `${kind}: still owed`);
+        // The node had taken the batch before the exchange failed: its [true] comes after the report.
+        request.answer([true]);
+        await tick();
+        assert.deepEqual(d.owed(), [], `${kind}: the [true] after the report is the truth: owed no more`);
+        assert.deepEqual(d.events.filter((e) => e.kind !== "error").map((e) => [e.kind, e.detail.how]),
+            [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync-sent", "packet"]], `${kind}: and said proved`);
+        d.closed(request.link);
+        await d.hello();
+        assert.equal(d.requests.length, 1, `${kind}: nothing goes again at the next coming-up`);
     }
 });
 

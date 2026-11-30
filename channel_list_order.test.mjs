@@ -26,7 +26,7 @@ import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { lastMessageTime, sentTimeMs } from "./lib/day_markers.js";
-import { app, build, compile, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, install, memoryStorage, methodBody } from "./test_app_source.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
@@ -48,12 +48,16 @@ async function page(onScreen) {
     const names = { get: storage.sGet, set: storage.sSet };
     const touched = [];
     const me = await Identity.create();
+    // A poster's key, kept on its row, goes to the endpoint (_rememberLxmfKey):
+    // this page has none, so it goes nowhere.
+    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: onScreen, _endpoint: null };
+    install(self, { addressHexOf, PeerRatchets: { load: () => null }, console: quiet }, ["async _rememberLxmfKey(publicKey, endpoint = this._endpoint)"]);
     const handle = compile("async _handleChannelPacket(packetData)", {
         Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore, Date,
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch: (name) => touched.push(name) },
         ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs, OwnNames: { channel: null },
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
-    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: onScreen });
+    })(self);
     return { handle, touched, ChannelMsgStore };
 }
 

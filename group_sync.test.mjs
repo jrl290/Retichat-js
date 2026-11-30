@@ -31,6 +31,7 @@ import { Identity } from "./lib/reticulum/index.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
 import { packMessage, readMessage, validityOf, Validity, PayloadRefused, MAX_NESTING } from "./lib/lxmf/index.js";
+import { keyedAsPhones } from "./lib/lxmf/message.js";
 import { readHead, skipValue } from "./lib/msgpack_raw.js";
 import { refusal, refuseAsPython, isRefusal, NESTING_MAX_DEPTH } from "./lib/msgpack_keys.js";
 import { receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
@@ -77,12 +78,14 @@ async function received(packed, known = () => null) {
 }
 
 /** The fields of a packed payload as the privacy filter's first look reads
- *  them (lib/lxmf's peekFields: the payload decoded, its fourth element),
- *  before the message is read; groupInfoOf reads its group from them. */
+ *  them (lib/lxmf's peekFields: the payload decoded, its fourth element
+ *  keyed as readMessage keys it, keyedAsPhones), before the message is
+ *  read; groupInfoOf reads its group from them. */
 function peeked(payload) {
     try {
-        const value = msgpack.decode(Uint8Array.from(payload), { maxDepth: MAX_NESTING });
-        return Array.isArray(value) && value[3] instanceof Map ? value[3] : null;
+        const bytes = Uint8Array.from(payload);
+        const value = msgpack.decode(bytes, { maxDepth: MAX_NESTING });
+        return Array.isArray(value) && value[3] instanceof Map ? keyedAsPhones(bytes, value[3]) : null;
     } catch {
         return null;
     }
@@ -202,15 +205,16 @@ test("each op, with an empty and a full left: read exactly as the vector expects
     }
 });
 
-test("each op, with an empty and a full left: the web writes the vector's bytes, at_ms as an int 64 its one difference, packed and signed by D", async () => {
+test("each op, with an empty and a full left: the web writes the vector's bytes, packed and signed by D", async () => {
     for (const v of V.ops) {
         const fields = pack(groupSyncFields(v.sync, D, DEVICE));
-        assert.equal(asUint64AtMs(fields, 0).toString("hex"), v.fields_hex, `${v.name}: the fields`);
+        assert.equal(fields.toString("hex"), v.fields_hex, `${v.name}: the fields`);
         const packed = await packG(v.sync, v.timestamp);
         const want = hex(v.packed_hex);
         assert.ok(packed.subarray(0, 32).equals(want.subarray(0, 32)), `${v.name}: dest | src is D | D`);
         const payload = packed.subarray(96);
-        assert.equal(asUint64AtMs(payload, fieldsAt(payload)).toString("hex"), want.subarray(96).toString("hex"), `${v.name}: the payload`);
+        assert.equal(payload.toString("hex"), want.subarray(96).toString("hex"), `${v.name}: the payload`);
+        assert.equal(packed.toString("hex"), v.packed_hex, `${v.name}: the packed message, D's signature included`);
         // The web's own bytes are one message, signed by D and hashed as sent.
         const check = await readMessage(Uint8Array.from(packed));
         assert.equal(await validityOf(check, distro), Validity.VALIDATED, `${v.name}: D's signature`);
@@ -219,24 +223,29 @@ test("each op, with an empty and a full left: the web writes the vector's bytes,
     }
 });
 
-test("the web writes at_ms as an int 64 (0xd3), in the fields and in the packed G: each op", async () => {
+test("the web writes at_ms as a uint 64 (0xcf), the shared vectors' own form, in the fields and in the packed G: each op", async () => {
     for (const v of V.ops) {
         const fields = pack(groupSyncFields(v.sync, D, DEVICE));
-        assert.equal(fields[atMsOffset(fields, 0)], 0xd3, `${v.name}: the web writes at_ms as an int 64 in the fields`);
+        assert.equal(fields[atMsOffset(fields, 0)], 0xcf, `${v.name}: the web writes at_ms as a uint 64 in the fields`);
         const payload = (await packG(v.sync, v.timestamp)).subarray(96);
-        assert.equal(payload[atMsOffset(payload, fieldsAt(payload))], 0xd3, `${v.name}: and in the packed G`);
+        assert.equal(payload[atMsOffset(payload, fieldsAt(payload))], 0xcf, `${v.name}: and in the packed G`);
     }
 });
 
-test("the web's form is the vectors' accept_web_form_int64_at_ms byte for byte: the fields, the packed message with D's signature, and the hash", async () => {
+test("the int 64 form (the vectors' accept_web_form_int64_at_ms, the web's own before the switch) is still a form the web takes: the packed message with D's signature, its hash, its G read; what the web writes now differs from it only in at_ms's type byte", async () => {
     const v = V.variants.find((x) => x.name === "accept_web_form_int64_at_ms");
-    const fields = pack(groupSyncFields(v.sync, D, DEVICE));
-    assert.equal(Buffer.from(fields).toString("hex"), v.fields_hex);
-    const packed = await packG(v.sync, v.timestamp);
-    assert.equal(packed.toString("hex"), v.packed_hex);
-    assert.equal(toHex((await readMessage(Uint8Array.from(packed))).hash), v.hash_hex);
+    const int64 = hex(v.fields_hex);
+    assert.equal(int64[atMsOffset(int64, 0)], 0xd3, "the variant writes at_ms as an int 64");
+    assert.equal(pack(groupSyncFields(v.sync, D, DEVICE)).toString("hex"), asUint64AtMs(int64, 0).toString("hex"),
+        "the web's own fields for the same G: the variant's, at_ms a uint 64");
+    const packed = hex(v.packed_hex);
+    const message = await readMessage(Uint8Array.from(packed));
+    assert.ok(message, "read as a message");
+    assert.equal(await validityOf(message, distro), Validity.VALIDATED, "D's signature");
+    assert.equal(toHex(message.hash), v.hash_hex, "its hash");
+    assert.deepEqual(readGroupSync(packed.subarray(96), D), withReactionKeys(v.expected), "its G");
     const sealed = V.sealed.find((x) => x.name === "g_accept_web_form_int64_at_ms");
-    assert.equal(sealed.hash_hex, v.hash_hex, "the sealed web-form G is this message");
+    assert.equal(sealed.hash_hex, v.hash_hex, "the sealed int 64 G is this message");
 });
 
 test("every variant a Rust writer does not make is read as the vector expects", () => {
@@ -679,9 +688,9 @@ test("by is 0xFD as text, lowercased, when 0xFD is a str or a bin, else \"\": ab
  *  the message's Group id is no str of 32 hex. */
 const lxmfAccept = (() => {
     const body = methodBody("async lxmfAccept({ message, validity, method })").replaceAll("this.", "self.");
-    const step = new Function("RnsClient", "toHex", "console", "self", "asked", `return (async ({ message, validity, method }) => {${body}})(asked);`);
+    const step = new Function("RnsClient", "toHex", "groupEntriesOf", "console", "self", "asked", `return (async ({ message, validity, method }) => {${body}})(asked);`);
     const self = { acceptsMessage: () => true };
-    return (asked) => step({ _recordOf: receivedRecord }, toHex, { log() {} }, self, asked);
+    return (asked) => step({ _recordOf: receivedRecord }, toHex, groupEntriesOf, { log() {} }, self, asked);
 })();
 
 /** Whether the direct path keeps `packed` (signed by M, M's key known) past
@@ -711,7 +720,7 @@ test("the direct path reads a group id as the distro path does (SPEC §17.14): a
     assert.equal(groupInfo({ fields: new Map([[0x01, "x"]]) }), null, "no GROUP_ID: nothing to refuse");
 });
 
-test("the direct path takes a field number only from a msgpack integer key, as LXMF-rust (key_is), Android (readMap), iOS (readKey) and the distro path (groupEntriesOfPayload) take one: a float 160.0 is no 0xA0 and a float 1.0 in 0xD1 no key 1, so the message is a DM, never a group or refused; a uint 64 or int 64 key is the field", async () => {
+test("the direct path takes a field number only from a msgpack integer key, as LXMF-rust (key_is), Android (readMap), iOS (readKey) and the distro path (groupEntriesOfPayload) take one: a float 160.0 is no 0xA0 and a float 1.0 in 0xD1 no key 1, so the message is a DM, never a group or refused; a uint 64 or int 64 key is the field; the privacy filter's first look reads a float key inside 0xD1 as its number, and the record decides", async () => {
     const recall = (h) => (h === M ? member : null);
     const id = V.group.group_id;
     const f64 = (x) => { const b = Buffer.alloc(9); b[0] = 0xcb; b.writeDoubleBE(x, 1); return b.toString("hex"); };
@@ -719,31 +728,33 @@ test("the direct path takes a field number only from a msgpack integer key, as L
     const wide = (type, n) => type + n.toString(16).padStart(16, "0");
     const str = (s) => (s.length < 32 ? (0xa0 | s.length).toString(16) : "d9" + s.length.toString(16).padStart(2, "0")) + ascii(s);
     // [what, fields map, the group id every client reads (null: a DM)]
+    // [what, fields map, the group id every client reads (null: a DM), the
+    // group id the privacy filter's first look reads]. The look reads a float
+    // key inside 0xD1 as its number (the switch's decision 5): it sees a
+    // group where the record sees none, and the second step decides on the
+    // record, so such a message is judged a DM there, never a group message.
+    // A float key at the top level is no field at either step.
     const cases = [
-        ["float 64 160.0 for 0xA0, a valid id", "81" + f64(160) + str(id), null],
-        ["float 64 160.0 for 0xA0, \"xyz\"", "81" + f64(160) + str("xyz"), null],
-        ["float 32 160.0 for 0xA0", "81" + f32(160) + str(id), null],
-        ["float 64 1.0 for key 1 of 0xD1, a valid id", "81" + "ccd1" + "81" + f64(1) + str(id), null],
-        ["float 64 1.0 for key 1 of 0xD1, \"xyz\"", "81" + "ccd1" + "81" + f64(1) + str("xyz"), null],
-        ["float 64 1.0 for key 1 of 0xD1, beside an integer key 4 (the action)", "81" + "ccd1" + "82" + f64(1) + str(id) + "04" + str("accept"), null],
-        ["uint 64 0xA0", "81" + wide("cf", 0xa0) + str(id), id],
-        ["int 64 0xA0", "81" + wide("d3", 0xa0) + str(id), id],
-        ["uint 64 key 1 of 0xD1", "81" + "ccd1" + "81" + wide("cf", 1) + str(id), id],
+        ["float 64 160.0 for 0xA0, a valid id", "81" + f64(160) + str(id), null, null],
+        ["float 64 160.0 for 0xA0, \"xyz\"", "81" + f64(160) + str("xyz"), null, null],
+        ["float 32 160.0 for 0xA0", "81" + f32(160) + str(id), null, null],
+        ["float 64 1.0 for key 1 of 0xD1, a valid id", "81" + "ccd1" + "81" + f64(1) + str(id), null, id],
+        ["float 64 1.0 for key 1 of 0xD1, \"xyz\"", "81" + "ccd1" + "81" + f64(1) + str("xyz"), null, "xyz"],
+        ["float 64 1.0 for key 1 of 0xD1, beside an integer key 4 (the action)", "81" + "ccd1" + "82" + f64(1) + str(id) + "04" + str("accept"), null, id],
+        ["uint 64 0xA0", "81" + wide("cf", 0xa0) + str(id), id, id],
+        ["int 64 0xA0", "81" + wide("d3", 0xa0) + str(id), id, id],
+        ["uint 64 key 1 of 0xD1", "81" + "ccd1" + "81" + wide("cf", 1) + str(id), id, id],
     ];
-    // The privacy filter's first look, each case that reads otherwise.
-    const looks = [];
-    for (const [what, fieldsHex, want] of cases) {
+    for (const [what, fieldsHex, want, looked] of cases) {
         const payload = payloadWith(fieldsHex);
         const packed = await signedByMember(payload);
         const message = await received(packed, recall);
         assert.ok(message, `${what}: read`);
         assert.equal(await keptByGroupIdRule(packed), true, `${what}: not refused (the privacy filter's group id rule)`);
         assert.equal(groupInfo(message)?.groupId ?? null, want, `${what}: the handler's group id`);
-        const look = groupInfoOf(peeked(payload))?.groupId ?? null;
-        if (look !== want) looks.push(`${what}: ${look}`);
+        assert.equal(groupInfoOf(peeked(payload))?.groupId ?? null, looked, `${what}: the privacy filter's first look (lib/lxmf peekFields, read by groupInfoOf)`);
         const distro = GroupSync.groupEntriesOfPayload(payload);
         assert.deepEqual([distro.has_group_id, distro.group_id], [want !== null, want], `${what}: the distro path reads it so`);
         assert.equal(groupEntriesOf(message.groupFields).has_group_id, want !== null, `${what}: groupFields`);
     }
-    assert.deepEqual(looks, [], "the privacy filter's first look (lib/lxmf peekFields, read by groupInfoOf) reads the group id every client reads");
 });

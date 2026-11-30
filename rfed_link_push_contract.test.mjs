@@ -12,10 +12,11 @@
  *  - The pushes are the standard's two: `/channel/delivery [channel, post]`
  *    and `/lxmf/delivery bin`, the message going by the address it starts
  *    with (the Distro's, or the device's own). Today's `/delivery` and
- *    `/notify` pushes are gone with RFed version 3: a push on them, or on any
- *    path no push has, is answered `[false, "invalid"]`, and a `/notify`
- *    wake no longer runs /distro/pull (the node pushes what arrives; a hello
- *    lists what waits, §3.2).
+ *    `/notify` pushes are gone with RFed version 3: a request on them, or on
+ *    any path no push has, gets no answer (the device's link serves only the
+ *    two pushes), so the node's request times out, which §3.4 counts as not
+ *    delivered; and a `/notify` wake no longer runs /distro/pull (the node
+ *    pushes what arrives; a hello lists what waits, §3.2).
  *  - A request refused `no_identity` or `no_hello` closes the link it came
  *    on (§3.1), as ERROR_NO_IDENTITY (0xF0) on /channel/pull did, so the
  *    next link identifies and says hello; the close is ours, which re-opens
@@ -51,7 +52,6 @@ const hex = (b) => Buffer.from(b).toString("hex");
 const bytes = (n, k = 7) => Buffer.from(Array.from({ length: n }, (_, i) => (i * k) % 251));
 const quiet = { log() {}, warn() {}, error() {} };
 const rttMs = fn("rttMs", "link", {});
-const NO_ANSWER = "no answer: the request is still waiting";
 
 /**
  * A client of the shipped _ensureRfedLink and _onRfedLinkPush, with what
@@ -101,14 +101,7 @@ async function client(keep = {}) {
     };
     /** The node pushes `value` on `path` (RFed.md §3.4): resolves with the device's answer. */
     const push = (node, path, value) => node.request(path, value).response.then(({ data }) => data);
-    /** The answer to a push once nothing more happens, or NO_ANSWER. */
-    const answerOf = async (node, path, value) => {
-        let answer = NO_ANSWER;
-        push(node, path, value).then((data) => { answer = data; }, (e) => { answer = `failed: ${e.message}`; });
-        await pair.settle();
-        return answer;
-    };
-    return { pair, self, open, push, answerOf, handed, pulls: () => pulls };
+    return { pair, self, open, push, handed, pulls: () => pulls };
 }
 
 const message = (dest, body = "an encrypted LXMF message") => Buffer.concat([Buffer.from(dest, "hex"), Buffer.from(body)]);
@@ -182,12 +175,17 @@ test("a push not in the standard's form is answered [false, \"invalid\"] and han
     assert.deepEqual(c.handed, [], "the app is not handed what is not the standard's");
 });
 
-test("today's pushes (/delivery, /notify) and any path no push has are answered [false, \"invalid\"]; a /notify wake pulls nothing", async () => {
+test("today's pushes (/delivery, /notify) and any path no push has get no answer, so the node's request times out: not delivered (RFed.md §3.4); a /notify wake pulls nothing", async () => {
     const c = await client();
     const { node } = await c.open();
-    for (const path of ["/delivery", "/notify", "/lxmf/deliver", Rfed.PATH.CHANNEL_PUBLISH]) {
-        assert.deepEqual(await c.answerOf(node, path, message(DISTRO)), [false, "invalid"], path);
-    }
+    const paths = ["/delivery", "/notify", "/lxmf/deliver", Rfed.PATH.CHANNEL_PUBLISH];
+    const outcomes = paths.map((path) => node.request(path, message(DISTRO)).response
+        .then(() => `${path}: answered`, (e) => `${path}: ${e.code}`));
+    await c.pair.settle();
+    // Past the requests' own wait (RETICULUM_BEHAVIOUR.md §9.3: six round
+    // trips and 11.25 s for the response to begin).
+    await c.pair.advance(30);
+    assert.deepEqual(await Promise.all(outcomes), paths.map((path) => `${path}: timeout`), "no answer: each request times out at the node");
     assert.deepEqual(c.handed, []);
     assert.equal(c.pulls(), 0, "no /distro/pull on a wake: the node pushes what arrives (§3.4), and a hello lists what waits (§3.2)");
 });

@@ -477,6 +477,7 @@ test("an established rfed.link that closes under us re-opens exactly once", asyn
     assert.equal(c.links[1].state, LinkState.PENDING);
     assert.equal(c.self._rfedReopenArmed.has("link"), false, "the one-shot flag is consumed");
     assert.ok(c.log.error.some((l) => /timed out/.test(l)), "a TIMEOUT close is logged as an error, so the re-open does not hide it");
+    assert.ok(c.log.log.some((l) => /closed under us \(timeout: /.test(l)), "the re-open names the close: its code and reason");
 
     // The re-open never establishes (a lost LINKREQUEST): nothing re-tries it.
     await c.closeUnder(c.links[1], "timeout");
@@ -495,6 +496,7 @@ test("an established rfed.link that closes under us re-opens exactly once", asyn
     await c.establish(c.links[2]);
     await c.closeUnder(c.links[2], "node");
     assert.equal(c.links.length, 4, "a LINKCLOSE from the node re-opens it once too");
+    assert.ok(c.log.log.some((l) => /closed under us \(closed: /.test(l)), "named as the node's close");
     await c.closeUnder(c.links[3], "timeout");
     assert.equal(c.links.length, 4);
 });
@@ -1187,6 +1189,10 @@ test("a new rfed.link identifies, then says /hello [true, nil]; the node knows t
         "Reticulum takes in the identify before the request behind it (§3.1 item 4): the hello finds this device known");
     assert.deepEqual(c.destinations, ["link"], "at the node's rfed.link");
     assert.equal(c.self._rfedLinks.get("link"), link);
+    // The link's round trip, reported as it comes up, is the connection's
+    // speed the library's §1 watches go by (API.md, §2.7).
+    assert.equal(c.pair.client.connectionRoundTrip, link.rtt, "the round trip of the link to the RFed node, reported");
+    assert.equal(c.pair.client.fastConnection, true, "an in-process link is a fast connection");
 });
 
 test("nothing else goes on the link before the hello's answer, and the link is not up before [true, ...]", async () => {
