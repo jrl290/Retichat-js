@@ -18,7 +18,11 @@
 // RFED_POST_COST (the stamp cost the RFed node asks of a channel post; 8 by
 // default, more to watch a post's stamp being made), APP_DIR (a folder to
 // serve the web client from, such as an extracted git archive of another
-// commit; by default this checkout).
+// commit; by default this checkout), PHP_MAX_PACKET_BYTES (the PHP node's
+// [http] max_packet_bytes, as a live node sets it; its own default when
+// unset), PHP_RELAY (1: a second PHP node in front, which the web client
+// uses, peered with the first, which alone has the gateway rnsd: as
+// selectiv's node relays through retichat.com's).
 //
 // POST /e2e/serve {"dir": folder, "inject": script or null} serves the web
 // client from another folder at the same origin, so a reload takes a user's
@@ -28,7 +32,7 @@
 // other than this checkout is served; of this checkout, only the client's.
 // No RNS instance ever uses ~/.reticulum.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, copyFileSync } from 'node:fs';
 import http from 'node:http';
@@ -209,7 +213,7 @@ function serveApp(port, { peer, info, onStop }) {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(value));
     };
-    if (url.pathname === '/config.json') return json(200, { exchangeUrl: info.nodeUrl, announceIntervalMs: 300000 });
+    if (url.pathname === '/config.json') return json(200, { exchangeUrl: info.clientNodeUrl ?? info.nodeUrl, announceIntervalMs: 300000 });
     if (url.pathname === '/e2e/info') return json(200, info);
     if (url.pathname === '/e2e/command' && req.method === 'POST') {
       peer.command(JSON.parse(body));
@@ -275,16 +279,43 @@ async function main() {
   console.log(`work folder: ${work}`);
   const [phpPort, tcpPort, appPort] = [await freePort(), await freePort(), await freePort()];
   const nodeUrl = `http://127.0.0.1:${phpPort}`;
+  const maxPacketBytes = process.env.PHP_MAX_PACKET_BYTES ? Number.parseInt(process.env.PHP_MAX_PACKET_BYTES, 10) : null;
+  const relayed = process.env.PHP_RELAY === '1';
+  const frontPort = relayed ? await freePort() : null;
+  const frontUrl = relayed ? `http://127.0.0.1:${frontPort}` : null;
 
-  const nodeDir = path.join(work, 'php');
-  cpSync(path.join(post, 'php', 'src'), path.join(nodeDir, 'src'), { recursive: true });
-  writeFileSync(
-    path.join(nodeDir, 'src', 'config.toml'),
-    [`host_url = "${nodeUrl}"`, '[storage]', 'backend = "sqlite"', `sqlite_path = "${path.join(nodeDir, 'node.sqlite')}"`, `log_path = "${path.join(nodeDir, 'router.log')}"`, '[maintenance]', 'interface_stale_after_seconds = 60', ''].join('\n'),
-  );
-  start('php', phpBinary, ['-S', `127.0.0.1:${phpPort}`, '-t', path.join(nodeDir, 'src'), path.join(nodeDir, 'src', 'index.php')], { cwd: nodeDir });
+  // A PHP node: its own copy of php/src and SQLite; with a peer, an
+  // [interfaces] entry naming it, as the live nodes are laid out.
+  const phpNode = (name, url, port, peer = null) => {
+    const dir = path.join(work, name);
+    cpSync(path.join(post, 'php', 'src'), path.join(dir, 'src'), { recursive: true });
+    writeFileSync(
+      path.join(dir, 'src', 'config.toml'),
+      [
+        `host_url = "${url}"`,
+        '[storage]', 'backend = "sqlite"', `sqlite_path = "${path.join(dir, 'node.sqlite')}"`, `log_path = "${path.join(dir, 'router.log')}"`,
+        ...(maxPacketBytes ? ['[http]', 'idle_exchange_interval_ms = 1000', 'max_batch_packets = 64', `max_packet_bytes = ${maxPacketBytes}`] : []),
+        '[maintenance]', 'interface_stale_after_seconds = 60',
+        ...(peer ? ['[interfaces]', `[[${peer.name}]]`, 'type = PostInterface', 'enabled = yes', `node_url = "${peer.url}"`, `wake_url = "${url}/v1/wake"`, 'bitrate = 62500', 'mtu = 500'] : []),
+        '',
+      ].join('\n'),
+    );
+    start(name, phpBinary, ['-S', `127.0.0.1:${port}`, '-t', path.join(dir, 'src'), path.join(dir, 'src', 'index.php')], { cwd: dir });
+    return dir;
+  };
+  const nodeDir = phpNode('php', nodeUrl, phpPort, relayed ? { name: 'FrontNode', url: frontUrl } : null);
   await waitFor('the PHP node answering /health', 20, () => health(nodeUrl));
-  console.log(`PHP node: ${nodeUrl}`);
+  console.log(`PHP node: ${nodeUrl}${maxPacketBytes ? `, max_packet_bytes ${maxPacketBytes}` : ''}`);
+  if (relayed) {
+    const frontDir = phpNode('php-front', frontUrl, frontPort, { name: 'GatewayNode', url: nodeUrl });
+    await waitFor('the front PHP node answering /health', 20, () => health(frontUrl));
+    // Each registers at the other, as `php index.php initialize` does on a host.
+    for (const dir of [nodeDir, frontDir]) {
+      const done = spawnSync(phpBinary, [path.join(dir, 'src', 'index.php'), 'initialize'], { cwd: dir, encoding: 'utf8' });
+      if (done.status !== 0) throw new Error(`php index.php initialize in ${dir}: ${done.stderr || done.stdout}`);
+    }
+    console.log(`front PHP node: ${frontUrl}, relaying through ${nodeUrl}${maxPacketBytes ? `, max_packet_bytes ${maxPacketBytes}` : ''}`);
+  }
 
   const rnsdDir = path.join(work, 'rnsd');
   mkdirSync(path.join(rnsdDir, 'interfaces'), { recursive: true });
@@ -295,9 +326,10 @@ async function main() {
     ['[reticulum]', '  enable_transport = True', '  share_instance = No', '[logging]', '  loglevel = 4', '[interfaces]', '  [[Stock Port]]', '    type = TCPServerInterface', '    enabled = yes', '    listen_ip = 127.0.0.1', `    listen_port = ${tcpPort}`, '  [[PHP Node]]', '    type = PostInterface', '    enabled = yes', `    node_url = ${nodeUrl}`, '    mode = gateway', ''].join('\n'),
   );
   start('rnsd', path.join(venv, 'bin', 'rnsd'), ['--config', rnsdDir]);
+  // Relayed, the front node is already one of the node's online interfaces.
   await waitFor("rnsd's PostInterface registering at the node", 30, async () => {
     const h = await health(nodeUrl);
-    return h && h.php_interface_registry.summary.online >= 1;
+    return h && h.php_interface_registry.summary.online >= (relayed ? 2 : 1);
   });
   console.log('rnsd: registered at the PHP node');
   checkPostInterfaceLoaded(rnsdDir, source);
@@ -328,7 +360,7 @@ async function main() {
     console.log(`RFed node: identity ${rfed.status.identity}, status ${JSON.stringify(rfed.status.destinations)}`);
   }
 
-  const info = { nodeUrl, peer: { destination: ready.destination, identity: ready.identity }, propagationNode: nodeAnnounce.destination, rfed: rfed ? rfed.status : null };
+  const info = { nodeUrl, clientNodeUrl: frontUrl ?? nodeUrl, maxPacketBytes, peer: { destination: ready.destination, identity: ready.identity }, propagationNode: nodeAnnounce.destination, rfed: rfed ? rfed.status : null };
   let stopping = false;
   const stop = async () => {
     if (stopping) return;
