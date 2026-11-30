@@ -3,6 +3,11 @@
 James saw this on selectiv with the shared-session build (2026-11-30). This note is
 what the rig shows, and what the client now logs. No behaviour has changed.
 
+**Update, the same day:** James sees the same failure on retichat.com, which
+runs the old client, and in the iOS app. So it isn't the new client's: it is
+on the home node's side or on the way there, and the coordinator is following
+it there. The reproduction stopped at that, and the logging below stays.
+
 ## What the rig shows
 
 The rig (switch-tests/app-e2e/run.js) now takes two options:
