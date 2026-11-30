@@ -48,7 +48,7 @@ import { Emitter } from "./lib/reticulum/emitter.js";
 import { hkdf, sha256 } from "./lib/reticulum/crypto.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressOf, destinationHash, sha256 as sha256Now } from "./lib/hashes.js";
-import { Field, packMessage, propagationStamp } from "./lib/lxmf/index.js";
+import { Field, packMessage, StampMaker, PROPAGATION_STAMP_ROUNDS } from "./lib/lxmf/index.js";
 import { DISTRO_SENT_TYPE, reactionField } from "./lib/message_fields.js";
 import { setSentHash } from "./lib/retichat_field.js";
 import { readHead } from "./lib/msgpack_raw.js";
@@ -624,7 +624,7 @@ async function stampValue(workblock, stamp) {
 
 test("the page's Distro Sync stamp is LXMF's propagation stamp over the mark and the message, worth what the RFed node asks: what a node of the standard validates (LXStamper.validate_pn_stamp)", async () => {
     const self = { ...withoutBackup(), _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 6, flexibility: 2, limit: null }, _endpoint: null };
-    install(self, { Buffer, Identity, Rfed, sGet: () => null, propagationStamp, sha256: sha256Now, Harness: { error() {} }, console: { log() {}, warn() {}, error() {} } },
+    install(self, { Buffer, Identity, Rfed, sGet: () => null, StampMaker, PROPAGATION_STAMP_ROUNDS, sha256: sha256Now, Harness: { error() {} }, console: { log() {}, warn() {}, error() {} } },
         ["async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
             "async _computePropagationStamp(material, target)"]);
     self._propagationStampTarget = () => assert.fail("a Distro Sync names its worth: never the propagation node's");

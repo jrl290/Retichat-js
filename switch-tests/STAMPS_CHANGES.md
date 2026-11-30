@@ -1,17 +1,23 @@
-# Message stamps: what changed in app.js and lib/lxmf (web-stamps, 2026-11-29)
+# Message stamps: what changed in app.js and lib/lxmf (web-stamps)
 
-`LXMF_BEHAVIOUR.md` §8.4, "Making a stamp for a recipient", and James's
-decision of 2026-11-29, which §8.4 does not say yet (the coordinator has it
-for the description): no Cancel button; a max stamp setting, with an
-estimate of the time a stamp takes; and a real indicator of the stamp part
-of a send. Above the setting, Send asks first, saying how long the stamp
-takes here; the setting starts at 20.
+`LXMF_BEHAVIOUR.md` §8.4, "Making a stamp for a recipient", §8.3,
+"Propagation stamps", and James's decisions, which the description does not
+say yet (the coordinator has them):
+
+- 2026-11-29: no Cancel button; a max stamp setting, with an estimate of the
+  time a stamp takes; above the setting, Send asks first, saying how long
+  the stamp takes here; the setting starts at 20.
+- 2026-11-30: no progress bar and no time left: a message a stamp is being
+  made for shows a distinct stamping mark, a rubber stamp in place of the
+  hourglass. The same for propagation stamps: the propagation node's stamp
+  is made the same way, in a Web Worker, and its message shows the same
+  mark while it is made.
 
 The tests that compile `app.js` methods one by one need the new members
-below in their sandboxes, and a stand-in for lib/lxmf's `send()` needs its
-new parts. What the tests check about the web client's behaviour stays,
-except where §8.4 moves a wait: a send, and its waits, start once the
-message's stamp is on it.
+below in their sandboxes (the hot paths call them with `?.`), and a
+stand-in for lib/lxmf's `send()` needs its new parts. What the tests check
+about the web client's behaviour stays, except where §8.4 moves a wait: a
+send, and its waits, start once the message's stamp is on it.
 
 ## lib/lxmf
 
@@ -26,22 +32,28 @@ message's stamp is on it.
   `OutgoingMessage` with:
   - `ready`: a Promise of the message (with its stamp) once the stamp is on
     it and its send starts; it rejects when the send fails before that;
-  - `state` `"stamping"` while the work goes on or waits its turn (set
-    within `send()` itself), and `stampCost`;
-  - `stampProgress`: `{ cost, tries, expected, startedAt }` once its work
-    has started (`expected` is 2^cost, the tries a stamp takes on average),
-    null while it waits its turn; and the events `stamping` (`{ cost }`),
-    `stamp-progress` (that object) and `stamped` (the stamped message);
-    after `ready`, `outgoing.message` is the stamped message;
+  - `state` `"stamping"` while its message stamp is made or waits its turn
+    (set within `send()` itself); after `ready`, `outgoing.message` is the
+    stamped message;
+  - `stamping`: `{ cost, for }` while a stamp that takes work is being made
+    for it, or waits its turn, null otherwise; `for` is `'recipient'`
+    (§8.4, before the message goes) or `'node'` (§8.3, before its upload to
+    the propagation node). Each such stamp is a `stamping` event (that
+    object) when it is asked for, then a `stamped` event (the same) once it
+    is made; one never made ends with the send's `failed`;
   - a message asked to go `opportunistic` goes `direct` when its stamp takes
     it past 295 bytes of content.
+- The propagation node's stamp (§8.3) is made by `client.nodeStamps`, a
+  `StampMaker` of its own, so a long message stamp never holds an upload
+  back. Cancelling a propagated send while its stamp is made stops the work.
 - `LxmfClient.costAskedBy(hash)`: the cost the address asks (1 to 254), or
   null. `ticketFor(hash)` as before; both take bytes or hex.
-- `StampMaker` (`client.stamps`): stamps of work one at a time, in the order
-  asked, in a Web Worker (`stamp_worker.js`), on the page where there is no
-  Worker. Progress about four times a second. `measure({ fresh })`: how
-  fast stamps are made here, `{ triesPerSecond, workblockSeconds }`, in a
-  worker of its own, kept until asked `fresh`; `estimateSeconds(cost)`.
+- `StampMaker` (`client.stamps`, `client.nodeStamps`): stamps of work one at
+  a time, in the order asked, in a Web Worker (`stamp_worker.js`), on the
+  page where there is no Worker. `make(material, cost, rounds)` gives
+  `{ done, cancel(why) }`. `measure({ fresh })`: how fast stamps are made
+  here, `{ triesPerSecond, workblockSeconds }`, in a worker of its own,
+  kept until asked `fresh`; `estimateSeconds(cost)`. No progress is told.
 - The tries draw their candidates from 64 KB of random bytes at a time: a
   worker makes about 1.9 million tries a second where it made 557,000 with
   a draw of 32 bytes for each try.
@@ -51,23 +63,29 @@ message's stamp is on it.
 ## New members of RnsClient
 
 - `_stampingSends` (a Map: message id → `{ contactHash, outgoing }`): the
-  DMs whose stamp is being made.
-- `_stampProgress` (a Map: message id → its `stampProgress`) and
-  `_onStampProgress` (listeners), `onStampProgress(fn)`.
+  DMs whose message stamp is being made.
+- `_stampingNow` (a Map: message id → how many of its sends wait for a
+  stamp), `isStamping(msgId)`, and `_showStamping(outgoing,
+  conversationHash, messageId)`: follows a send's `stamping` and `stamped`
+  (and `failed`), counts it, and redraws the conversation's marks.
+- `_postEnvelopes` (a Map: an envelope's LXMF hash → `{ groupId, postId }`):
+  a Group post's envelopes while they are handed to delivery.
 - `_stampAllowance` (`{ contactHash, cost }` or null): the user's yes to a
   stamp above the setting, taken by their next send to that contact.
 - `maxStampCost()` (20 unless set; stored as `maxStampCost`),
   `setMaxStampCost(value)` (1 to 254; also lib/lxmf's), `stampAskedAbove(
   contactHash)` (`{ cost, max }` or null), `allowStamp(contactHash, cost)`,
-  `stampEstimate(cost, { fresh })`, `stampState(msgId)` (`{ text, fraction
-  }` for the bubble).
+  `stampEstimate(cost, { fresh })`.
 - `_followStamp(outgoing, contactHash, messageId)`: when `outgoing.state` is
   `"stamping"`, sets the record `"queued"`, `waitFor: "stamp"` and
-  `stamping: true`, adds it to `_stampingSends`, follows its progress, and
-  redraws. When `outgoing.ready` settles it sets `stamping: false` and
-  `lxmfStamp` (hex, or `""` for none), and moves a record still waiting for
-  its stamp to `"sending"`; when it rejects, the record fails with
-  `sendError` (why: above the max stamp setting, or the stamp not made).
+  `stamping: true`, adds it to `_stampingSends`, and redraws. When
+  `outgoing.ready` settles it sets `stamping: false` and `lxmfStamp` (hex,
+  or `""` for none), and moves a record still waiting for its stamp to
+  `"sending"`; when it rejects, the record fails with `sendError` (why:
+  above the max stamp setting, or the stamp not made).
+
+Gone since 2026-11-30: `_stampProgress`, `_onStampProgress`,
+`onStampProgress`, `stampState`.
 
 ## Changed methods
 
@@ -76,15 +94,23 @@ message's stamp is on it.
   (within the setting, or allowed) is stored `"queued"`, `waitFor:
   "stamp"` from the start, not `"sending"`. `_dispatchMessage` the same.
 - `_sendPacket`: passes `maxStampCost: record.stampAllowed` when allowed,
-  calls `_followStamp`, adds its listeners as before, then `await
-  outgoing.ready`, so `_dispatchMessage` arms the propagated copy's wait
-  and the 30 s ceiling only once the stamp is made. A stand-in `send()` must
-  give `ready` and `message`, and a `state` other than `"stamping"` when
-  there is no stamp to make.
+  calls `_followStamp` and `_showStamping`, adds its listeners as before,
+  then `await outgoing.ready`, so `_dispatchMessage` arms the propagated
+  copy's wait and the 30 s ceiling only once the stamp is made. A stand-in
+  `send()` must give `ready` and `message`, and a `state` other than
+  `"stamping"` when there is no stamp to make.
 - `_propagateMessage`: puts the direct message's stamp (`record.lxmfStamp`)
   on the copy with `withStamp`; `""` sends it with `stamp: null`; none
-  recorded calls `_followStamp` on the copy's send. A copy with attachments
+  recorded calls `_followStamp` on the copy's send. Every copy's send is
+  followed by `_showStamping` (the node's stamp). A copy with attachments
   counts a stamp still to come against the node's per-sync limit.
+- `_sendGroupEnvelope` keeps a post's envelope in `_postEnvelopes`;
+  `_deliverGroupEnvelope` takes it out and follows its direct send and its
+  copy with `_showStamping` on the post's record, looked up when the first
+  stamp is asked for.
+- `_computePropagationStamp` (Distro Sync): made by lib/lxmf's
+  `nodeStamps` (a `StampMaker` of its own before connect), with
+  `PROPAGATION_STAMP_ROUNDS`, not on the page; at cost 0, 32 zero bytes.
 - `sendReaction` and `_dispatchReaction`: above the setting only with the
   user's yes; without one it is not sent, nor applied.
 - `connect()`: lib/lxmf's `maxStampCost` is the setting.
@@ -104,48 +130,53 @@ message's stamp is on it.
   composer says why.
 - Settings: "Message stamps", Max stamp, with "A stamp of cost N takes about
   T on this device, on average", measured afresh when Settings opens.
-- The DM bubble of a message waiting for its stamp: the hourglass, "Not
-  sent yet: it waits its turn for the stamp the recipient asks for." or
-  "Not sent yet: making the stamp the recipient asks for, about T left.",
-  and a bar of the work done against the work expected; past it, "It is
-  taking longer than usual: a stamp is found by chance." Both go once it
-  goes (`_updateMsgStatusDOM`). No Cancel button.
+- The status mark of the user's messages: `App._shownStatus(m)` is
+  `"stamping"` while a stamp is being made for the message, or waits its
+  turn (a DM waiting for its message stamp; any message with
+  `RnsClient.isStamping`, queued or sending), otherwise its status.
+  `_statusIcon("stamping")` is an em space that style.css draws a rubber
+  stamp over (`.msg-status.stamping`, pressing down and lifting; still for
+  reduced motion), with the hover text "Making a stamp for this message"
+  (`_statusTitle`). The bubble, `_updateMsgStatusDOM`,
+  `_syncOpenChatStatuses` and the status redraw in `_wire` show
+  `_shownStatus`. No note, no bar, no time left, no Cancel button.
 - `_packDM` is unchanged, its signature too.
 
-## Results (2026-11-29, web-stamps)
+## Results
+
+2026-11-29 (the max stamp setting, with the progress bar since removed):
 
 - `npm test`: 1,356 tests, 1,330 pass, 26 skipped (the page tests), none
-  failing; `npm run test:full`: 1,356 of 1,356.
-- LXMF end to end against stock `rnsd` with PostInterface, a stock peer and
-  `lxmd`: 29 of 29 in Node and 29 of 29 in the browser. The stock peer asks
-  a cost in its announce and enforces it: a message stamped at cost 8 is
-  taken; one with a short stamp is proved, then dropped; at cost 40 (no
-  highest cost set) the work goes on until the send is cancelled, nothing
-  reaching the peer, the page responsive meanwhile, and its progress told
-  about four times a second from the worker; with a highest cost of 20, a
-  stamp of 40 is refused at once, and nothing is sent; the device's speed
-  is measured; the peer's ticket replaces the stamp at cost 40, with no
-  work; a nil in the next announce replaces the cost.
-- The real app in a browser, with the local RFed node and the stock peer:
-  Settings shows the section, 20, and the estimate. At cost 21, Send asked
-  "Stock peer asks for a stamp of cost 21 with each message, above your max
-  stamp of 20 (Settings). Making it takes about 1 second on this device, on
-  average, and the message waits until it is made. Make the stamp and
-  send?". Declined, nothing was sent, the draft stayed, and the composer
-  said why. Accepted, the bubble showed the hourglass, the note and the bar
-  (0%, 22%, 45%, 68%, 91%, "about 1 second left"), then sending and proved,
-  the note and bar gone; stock took it. At cost 16 nothing was asked; the
-  stamp was made and the message proved and taken.
-- Earlier, with the Cancel the coordinator asked for (since removed): the
-  DM stayed not yet sent and the next stamp in line started on a cancel.
+  failing; `npm run test:full`: 1,356 of 1,356. The LXMF end to end
+  against stock: 29 of 29 in Node and in the browser. The real app: the
+  question at cost 21 (declined: nothing sent; accepted: stamped and taken
+  by stock); at cost 16 nothing asked.
+
+2026-11-30 (the stamping mark; the node's stamp in the worker):
+
+- `npm test`: 1,356 tests, 1,330 pass, 26 skipped, none failing; `npm run
+  test:full`: 1,356 of 1,356. One root test's sandbox gained `StampMaker`
+  and `PROPAGATION_STAMP_ROUNDS` for the Distro Sync stamp (a subagent,
+  under the old-tests rule; what it checks is unchanged).
+- The LXMF end to end against stock: 28 of 28 in Node and 28 of 28 in the
+  browser (the progress check went with the progress). The upload to the
+  stock lxmd tells its stamp, `stamping node 10` then `stamped node 10`,
+  made in a Web Worker in the browser.
+- The real app, with the local RFed node (it asks 16 with a flexibility of
+  8, so its stamp is made at 8) and the stock peer: at cost 24 (the max
+  set to 24), the bubble showed the stamp mark, with its hover text, for
+  the 5 to 9 s the stamp took, then sending, then ✓✓, stock taking it.
+  With the peer offline and asking none, the message showed sending; 5 s
+  later its copy for the node had its stamp made (cost 8, 1,000 rounds, by
+  `nodeStamps`), the mark showing for 49 ms; then sending, then ✓ once the
+  node took it.
 
 ## Open
 
-- A Group post to a member who asks a stamp within the setting stays
-  "sending" while that member's stamp is made; above it, that member is not
-  sent it and the post shows failed. Members are Retichat clients, which ask
-  no cost today.
+- Channel posts' stamps (RFed.md §4.2) are still made on the page, with
+  yields.
+- The max stamp setting covers what contacts ask; the propagation node's
+  stamp is made whatever it asks (the stock lxmd here announces 13 with a
+  flexibility of 3, so the web client stamps at 10).
 - A page in the background makes stamps more slowly (a hidden tab here: a
-  few times slower); the time left follows the live speed.
-- Propagation stamps (§8.3, to the node) are still made on the page, with
-  yields, as before; they could use the same worker.
+  few times slower).

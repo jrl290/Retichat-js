@@ -804,12 +804,55 @@ html, body {
 .msg-status.proved      { color: var(--primary); opacity: 1; }
 .msg-status.sent        { color: var(--primary); opacity: 0.7; }
 .msg-status.failed      { color: var(--danger); opacity: 1; }
+/* A stamp being made for it (LXMF_BEHAVIOUR.md §8.3, §8.4): a rubber stamp
+   that presses down and lifts while the work goes on. The span's text is a
+   space; the stamp is drawn by its ::before, the line it leaves by its
+   ::after. */
+.msg-status.stamping {
+    --stamp-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 12'%3E%3Ccircle cx='8' cy='2.6' r='2.6'/%3E%3Crect x='6.4' y='4' width='3.2' height='4'/%3E%3Crect x='1.5' y='7.6' width='13' height='4.4' rx='1.1'/%3E%3C/svg%3E");
+    position: relative;
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    vertical-align: -0.15em;
+    color: var(--text-secondary);
+    opacity: 0.9;
+}
+.msg-status.stamping::before,
+.msg-status.stamping::after {
+    content: "";
+    position: absolute;
+    background: currentColor;
+}
+.msg-status.stamping::before {
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 76%;
+    -webkit-mask: var(--stamp-icon) center / contain no-repeat;
+    mask: var(--stamp-icon) center / contain no-repeat;
+    animation: stamp-press 1.4s ease-in-out infinite;
+}
+.msg-status.stamping::after {
+    left: 6%;
+    right: 6%;
+    bottom: 0;
+    height: 12%;
+    border-radius: 1px;
+}
+@keyframes stamp-press {
+    0%, 50%, 100% { transform: translateY(0); }
+    25%           { transform: translateY(14%); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .msg-status.stamping::before { animation: none; }
+}
 /* On the light theme the outgoing bubble is --primary itself, and
    --text-secondary and --danger come out as dark as it: every mark but the
    hourglass vanished into the bubble (Retichat-js #2). There they take the
    bubble's text colour, told apart by glyph and opacity as above, and the
    failed cross a red pale enough to read on the blue. */
-[data-theme="light"] .msg-row.own .msg-status:is(.sending, .propagated, .sent, .proved) {
+[data-theme="light"] .msg-row.own .msg-status:is(.sending, .stamping, .propagated, .sent, .proved) {
     color: var(--bubble-out-text);
 }
 [data-theme="light"] .msg-row.own .msg-status.failed { color: #FFB8B8; }
@@ -984,10 +1027,6 @@ a.msg-file:hover { border-color: var(--primary); }
     line-height: 1.35;
     color: var(--warning);
     margin-top: 2px;
-}
-/* LXMF_BEHAVIOUR.md §8.4: the bar of a stamp being made, in the transfer bar's look. */
-.msg-stamp-progress span {
-    background: var(--warning);
 }
 .msg-progress {
     width: 120px;

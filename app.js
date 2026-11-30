@@ -30,7 +30,7 @@ import { PostInterface } from "./lib/post/post_interface.js";
 import {
     LxmfClient, Field, Validity, packMessage, readMessage, validityOf, withStamp, StampMaker, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
     DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, transientIdOf, openLxmfData,
-    readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
+    readPropagationAppData, DELIVERY_LIMIT_BYTES, PROPAGATION_STAMP_ROUNDS,
 } from "./lib/lxmf/index.js";
 import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha256, truncatedHash } from "./lib/hashes.js";
 import { messageRecord, receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
@@ -2638,10 +2638,14 @@ const RnsClient = {
     // The DMs whose stamp is being made (LXMF_BEHAVIOUR.md §8.4), by message
     // id: { contactHash, outgoing }. Deleting the conversation cancels them.
     _stampingSends: new Map(),
-    // The progress of each DM's stamp while it is made (lib/lxmf
-    // stampProgress), by message id, and who follows it (the bubble).
-    _stampProgress: new Map(),
-    _onStampProgress: [],
+    // The messages a stamp is being made for now, or waits its turn
+    // (LXMF_BEHAVIOUR.md §8.3, §8.4), by message id: how many of their sends
+    // wait for one (_showStamping). Their bubbles show it (App._shownStatus).
+    _stampingNow: new Map(),
+    // A Group post's envelopes, by their LXMF hash, while they are handed to
+    // delivery: { groupId, postId }, so the stamps made for them show on the
+    // post (_sendGroupEnvelope, _deliverGroupEnvelope).
+    _postEnvelopes: new Map(),
     // The user's yes to a stamp above the max stamp setting, for their next
     // send to that contact (App._askAboveMaxStamp): { contactHash, cost }.
     _stampAllowance: null,
@@ -4003,10 +4007,14 @@ const RnsClient = {
      * transient id SHA-256(material), a workblock of 1,000 rounds,
      * LXMF_BEHAVIOUR.md §8.3) at `target`, the RFed node's LXMF cost less its
      * flexibility. Resolves to a Buffer, or null when it could not be made.
+     * Made as every propagation stamp is (lib/lxmf's nodeStamps: off the
+     * page where it can, one at a time); at cost 0, 32 zero bytes.
      */
     async _computePropagationStamp(material, target) {
         try {
-            return Buffer.from(await propagationStamp(sha256(material), target));
+            if (!(target > 0)) return Buffer.alloc(32);
+            const maker = this._lxmf?.nodeStamps ?? (this._nodeStampMaker ??= new StampMaker());
+            return Buffer.from(await maker.make(sha256(material), target, PROPAGATION_STAMP_ROUNDS).done);
         } catch (e) {
             console.warn("[retichat] Stamp computation error:", e.message);
             return null;
@@ -4427,20 +4435,32 @@ const RnsClient = {
         return maker.estimateSeconds(cost, { fresh });
     },
 
-    /** What a DM waiting for its stamp shows: `{ text, fraction }`, the
-     *  share of the work expected that is done, null until its work starts.
-     *  A stamp is found by chance, so it may come before the bar is full,
-     *  or after. */
-    stampState(msgId) {
-        const p = this._stampProgress.get(msgId);
-        if (!p) return { text: "Not sent yet: it waits its turn for the stamp the recipient asks for.", fraction: null };
-        if (p.tries >= p.expected) return { text: "Not sent yet: making the stamp the recipient asks for. It is taking longer than usual: a stamp is found by chance.", fraction: 1 };
-        const elapsed = (Date.now() - p.startedAt) / 1000;
-        const left = p.tries > 0 && elapsed > 0 ? (p.expected - p.tries) / (p.tries / elapsed) : null;
-        return { text: `Not sent yet: making the stamp the recipient asks for${left === null ? "" : `, ${stampTime(left)} left`}.`, fraction: p.tries / p.expected };
+    /** Whether a stamp is being made for message `msgId` now, or waits its
+     *  turn (LXMF_BEHAVIOUR.md §8.3, §8.4): its bubble shows it. */
+    isStamping(msgId) {
+        return this._stampingNow.has(msgId);
     },
 
-    onStampProgress(fn) { this._onStampProgress.push(fn); },
+    /** Follows the stamps lib/lxmf makes for `outgoing`, one of the sends of
+     *  message `messageId` in conversation `conversationHash`: the
+     *  recipient's (§8.4) and the propagation node's (§8.3). While one is
+     *  being made, or waits its turn, the message is stamping (isStamping);
+     *  its bubble is redrawn as that starts and ends. */
+    _showStamping(outgoing, conversationHash, messageId) {
+        let shown = false;
+        const show = (on) => {
+            if (on === shown) return;
+            shown = on;
+            const count = (this._stampingNow.get(messageId) ?? 0) + (on ? 1 : -1);
+            if (count > 0) this._stampingNow.set(messageId, count);
+            else this._stampingNow.delete(messageId);
+            this._onMsg.forEach(fn => fn(null, conversationHash));
+        };
+        if (outgoing.stamping) show(true);
+        outgoing.on("stamping", () => show(true));
+        outgoing.on("stamped", () => show(false));
+        outgoing.once("failed", () => show(false));
+    },
 
     /** LXMF_BEHAVIOUR.md §8.4 for a DM's send (its direct attempt, or a
      *  propagated copy with no stamp decided yet): while lib/lxmf makes its
@@ -4457,18 +4477,11 @@ const RnsClient = {
             this._stampingSends.set(messageId, { contactHash, outgoing });
             // Not yet sent: queued for its stamp, never "sending" meanwhile.
             MsgStore.update(contactHash, messageId, { status: "queued", waitFor: "stamp", stamping: true });
-            console.log(`[retichat] ⛏️ Making a stamp of cost ${outgoing.stampCost} for ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} before it goes`);
-            // Its progress, for the bubble's bar.
-            if (outgoing.stampProgress) this._stampProgress?.set(messageId, outgoing.stampProgress);
-            outgoing.on("stamp-progress", (progress) => {
-                this._stampProgress?.set(messageId, progress);
-                this._onStampProgress?.forEach(fn => fn(contactHash, messageId, progress));
-            });
+            console.log(`[retichat] ⛏️ Making a stamp of cost ${outgoing.stamping?.cost} for ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} before it goes`);
             this._onMsg.forEach(fn => fn(null, contactHash));
         }
         const forget = () => {
             if (this._stampingSends.get(messageId)?.outgoing === outgoing) this._stampingSends.delete(messageId);
-            this._stampProgress?.delete(messageId);
         };
         outgoing.ready.then((message) => {
             forget();
@@ -4631,6 +4644,9 @@ const RnsClient = {
             ...(record.stampAllowed ? { maxStampCost: record.stampAllowed } : {}),
         });
         if (decided === undefined) this._followStamp(outgoing, contact.destHash, outMsg.id);
+        // Its bubble shows the stamps made for it: the propagation node's
+        // (§8.3), and the recipient's when none was decided (§8.4).
+        this._showStamping?.(outgoing, contact.destHash, outMsg.id);
         // Until it is handed on, a direct proof stops it (_dispatchMessage).
         this._propagationCopies.set(outMsg.id, outgoing);
         const forgetCopy = () => { if (this._propagationCopies.get(outMsg.id) === outgoing) this._propagationCopies.delete(outMsg.id); };
@@ -6271,6 +6287,7 @@ const RnsClient = {
         // Above the max stamp setting only with the user's yes (stampAllowed).
         const outgoing = this._lxmf.send(message, { method, ...(record?.stampAllowed ? { maxStampCost: record.stampAllowed } : {}) });
         this._followStamp(outgoing, contactHash, messageId);
+        this._showStamping?.(outgoing, contactHash, messageId);
         this._followTransfer(outgoing, contactHash, messageId, "direct");
         outgoing.once("delivered", (how) => {
             // A delivery notification is _onDeliveryNotification's; a proof
@@ -7404,6 +7421,8 @@ const RnsClient = {
             content: String(content ?? ""),
             fields: msgFields,
         });
+        // A post's envelope: the stamps made for it show on the post.
+        if (fields.groupPostId) this._postEnvelopes?.set(message.hashHex, { groupId: fields.groupId, postId: fields.groupPostId });
         const delivery = this._deliverGroupEnvelope(
             memberHash,
             message,
@@ -7425,6 +7444,21 @@ const RnsClient = {
     _deliverGroupEnvelope(memberHash, message, onDelivered = null) {
         const deliveryKey = `${memberHash}:${crypto.randomUUID()}`;
         const evidence = new GroupDeliveryEvidence(memberHash);
+        // The post this envelope carries, if it is one of the user's posts
+        // (_sendGroupEnvelope): the stamps made for its sends show on the
+        // post's bubble (LXMF_BEHAVIOUR.md §8.3, §8.4). Its record is looked
+        // up when the first of them is asked for: most sends make none.
+        const post = this._postEnvelopes?.get(message.hashHex);
+        this._postEnvelopes?.delete(message.hashHex);
+        const showStamping = (outgoing) => {
+            if (!post) return;
+            const follow = () => {
+                const record = GroupMsgStore.get(post.groupId).find(m => m.dir === "out" && m.postId === post.postId);
+                if (record) this._showStamping?.(outgoing, post.groupId, record.id);
+            };
+            if (outgoing.stamping) follow();
+            else outgoing.once("stamping", follow);
+        };
         const fulfill = method => {
             if (!evidence.fulfill(method)) return;
             if (method === "direct" && onDelivered) onDelivered();
@@ -7437,6 +7471,7 @@ const RnsClient = {
         const propagate = (sent = null) => {
             if (evidence.settled || !this._lxmf) return;
             const copy = this._lxmf.send(sent ?? message, { method: "propagated", ...(sent && !sent.stamp ? { stamp: null } : {}) });
+            showStamping(copy);
             copy.once("sent", () => fulfill("propagation"));
             copy.once("failed", (error) => {
                 console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error);
@@ -7449,6 +7484,7 @@ const RnsClient = {
             return evidence.promise;
         }
         const direct = this._lxmf.send(message, { method: "direct" });
+        showStamping(direct);
         // LXMF_BEHAVIOUR.md §8.4: the fallback's wait starts once the
         // envelope's stamp, if it takes one, is made. A stamp that could not
         // be made leaves the copy to make its own, as the fallback always
@@ -12171,13 +12207,12 @@ const App = {
      *  ({label, secondary}), null for DMs and own messages. */
     _buildMsgBubble(m, sender = null) {
         const isOwn = m.dir === "out";
-        const statusIcon = isOwn ? this._statusIcon(m.status) : "";
+        // Its status, or that a stamp is being made for it (_shownStatus).
+        const shown = isOwn ? (this._shownStatus?.(m) ?? m.status) : "";
+        const statusIcon = isOwn ? this._statusIcon(shown) : "";
         // A send in progress shows its transfer (0.10 + 0.90 x the Resource's
         // fraction), as iOS's bar does (4744376).
         const progress = isOwn && m.status === "sending" ? RnsClient._sendTransfers.progressOf(m.id) : null;
-        // LXMF_BEHAVIOUR.md §8.4: a DM not yet sent while its stamp is made,
-        // with how far the work is and the time left (RnsClient.stampState).
-        const stamp = isOwn && m.status === "queued" && m.waitFor === "stamp" ? RnsClient.stampState?.(m.id) : null;
         // The text in an element of its own, whose white-space keeps its
         // line breaks (.msg-text; lib/message_text.js).
         const text = bubbleText(m.content);
@@ -12193,11 +12228,9 @@ const App = {
                     text ? h("div", { className: "msg-text" }, text) : null,
                     progress !== null ? this._buildProgressBar(progress) : null,
                     isOwn && m.status === "failed" && m.sendError ? h("div", { className: "msg-attach-note" }, `Not sent: ${m.sendError}`) : null,
-                    stamp ? h("div", { className: "msg-attach-note msg-stamp-note" }, stamp.text) : null,
-                    stamp && stamp.fraction !== null ? this._buildStampBar(stamp.fraction) : null,
                     h("div", { className: "msg-meta" },
                         h("span", { className: "msg-time" }, fmtTime(m.timestamp)),
-                        statusIcon ? h("span", { className: `msg-status ${m.status}`, "data-msg-status": m.status }, statusIcon) : null,
+                        statusIcon ? h("span", { className: `msg-status ${shown}`, "data-msg-status": shown, ...this._statusTitle?.(shown) }, statusIcon) : null,
                         this._buildReactionMarks(m),
                     ),
                 ),
@@ -12475,31 +12508,6 @@ const App = {
     _buildProgressBar(progress) {
         return h("div", { className: "msg-progress", title: `${Math.round(progress * 100)}%` },
             h("span", { style: { width: `${Math.round(progress * 100)}%` } }));
-    },
-
-    /** The bar of a stamp being made: the transfer bar's look. */
-    _buildStampBar(fraction) {
-        const bar = this._buildProgressBar(fraction);
-        bar.classList.add("msg-stamp-progress");
-        return bar;
-    },
-
-    /** A DM's stamp moved on (RnsClient.onStampProgress): its note and bar
-     *  follow, in place, while it waits for its stamp. */
-    _updateStampDOM(msgId) {
-        const row = document.querySelector(`.msg-row[data-msg-id="${msgId}"]`);
-        if (!row || row.querySelector(".msg-status")?.getAttribute("data-msg-status") !== "queued") return;
-        const state = RnsClient.stampState(msgId);
-        const note = row.querySelector(".msg-stamp-note");
-        if (note) note.textContent = state.text;
-        if (state.fraction === null) return;
-        const bar = row.querySelector(".msg-stamp-progress");
-        if (bar) {
-            bar.title = `${Math.round(state.fraction * 100)}%`;
-            bar.firstChild.style.width = `${Math.round(state.fraction * 100)}%`;
-            return;
-        }
-        (note ?? row.querySelector(".msg-meta"))?.after(this._buildStampBar(state.fraction));
     },
 
     /** A transfer of an outgoing message moved (RnsClient.onSendProgress):
@@ -13100,10 +13108,26 @@ const App = {
         if (ml) ml.scrollTop = ml.scrollHeight;
     },
 
+    /** The status a message of the user's shows: "stamping" while a stamp
+     *  is being made for it, or waits its turn (LXMF_BEHAVIOUR.md §8.4, the
+     *  recipient's; §8.3, the propagation node's, for its copy through the
+     *  node), until it is delivered; otherwise its status. */
+    _shownStatus(m) {
+        const stamping = (m.status === "queued" && m.waitFor === "stamp")
+            || ((m.status === "queued" || m.status === "sending") && RnsClient.isStamping?.(m.id));
+        return stamping ? "stamping" : m.status;
+    },
+
+    /** The hover text of a status mark that needs one, as attributes. */
+    _statusTitle(status) {
+        return status === "stamping" ? { title: "Making a stamp for this message" } : {};
+    },
+
     /** Returns the icon character for a given message status. */
     _statusIcon(status) {
         switch (status) {
-            case "queued":      return "⏳";  // hourglass — not sent yet: waiting for initialization, the propagation link, or its stamp
+            case "queued":      return "⏳";  // hourglass — not sent yet: waiting for initialization or the propagation link
+            case "stamping":    return "\u2003"; // a rubber stamp, drawn by style.css over this space — a stamp is being made for it
             case "sending":     return "●";   // filled dot — awaiting proof
             case "propagated":  return "✓";   // single check — stored at propagation node
             case "proved":      return "✓✓";  // double check — direct proof received
@@ -14663,14 +14687,10 @@ const App = {
     _updateMsgStatusDOM(contactHash, msgId, newStatus, record = null) {
         const row = document.querySelector(`.msg-row[data-msg-id="${msgId}"]`);
         if (!row) return;
-        // A send's bar goes once it is no longer sending, and a failed one
-        // says why when it knows. A stamp's note and bar go once it no
-        // longer waits for its stamp (LXMF_BEHAVIOUR.md §8.4).
-        if (newStatus !== "queued") {
-            row.querySelector(".msg-stamp-note")?.remove();
-            row.querySelector(".msg-stamp-progress")?.remove();
-        }
-        if (newStatus !== "sending") row.querySelector(".msg-progress")?.remove();
+        // A send's bar goes once it is no longer sending (a stamp being made
+        // for its copy leaves it: the transfer goes on), and a failed one
+        // says why when it knows.
+        if (newStatus !== "sending" && newStatus !== "stamping") row.querySelector(".msg-progress")?.remove();
         if (newStatus === "failed" && record?.sendError && !row.querySelector(".msg-send-error")) {
             row.querySelector(".msg-meta")?.before(h("div", { className: "msg-attach-note msg-send-error" }, `Not sent: ${record.sendError}`));
         }
@@ -14685,6 +14705,7 @@ const App = {
                 const span = document.createElement("span");
                 span.className = `msg-status ${newStatus}`;
                 span.setAttribute("data-msg-status", newStatus);
+                if (newStatus === "stamping") span.title = this._statusTitle?.(newStatus).title ?? "";
                 span.textContent = icon;
                 meta.appendChild(span);
             }
@@ -14707,9 +14728,10 @@ const App = {
             if (m.dir !== "out") continue;
             const row = rows.get(m.id);
             if (!row) continue;
-            const shown = row.querySelector(".msg-status")?.getAttribute("data-msg-status") ?? "";
-            const want = this._statusIcon(m.status) ? m.status : "";
-            if (shown !== want) this._updateMsgStatusDOM(id, m.id, m.status, m);
+            const onScreen = row.querySelector(".msg-status")?.getAttribute("data-msg-status") ?? "";
+            const status = this._shownStatus?.(m) ?? m.status;
+            const want = this._statusIcon(status) ? status : "";
+            if (onScreen !== want) this._updateMsgStatusDOM(id, m.id, status, m);
         }
     },
 
@@ -14749,7 +14771,7 @@ const App = {
                     const msgs = GroupMsgStore.get(peerHash);
                     for (const m of msgs) {
                         if (m.dir !== "out") continue;
-                        this._updateMsgStatusDOM(peerHash, m.id, m.status);
+                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status);
                     }
                 } else if (ChannelStore.get(peerHash)) {
                     const msgs = ChannelMsgStore.get(peerHash);
@@ -14761,7 +14783,7 @@ const App = {
                     const msgs = MsgStore.get(peerHash);
                     for (const m of msgs) {
                         if (m.dir !== "out") continue;
-                        this._updateMsgStatusDOM(peerHash, m.id, m.status, m);
+                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status, m);
                     }
                 }
                 return;
@@ -14823,12 +14845,6 @@ const App = {
             if (this.state.view !== "main" || this.state.activeHash !== convHash) return;
             this._checkDayTurn();
             this._updateMsgProgressDOM(msgId, progress);
-        });
-
-        // A DM's stamp moved on: its note and bar follow, in the open chat.
-        RnsClient.onStampProgress((convHash, msgId) => {
-            if (this.state.view !== "main" || this.state.activeHash !== convHash) return;
-            this._updateStampDOM(msgId);
         });
 
         // An attachment could not be saved to IndexedDB: its bubble says so.
