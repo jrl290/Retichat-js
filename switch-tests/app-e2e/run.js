@@ -16,12 +16,21 @@
 // ../Reticulum-post), RETICULUM_VENV (by default ../.venv), PHP_BINARY
 // (default php), E2E_DIR (the work folder; a new temporary one by default),
 // RFED_POST_COST (the stamp cost the RFed node asks of a channel post; 8 by
-// default, more to watch a post's stamp being made).
+// default, more to watch a post's stamp being made), APP_DIR (a folder to
+// serve the web client from, such as an extracted git archive of another
+// commit; by default this checkout).
+//
+// POST /e2e/serve {"dir": folder, "inject": script or null} serves the web
+// client from another folder at the same origin, so a reload takes a user's
+// profile from one client to another (an upgrade, or a rollback); "inject"
+// is a script the page runs before anything else (/e2e/inject.js), such as
+// one that takes WebCrypto's Ed25519 and X25519 away. Every file of a folder
+// other than this checkout is served; of this checkout, only the client's.
 // No RNS instance ever uses ~/.reticulum.
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
+import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, copyFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -180,8 +189,12 @@ class PeerControl {
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
-  '.json': 'application/json', '.css': 'text/css; charset=utf-8', '.png': 'image/png',
+  '.json': 'application/json', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.woff2': 'font/woff2',
 };
+// Where the web client is served from (APP_DIR, or POST /e2e/serve), and the
+// script put in front of its page.
+const served = { dir: process.env.APP_DIR ? path.resolve(process.env.APP_DIR) : repo, inject: null };
 
 /** The web client's files, its config.json, and the peer's control. */
 function serveApp(port, { peer, info, onStop }) {
@@ -211,16 +224,36 @@ function serveApp(port, { peer, info, onStop }) {
       json(200, {});
       return onStop();
     }
+    if (url.pathname === '/e2e/serve' && req.method === 'POST') {
+      const { dir, inject = null } = JSON.parse(body || '{}');
+      const folder = dir ? path.resolve(dir) : repo;
+      if (!existsSync(path.join(folder, 'index.html'))) return json(400, { error: `no index.html in ${folder}` });
+      served.dir = folder;
+      served.inject = inject;
+      console.log(`  [rig] serving the web client from ${folder}${inject ? ', with a script in front' : ''}`);
+      return json(200, { dir: folder, inject: Boolean(inject) });
+    }
+    if (url.pathname === '/e2e/inject.js') {
+      res.writeHead(200, { 'Content-Type': TYPES['.js'], 'Cache-Control': 'no-store' });
+      return res.end(served.inject ?? '');
+    }
+    const root = served.dir;
     const name = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
-    const file = path.normalize(path.join(repo, name));
+    const file = path.normalize(path.join(root, name));
     const allowed = ['index.html', 'app.js', 'style.css', 'retichat-icon.png'].map((f) => path.join(repo, f));
-    const ok = allowed.includes(file) || file.startsWith(path.join(repo, 'lib') + path.sep);
-    if (!ok || !existsSync(file)) {
+    const ok = root === repo
+      ? allowed.includes(file) || file.startsWith(path.join(repo, 'lib') + path.sep)
+      : file.startsWith(root + path.sep) && !path.relative(root, file).split(path.sep).some((part) => part.startsWith('.'));
+    if (!ok || !existsSync(file) || !statSync(file).isFile()) {
       res.writeHead(404);
       return res.end('not found');
     }
+    let content = readFileSync(file);
+    if (served.inject && file === path.join(root, 'index.html')) {
+      content = Buffer.from(content.toString('utf8').replace(/<head([^>]*)>/i, (head) => `${head}\n<script src="/e2e/inject.js"></script>`));
+    }
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-    res.end(readFileSync(file));
+    res.end(content);
   });
   server.listen(port, '127.0.0.1');
   return server;
