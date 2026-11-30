@@ -19,24 +19,38 @@ const hex = bytes.toHex;
 const utf8 = bytes.utf8;
 const text = (b) => new TextDecoder().decode(b);
 
-// The longest the page went without running a task over `ms`, measured with
-// MessageChannel tasks, which a hidden tab does not slow as it slows timers.
+// The longest the page went without running a task over `ms`. In a browser
+// it is measured with MessageChannel tasks, which a hidden tab does not slow
+// as it slows timers; in Node with setImmediate, since a MessageChannel
+// ping-pong there never lets a timer run, and the stamp work on the page
+// yields through one.
 async function longestPauseDuring(ms) {
-  const channel = new MessageChannel();
+  let channel = null;
+  let pending = null;
+  const next = typeof setImmediate === 'function'
+    ? (fn) => setImmediate(fn)
+    : (fn) => {
+        if (!channel) {
+          channel = new MessageChannel();
+          channel.port1.onmessage = () => pending();
+        }
+        pending = fn;
+        channel.port2.postMessage(null);
+      };
   let longest = 0;
   let last = performance.now();
   const end = last + ms;
   await new Promise((resolve) => {
-    channel.port1.onmessage = () => {
+    const tick = () => {
       const now = performance.now();
       longest = Math.max(longest, now - last);
       last = now;
       if (now >= end) return resolve();
-      channel.port2.postMessage(null);
+      next(tick);
     };
-    channel.port2.postMessage(null);
+    next(tick);
   });
-  channel.port1.close();
+  if (channel) channel.port1.close();
   return Math.round(longest);
 }
 

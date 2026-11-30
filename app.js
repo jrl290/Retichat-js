@@ -4422,9 +4422,9 @@ const RnsClient = {
 
     /** The average time a stamp of `cost` takes on this device, in seconds,
      *  from this device's speed, measured once. */
-    stampEstimate(cost) {
+    stampEstimate(cost, { fresh = false } = {}) {
         const maker = this._lxmf?.stamps ?? (this._stampMeter ??= new StampMaker());
-        return maker.estimateSeconds(cost);
+        return maker.estimateSeconds(cost, { fresh });
     },
 
     /** What a DM waiting for its stamp shows: `{ text, fraction }`, the
@@ -13291,8 +13291,9 @@ const App = {
         // Up to it a stamp is made without asking; above it Send asks first.
         // The estimate is this device's: its speed, measured once.
         const estimate = h("div", { className: "field-hint", id: "cfg-max-stamp-estimate" }, "Measuring this device…");
+        let measured = false; // measured afresh as Settings opens, then kept
         const showEstimate = (cost) => {
-            RnsClient.stampEstimate(cost).then((seconds) => {
+            RnsClient.stampEstimate(cost, { fresh: !measured }).then((seconds) => {
                 estimate.textContent = `A stamp of cost ${cost} takes about ${stampTime(seconds)} on this device, on average. Each step up doubles it.`;
             }, () => { estimate.textContent = "The time a stamp takes here could not be measured."; });
         };
@@ -13318,6 +13319,7 @@ const App = {
             ),
         );
         showEstimate(RnsClient.maxStampCost());
+        measured = true;
 
         // ---- Appearance ----
         body.appendChild(
