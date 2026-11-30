@@ -2820,9 +2820,8 @@ const RnsClient = {
     _stopWhy: null,
     _pageHooks: null,
     _rfedOpenedChannelHashes: new Set(),
-    // The name of the channel whose screen is open, or null: the UI's to
-    // say (App._wire sets it).
-    // Whether channel `name` is open on screen (in any tab): the UI sets it.
+    // Whether channel `name` is open on screen: the UI's to say (App sets
+    // it; in the session's worker, whether any tab shows it).
     channelOnScreen: (name) => false,
     // channelHash → { inFlight, morePending, gen }: gen is the rfed.link
     // generation of the last pull that completed.
@@ -11348,8 +11347,11 @@ const SessionWorker = {
                 return { group };
             }
         }
+        // Only what a tab forwards (SessionViewBridge.CALLS, and the
+        // setting it keeps too): the session's interface to its tabs.
         const [owner, name] = path.split(".");
-        if (owner !== "RnsClient" || typeof RnsClient[name] !== "function") throw new Error(`the session has no ${path}`);
+        const forwarded = owner === "RnsClient" && (SessionViewBridge.CALLS.includes(name) || name === "setMaxStampCost");
+        if (!forwarded || typeof RnsClient[name] !== "function") throw new Error(`the session has no ${path}`);
         return RnsClient[name](...args);
     },
 
