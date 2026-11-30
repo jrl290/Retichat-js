@@ -37,6 +37,7 @@ import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import {
     Field, KEPT, DELIVERY_LIMIT_BYTES, packMessage, readMessage, newNotificationTicket, notificationTicketOf, lxmfData, transientIdOf, reactionField,
+    withStamp,
 } from "./lib/lxmf/index.js";
 import { addressHexOf } from "./lib/hashes.js";
 import { readReaction, setAttachmentFields } from "./lib/message_fields.js";
@@ -65,11 +66,18 @@ function at(ms, fn) {
 
 // ── the propagated copy is the direct message ───────────────────────────────
 
-/** lib/lxmf's client as app.js uses it to send: every message it is given, and how. */
+/**
+ * lib/lxmf's client as app.js uses it to send: every message it is given, and
+ * how. No cost is asked here (LXMF_BEHAVIOUR.md §8.4), so a send's `ready`
+ * gives its message, with no stamp, a microtask later, as lib/lxmf does.
+ */
 function sendingClient() {
     const sent = [];
-    const outgoing = () => ({ on() {}, once() {}, uploading: false });
-    return { sent, client: { addressHex: null, send: (message, { method }) => { sent.push({ message, method }); return outgoing(); } } };
+    const outgoing = (message) => ({
+        on() {}, once() {}, uploading: false, state: "queued", stampCost: null, message,
+        ready: new Promise((resolve) => queueMicrotask(() => resolve(message))),
+    });
+    return { sent, client: { addressHex: null, send: (message, { method }) => { sent.push({ message, method }); return outgoing(message); } } };
 }
 
 /** The real _sendPacket, _propagateMessage, _packDM and _signerFor over the real MsgStore on `storage`, sending as `me`. */
@@ -79,7 +87,7 @@ function makeSender({ storage, me }) {
     const env = {
         MsgStore, Harness, Buffer, IdMgr: { id: me },
         ContactStore: { setReachable() {} }, console: quiet,
-        Field, applyDisplayName, setAttachmentFields, packMessage, fromHex, newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize,
+        Field, applyDisplayName, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"), propagationFailure,
     };
     const self = {
@@ -88,6 +96,7 @@ function makeSender({ storage, me }) {
         _pendingTickets: new Map(),
         _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
+        _stampingSends: new Map(), // the DMs whose stamp lib/lxmf is making (§8.4)
         _cfg: { propagationNodeHash: "b".repeat(32) },
         _lxmf: client,
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
@@ -105,6 +114,7 @@ function makeSender({ storage, me }) {
         "async _propagateMessage(contact, outMsg)",
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_signerFor(srcHash)",
+        "_followStamp(outgoing, contactHash, messageId)",
     ]);
     const direct = () => sent.filter((s) => s.method !== "propagated").map((s) => s.message);
     const copies = () => sent.filter((s) => s.method === "propagated").map((s) => s.message);

@@ -40,7 +40,7 @@ import { Emitter } from "./lib/reticulum/emitter.js";
 import { decode, encode } from "./lib/reticulum/msgpack.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf, sha256 } from "./lib/hashes.js";
-import { Field, DELIVERY_LIMIT_BYTES, packMessage, newNotificationTicket } from "./lib/lxmf/index.js";
+import { Field, DELIVERY_LIMIT_BYTES, packMessage, newNotificationTicket, withStamp } from "./lib/lxmf/index.js";
 import { FIELD_FILE_ATTACHMENTS, FIELD_IMAGE, attachmentsFromFields, mimeForName, outgoingImage, setAttachmentFields } from "./lib/message_fields.js";
 import * as DN from "./lib/display_name.js";
 import { AttachmentStore, attachmentKey, memoryBackend } from "./lib/attachment_store.js";
@@ -133,19 +133,32 @@ test("the propagation node's announced limits are read from its announce ([3] pe
  * send stays unanswered and a propagated one is taken by the node at once.
  * Its outgoing message is done once it failed or was delivered, and heard no
  * more; cancel(why) stops one not yet handed to the link, which fails
- * "cancelled" and is never uploaded (lib/lxmf OutgoingMessage.cancel).
+ * "cancelled" and is never uploaded (lib/lxmf OutgoingMessage.cancel). No
+ * recipient here asks a stamp, nor gave a ticket (LXMF_BEHAVIOUR.md §8.4),
+ * so `ready` gives the message as it was given, a microtask after the send,
+ * as lib/lxmf does, unless it failed first.
  */
 function lxmfStandIn({ auto = true } = {}) {
     const sent = [];
     const client = {
         addressHex: null,
+        ticketFor: () => null,
+        costAskedBy: () => null,
         send(message, { method }) {
             const outgoing = new Emitter();
+            outgoing.message = message;
+            outgoing.state = "queued";
+            outgoing.stampCost = null;
             outgoing.uploading = false;
             outgoing.done = false;
+            let ready;
+            outgoing.ready = new Promise((resolve, reject) => { ready = { resolve, reject }; });
+            outgoing.ready.catch(() => {});
+            queueMicrotask(() => ready.resolve(message));
             const emit = outgoing.emit.bind(outgoing);
             outgoing.emit = (event, ...args) => {
                 if (outgoing.done) return;
+                if (event === "failed") ready.reject(args[0]);
                 if (event === "failed" || event === "delivered") outgoing.done = true;
                 emit(event, ...args);
             };
@@ -178,7 +191,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
     const timers = [];
     const lxmf = lxmfStandIn({ auto });
     const env = {
-        MsgStore, Attachments, attachmentKey, Buffer, sha256, toHex, fromHex, Field, packMessage, newNotificationTicket, DELIVERY_LIMIT_BYTES,
+        MsgStore, Attachments, attachmentKey, Buffer, sha256, toHex, fromHex, Field, packMessage, withStamp, newNotificationTicket, DELIVERY_LIMIT_BYTES,
         FIELD_FILE_ATTACHMENTS, FIELD_IMAGE, outgoingImage, setAttachmentFields, mimeForName, formatSize, attachmentRefusal, estimatePackedSize, propagationFailure, console: quiet,
         withoutLocation: strip, IdMgr: { id: me },
         applyDisplayName: DN.applyToFields, crypto: globalThis.crypto, Harness: { error() {} },
@@ -194,6 +207,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         _pendingTickets: new Map(), _pendingTimeouts: new Map(),
         _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
+        _stampingSends: new Map(), // the DMs whose stamp lib/lxmf is making (§8.4)
         _cfg: { propagationNodeHash: "b".repeat(32), propagationLimits: perSyncKb === null ? null : { perTransferKb: 256, perSyncKb } },
         _lxmf: lxmf.client,
         _exchangeIsDown: () => false,
@@ -214,6 +228,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         "attachmentRefusal(contact, content, attachments)", "_propagationLimits()",
         "_attachmentFieldNow(record)", "async _attachmentField(record)",
         "_followTransfer(outgoing, convHash, msgId, leg)",
+        "_followStamp(outgoing, contactHash, messageId)",
         "_dispatchQueued()",
     ]);
     // The send path's own work, so that settle() waits for it.
@@ -643,7 +658,7 @@ function dispatcher() {
     };
     const transfers = new SendTransfers({ now: clock.now });
     const self = {
-        _onMsg: [], _pendingTimeouts: new Map(), _sendTransfers: transfers, _propagationCopies: new Map(),
+        _onMsg: [], _pendingTimeouts: new Map(), _sendTransfers: transfers, _propagationCopies: new Map(), _stampingSends: new Map(),
         _decideMessageName: () => null, _recordNameDelivered() {},
         sendingIdentity: () => ({ hash: "a".repeat(32), isDistro: false }),
     };

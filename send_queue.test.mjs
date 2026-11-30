@@ -46,7 +46,7 @@ import { Identity, ReticulumError } from "./lib/reticulum/index.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
-import { Field, packMessage, newNotificationTicket } from "./lib/lxmf/index.js";
+import { Field, packMessage, newNotificationTicket, withStamp } from "./lib/lxmf/index.js";
 import { setAttachmentFields } from "./lib/message_fields.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { propagationFailure } from "./lib/send_progress.js";
@@ -153,6 +153,8 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], metho
         _sendTransfers: new SendTransfers(),
         // The propagated copies being made ready, which a direct proof cancels.
         _propagationCopies: new Map(),
+        // The DMs whose stamp lib/lxmf is making (LXMF_BEHAVIOUR.md §8.4).
+        _stampingSends: new Map(),
         _onSendProgress: [],
         // Display names (DISPLAY_NAMES.md §4.1) are pinned in display_names_wiring.test.mjs.
         _decideMessageName: () => ABSENT,
@@ -315,16 +317,25 @@ test("a registration from an interface disconnect() stopped does not initialize 
  * delivered, and heard no more; `uploading` once its upload was handed to
  * the link; cancel(why) stops a send not yet handed on, which fails
  * "cancelled", and does nothing to one uploading or done
- * (OutgoingMessage.cancel).
+ * (OutgoingMessage.cancel). `message` takes no stamp (LXMF_BEHAVIOUR.md
+ * §8.4: no cost is asked here), so `ready` gives it a microtask after the
+ * send, as lib/lxmf does, unless it failed first.
  */
-function outgoingStandIn() {
+function outgoingStandIn(message) {
     const outgoing = new Emitter();
+    outgoing.message = message;
+    outgoing.state = "queued";
+    outgoing.stampCost = null;
     outgoing.uploading = false;
     outgoing.done = false;
+    let ready;
+    outgoing.ready = new Promise((resolve, reject) => { ready = { resolve, reject }; });
+    outgoing.ready.catch(() => {});
+    queueMicrotask(() => ready.resolve(message));
     const emit = outgoing.emit.bind(outgoing);
     outgoing.emit = (event, ...args) => {
         if (outgoing.done) return;
-        if (event === "failed") outgoing.error = args[0];
+        if (event === "failed") { outgoing.error = args[0]; ready.reject(args[0]); }
         if (event === "failed" || event === "delivered") outgoing.done = true;
         emit(event, ...args);
     };
@@ -349,7 +360,7 @@ function lxmfStandIn(node = "unreachable") {
     const client = {
         node,
         send(message, { method }) {
-            const outgoing = outgoingStandIn();
+            const outgoing = outgoingStandIn(message);
             sent.push({ message, method, outgoing });
             if (client.node === "unreachable") queueMicrotask(() => outgoing.emit("failed", new ReticulumError("unknown-destination", "no key is known for the propagation node")));
             else if (client.node === "takes") queueMicrotask(() => { if (outgoing.done) return; outgoing.uploading = true; outgoing.emit("sent"); });
@@ -365,6 +376,7 @@ const PROPAGATION_METHODS = [
     "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
     "_propagationFailed(contactHash, msgId, why)",
     "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
+    "_followStamp(outgoing, contactHash, messageId)",
 ];
 
 /** The real propagation path over the stand-in client: `node` as lxmfStandIn takes it. */
@@ -375,7 +387,7 @@ function makePropagationClient({ node = "unreachable", contacts }) {
         methods: [...PROPAGATION_METHODS, "_exchangeIsDown()"],
         env: {
             IdMgr: { id: me }, DistroManager: { has: false }, ActiveTab: { held: true },
-            Field, setAttachmentFields, packMessage, fromHex, newNotificationTicket, formatSize, propagationFailure,
+            Field, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, formatSize, propagationFailure,
             LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
         },
     });

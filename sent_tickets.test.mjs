@@ -81,6 +81,7 @@ function sends(u) {
     });
     installMethods(u.self, env, [
         "async sendReaction(contact, record, emoji)", "_dispatchReaction(contact, message)",
+        "_followStamp(outgoing, contactHash, messageId)",
         "async sendGroupReaction(groupId, record, emoji)", "_applyReaction(store, convHash, record, reactor, emoji, at)",
         "_takeReaction(reaction, chat)",
         "async _dispatchMessage(contact, outMsg)",

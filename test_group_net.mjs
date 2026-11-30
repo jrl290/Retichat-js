@@ -286,8 +286,15 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
                 prove: () => (via === "propagation" ? outgoing._sent() : outgoing._deliveredBy("direct")) };
             sent.push(entry);
             if (via === "propagation") propagated.push(entry);
+            // No recipient here asks a stamp (LXMF_BEHAVIOUR.md §8.4), so
+            // there is none to make: the send starts, and `ready` settles,
+            // a microtask later, as lib/lxmf's does.
+            Promise.resolve().then(() => { if (!outgoing.done) outgoing._ready(); });
             return outgoing;
         },
+        // No recipient asks a stamp, and none gave a ticket (§8.4).
+        ticketFor: () => null,
+        costAskedBy: () => null,
         async linkTo(hash) { links.push(toHex(hash)); },
         async closeLinkTo() {},
     };
@@ -299,6 +306,8 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
         _onMsg: [], _pendingTickets: new Map(),
         _groupPathsRequested: new Set(), _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),
         _messageChain: Promise.resolve(), _distroBlobs: Promise.resolve(), _heldDecisions: Promise.resolve(),
+        // The DMs whose stamp is being made (§8.4; App._deleteContact reads it).
+        _stampingSends: new Map(),
         _groupFallbacks: { schedule: (key) => { fallbacks.push(key.slice(0, key.indexOf(":"))); return true; }, prove() {} },
         _performGroupRelay: (...a) => { relays.push(a); },
         _handleDistroIdentityTransfer() {},

@@ -32,7 +32,7 @@ import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import {
     Field, OutgoingMessage, packMessage, readMessage, readDeliveryAppData, newNotificationTicket, DELIVERY_LIMIT_BYTES,
-    lxmfData, transientIdOf,
+    lxmfData, transientIdOf, withStamp,
 } from "./lib/lxmf/index.js";
 import { addressHexOf, sha256 } from "./lib/hashes.js";
 import { groupInfoOf } from "./lib/retichat_message.js";
@@ -589,8 +589,15 @@ function lxmfEdge(me) {
             outgoing.methods.push(method === "propagated" ? "propagated" : "direct");
             sent.push({ message, method, outgoing, bytes: Buffer.from(message.packed) });
             for (const check of [...waiting]) check();
+            // No recipient here asks a stamp (LXMF_BEHAVIOUR.md §8.4): the
+            // send starts, and `ready` settles, a microtask later, as
+            // lib/lxmf's does.
+            Promise.resolve().then(() => { if (!outgoing.done) outgoing._ready(); });
             return outgoing;
         },
+        // No recipient asks a stamp, and none gave a ticket (§8.4).
+        ticketFor: () => null,
+        costAskedBy: () => null,
         /** Resolves once `count` messages have been handed over. */
         sending(count) {
             return new Promise((resolve, reject) => {
@@ -622,12 +629,15 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
         applyDisplayName: DN.applyToFields,
         NameLedgerStore: ledger, OwnNames: { message: messageName },
         Field, packMessage, newNotificationTicket, setAttachmentFields, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure,
+        withStamp, toHex,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
     };
     const self = {
         _onMsg: [], _pendingTickets: new Map(), _pendingTimeouts: new Map(),
         // The propagated copies still to go, by message (RnsClient._propagationCopies).
         _propagationCopies: new Map(),
+        // The DMs whose stamp is being made (RnsClient._stampingSends, §8.4).
+        _stampingSends: new Map(),
         _sendTransfers: new SendTransfers(), _onSendProgress: [],
         _cfg: { propagationNodeHash: "b".repeat(32) },
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
@@ -645,6 +655,7 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
         "_followTransfer(outgoing, convHash, msgId, leg)",
         "_decideMessageName(sourceHex, recipientHex)", "_recordNameDelivered(contactHash, msgId)",
         "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
+        "_followStamp(outgoing, contactHash, messageId)",
     ]);
     // _dispatchMessage starts the propagated copy and does not wait for it.
     const copying = [];

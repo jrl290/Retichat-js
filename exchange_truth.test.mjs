@@ -50,7 +50,7 @@ import { Endpoint, Identity, VirtualClock, ReticulumError } from "./lib/reticulu
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
-import { Field, LxmfClient, packMessage, newNotificationTicket, DELIVERY_LIMIT_BYTES } from "./lib/lxmf/index.js";
+import { Field, LxmfClient, packMessage, newNotificationTicket, withStamp, DELIVERY_LIMIT_BYTES } from "./lib/lxmf/index.js";
 import { setAttachmentFields } from "./lib/message_fields.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { DistroUploads } from "./lib/distro_upload.js";
@@ -305,6 +305,7 @@ const DM_METHODS = [
     "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)", "_propagationFailed(contactHash, msgId, why)",
     "_dmPacketLost(contactHash, messageId, error)", "_exchangeIsDown()", "_attachmentFieldNow(record)", "async _attachmentField(record)",
     "_followTransfer(outgoing, convHash, msgId, leg)",
+    "_followStamp(outgoing, contactHash, messageId)",
 ];
 
 /**
@@ -329,7 +330,7 @@ async function makeDmClient(iface) {
         ContactStore: { touch() {}, setReachable() {}, propagationDelay: () => 5, allow() {} },
         setTimeout: (fn, ms) => { const timer = { fn, ms }; appTimers.push(timer); return timer; },
         clearTimeout: (timer) => { if (timer !== undefined) cleared.push(timer); },
-        DistroManager: { has: false }, IdMgr: { id: me }, applyDisplayName, Field, setAttachmentFields, packMessage, fromHex,
+        DistroManager: { has: false }, IdMgr: { id: me }, applyDisplayName, Field, setAttachmentFields, packMessage, withStamp, fromHex, toHex,
         newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure, Attachments: { peek: () => null, get: async () => null },
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
     };
@@ -339,6 +340,7 @@ async function makeDmClient(iface) {
         _decideMessageName: () => ABSENT, _recordNameDelivered() {},
         _pendingTimeouts: new Map(), _pendingTickets: new Map(), _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
+        _stampingSends: new Map(), // the DMs whose stamp lib/lxmf is making (§8.4)
         _cfg: { propagationNodeHash: "b".repeat(32) },
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
         _rememberLxmfKey: async () => {},
