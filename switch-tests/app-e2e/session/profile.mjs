@@ -60,17 +60,27 @@ try {
   await until(async () => (await statusOf(T2)) === 'online', { timeout: 90000, what: 'web-session online after Use here' });
   await until(async () => (await overlay(T1)) === 'taken-over', { timeout: 10000, what: "today's tab to stop" });
   check(true, "Use here: web-session's session takes over, today's tab stops and says so");
+  // From here only web-session runs: today's tab is closed. What today's tab
+  // wrote while it was open (a status its own message reached) is its own,
+  // and only said.
+  await T1.page.close();
+  const shown = (v) => { try { return JSON.stringify(JSON.parse(v).map?.((m) => [m.content?.slice(0, 24), m.status, m.dir]) ?? v).slice(0, 300); } catch { return String(v).slice(0, 300); } };
+  const diff = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]);
+  const quiet = await pageStorage(T2);
+  for (const k of diff(before, quiet)) say(`  ${k} changed while today's tab was still open:\n    before: ${shown(before[k])}\n    after:  ${shown(quiet[k])}`);
   check((await overlay(T2)) === null, "web-session's tab no longer shows the pop-up");
   check((await T2.page.evaluate(() => window.RetichatTest.identity().lxmfDest)) === me.lxmfDest, 'web-session: the same identity');
   const upgraded = await texts(T2);
   check(upgraded.includes("p1: to today's client") && upgraded.includes("o1: from today's client"), `web-session: the messages made in today's client (${JSON.stringify(upgraded)})`);
   check(T2.logs.some((l) => l.includes('storage moved from localStorage to IndexedDB')), 'the move was made, once');
+  await T2.page.evaluate((p) => window.RetichatTest.send(p, 'o2: from web-session'), peer);
+  await until(async () => (await texts(T2)).includes('o2: from web-session'), { timeout: 10000, what: 'web-session to store its send' });
   await fromPeer(T2, 'p2: to web-session', me.lxmfDest);
-  check(true, 'web-session receives');
-  await T1.page.close();
+  check(true, 'web-session sends and receives');
   const after = await pageStorage(T2);
-  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => before[k] !== after[k]);
-  check(changed.length === 0, `localStorage unchanged by the upgrade${changed.length ? ': ' + changed.join(', ') : ''}`);
+  const changed = diff(quiet, after);
+  check(changed.length === 0, `localStorage unchanged by web-session while it ran (sending, receiving)${changed.length ? ': ' + changed.join(', ') : ''}`);
+  for (const k of changed) say(`  ${k}\n    before: ${shown(quiet[k])}\n    after:  ${shown(after[k])}`);
 
   // ---- Rollback, web-session's session still running ------------------------
   await serve(url, baseDir);

@@ -134,7 +134,8 @@ finding below.
 - `csp.mjs` (no rig): the client served with .htaccess's Content-Security-Policy on index.html and lib/session_worker.js, its config.json naming an exchange the policy does not allow. The browser refuses the worker, and the page says so under the status dot, as today. With the policy on index.html alone, the worker connects anywhere: the header on the worker's script is what keeps the policy's wall (.htaccess).
 - `profile.mjs`, from main (f550fce) and from web-stamps (8a54654):
   - upgrade with today's tab still open: web-session waits, and "Use here" moves the session across;
-  - the same identity, contacts and messages, and localStorage byte for byte unchanged;
+  - the same identity, contacts and messages;
+  - localStorage byte for byte unchanged by web-session, measured from when today's tab has stopped and closed through a send and a receive in web-session (today's tab may still write its own records while it is open);
   - rollback while web-session's session runs: today's client waits, and "Use here" stops web-session's session;
   - forward again: what web-session had, and no second move.
 
