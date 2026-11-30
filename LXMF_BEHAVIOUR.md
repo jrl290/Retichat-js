@@ -361,8 +361,26 @@ LXMF sends such packets, so the web client takes them, and sends them itself
 
 A packed message is read as the destination hash, the source hash, the
 signature, then the payload. The payload must be a msgpack array whose
-elements 0 to 3 are a number, two byte strings and a map. Anything else is
-not a message.
+elements 0 to 3 are a number, the title, the content and a map. The title and
+the content are each a bin or a str. A bin is read as UTF-8 (§5.1). A str is
+read as the text it holds, the same text the bin of its UTF-8 gives; one that
+is not UTF-8 reads as empty, as §2 says. Anything else is not a message.
+
+**A str title or content** (2026-11-29). Stock LXMF never writes one: given a
+str for either, it writes the str's UTF-8 as a bin. But it takes one. Its
+reader keeps elements 0 to 2 as they came, whatever they are, and checks only
+element 3, which must be a map, or nil for no fields. So stock hands such a
+message on, its signature checked over the bytes as received, with the str
+still a str. Stock's own text getters do not read it: `title_as_string` fails
+on a str, and `content_as_string` gives nothing. The phones (LXMF-rust) read a
+str there as its text, as the web client's earlier LXMF code did.
+
+**Our rule:** a payload whose element 0 is not a number, whose element 1 or 2
+is neither a bin nor a str, or whose element 3 is not a map is not a message.
+Stock takes all of these, and a nil element 3 is no fields to it.
+
+*Vector: `payload_element_types`* (nine payloads, with what stock LXMF did
+with each and the web client's reading).
 
 The signature is checked with the source address's identity, known from its
 announce (R§6.3) or kept by the application. A message is then in one of
@@ -752,11 +770,24 @@ back. Until it is recognised, a notification is handled as any message is
 (§7.4): the privacy filter, the proof, and the seen hashes. So its hash is
 recorded, and a repeated notification is dropped as a repeated message is.
 A message that carries an attachment is always a message, never a
-notification. LXMF's own `[expires, ticket]` is never looked
-up as one of these tickets. The web client sends no notifications itself.
+notification.
+
+A message whose field `40` is a map is a reaction, and never a notification
+either, whatever ticket it carries (2026-11-29). A reaction has no content and
+no attachment, and the ticket it carries is its sender's own, never one the
+web client is waiting on, so taken for a notification it would be lost. On
+every path the reaction is looked for before anything that would store, show
+or count a message (REACTIONS-DESIGN.md §3), so before the notification test,
+as the web client's earlier code did. A `40` that is not a map is no reaction,
+and the message is tested as if it had none.
+
+LXMF's own `[expires, ticket]` is never looked up as one of these tickets. The
+web client sends no notifications itself.
 
 *Vectors: `message_with_fields` (attachments, an image, `d1`, and the
-delivery-notification ticket), `message_reaction`.*
+delivery-notification ticket), `message_reaction`,
+`delivery_notification_cases` (five messages that carry the ticket, and what
+the web client takes each for).*
 
 ## 10. What is stored, and for how long
 
@@ -784,8 +815,9 @@ stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
 | `message_opportunistic` | §5, §6.1 |
 | `message_opportunistic_largest` | §5.3, §6.1 |
 | `message_direct_packet`, `message_direct_resource` | §5.3, §6.2 |
+| `payload_element_types` | §5.4 |
 | `message_with_fields` | §5.1, §9 |
-| `message_reaction` | §9 |
+| `message_reaction`, `delivery_notification_cases` | §9 |
 | `message_with_ticket` | §8.2 |
 | `message_stamped` | §5.2, §8.1, §8.4 |
 | `message_ticket_stamped` | §8.2, §8.4 |
