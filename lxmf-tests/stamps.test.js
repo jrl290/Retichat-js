@@ -433,3 +433,26 @@ test('StampMaker: the work goes to the worker; a cancel ends the worker and the 
   await Promise.allSettled([one.done, two.done, three.done]);
   assert.deepEqual(order, ['2 cancelled', 1, 3]);
 });
+
+test('on a thread it shares, the search works in slices of about sliceMs and lets the thread\'s other work run between them; a cancel stops it at the next (DESIGN_PRINCIPLES §6)', async () => {
+  // Until 2026-11-30 it yielded every 4,096 tries on a timer: in Chrome's
+  // shared worker, where the session makes its stamps (it cannot start a
+  // worker there), that left it idle most of the time, about 40% of a core.
+  const block = await workblock(new Uint8Array(32).fill(1), 2);
+  const abort = new AbortController();
+  const searching = findStamp(block, 250, { sliceMs: 20, signal: abort.signal });
+  const turns = [];
+  for (let i = 0; i < 5; i++) {
+    await new Promise((resolve) => setTimeout(() => {
+      turns.push(performance.now());
+      resolve();
+    }, 0));
+  }
+  abort.abort();
+  await assert.rejects(searching, (error) => error.code === 'cancelled');
+  assert.equal(turns.length, 5, 'other work ran while the search went on');
+  for (let i = 1; i < turns.length; i++) {
+    const gap = turns[i] - turns[i - 1];
+    assert.ok(gap >= 15, `the search had its slice between two turns (${gap.toFixed(1)} ms)`);
+  }
+});
