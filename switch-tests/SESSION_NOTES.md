@@ -111,6 +111,11 @@ time and Cancel added once the shared session worked.
   - The tests in distro_sent_sync run the real methods for both cases.
 - With `extendedLifetime`, closing a tab, or reloading the only one, does not
   end the session in Chromium: the send goes on in the same worker.
+- The session's writes reach IndexedDB a little behind (a batch per turn),
+  where localStorage took each at once. A browser killed within milliseconds
+  of a change can lose that change. A message whose "waiting for its stamp"
+  was lost so comes back as "sending", and stays so, as today's sends with
+  no proof do.
 - A DM or Group post that was already out with no proof keeps today's
   behaviour, and stays "sending", until James decides.
 - Channel and Group posts left in the middle of their stamp when the session
