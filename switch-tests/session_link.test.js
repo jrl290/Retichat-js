@@ -115,3 +115,38 @@ test('the session stopping fails the calls still waiting', async () => {
   await assert.rejects(waiting, { code: 'stopped', message: /a newer version opened/ });
   a.close();
 });
+
+test('a message the port cannot carry goes without what it could not carry, and is said: no tab is left waiting for its ready', async () => {
+  const storage = new KvStore().fill([['retichat_a', '1']]);
+  const lines = [];
+  const host = new SessionHost({
+    version: 'v1',
+    storage,
+    state: () => ({ status: 'online', notData: () => 'a method put in the state by mistake' }),
+    call: () => 'pong',
+    log: (level, line) => lines.push(`${level} ${line}`),
+  });
+  const { port1, port2 } = new MessageChannel();
+  host.connect(port1);
+  const view = new SessionView({ port: port2, version: 'v1' });
+  const started = await view.start();
+  assert.deepEqual(started.state, { status: 'online' });
+  assert.deepEqual(started.kv, [['retichat_a', '1']]);
+  assert.match(lines[0], /^error a ready message to a tab could not be sent as it was \(DataCloneError/);
+  port1.close();
+  port2.close();
+});
+
+test('a session that could not start in the worker says so: the tab starts it itself, and calls still waiting fail', async () => {
+  const { port1, port2 } = new MessageChannel();
+  // As session_worker.js answers every tab when app.js could not load.
+  port1.onmessage = () => port1.postMessage({ failed: { why: 'app.js: SyntaxError' } });
+  const view = new SessionView({ port: port2, version: 'v1' });
+  const failed = [];
+  view.on('failed', (f) => failed.push(f));
+  const started = await view.start();
+  assert.deepEqual(started, { failed: { why: 'app.js: SyntaxError' } });
+  assert.deepEqual(failed, [{ why: 'app.js: SyntaxError' }]);
+  port1.close();
+  port2.close();
+});

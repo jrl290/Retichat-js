@@ -135,3 +135,26 @@ test('the move: every retichat_ key copied once, localStorage never changed, not
   assert.equal(await moveFromLocalStorage(backend, page), null);
   assert.equal(backend.held.has('retichat_msg_y'), false);
 });
+
+test('a copy: quiet from quiet() until its release (once, however often called); clear() sends every key as a removal; writes counts each write, quiet or not', () => {
+  const sent = [];
+  const copy = new KvStore({ writable: false, onLocalWrite: (changes) => sent.push(changes) }).fill([['retichat_a', '1'], ['retichat_b', '2']]);
+  assert.equal(copy.writes, 0);
+  const release = copy.quiet();
+  copy.setItem('retichat_c', '3');
+  assert.deepEqual(sent, [], 'not sent while quiet');
+  release();
+  release(); // a second release changes nothing
+  copy.setItem('retichat_d', '4');
+  assert.deepEqual(sent, [[['retichat_d', '4']]], 'sent once released');
+  copy.quietly(() => copy.quietly(() => copy.setItem('retichat_e', '5')));
+  copy.setItem('retichat_f', '6');
+  assert.deepEqual(sent.at(-1), [['retichat_f', '6']], 'quiet nests, and ends with the outermost');
+  assert.equal(copy.writes, 4, 'every write counted, quiet or not');
+  sent.length = 0;
+  copy.clear();
+  assert.equal(copy.length, 0);
+  assert.deepEqual(sent, [[['retichat_a', null], ['retichat_b', null], ['retichat_c', null], ['retichat_d', null], ['retichat_e', null], ['retichat_f', null]]]);
+  copy.clear();
+  assert.equal(sent.length, 1, 'nothing to clear, nothing sent');
+});
