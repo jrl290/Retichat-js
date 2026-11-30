@@ -78,13 +78,14 @@ async function received(packed, known = () => null) {
 }
 
 /** The fields of a packed payload as the privacy filter's first look reads
- *  them (lib/lxmf's peekFields: the payload decoded, its fourth element
- *  keyed as readMessage keys it, keyedAsPhones), before the message is
- *  read; groupInfoOf reads its group from them. */
+ *  them (lib/lxmf's peekFields: the payload's first value decoded, bytes
+ *  after it unread, its fourth element keyed as readMessage keys it,
+ *  keyedAsPhones: LXMF_BEHAVIOUR.md §9, field numbers), before the message
+ *  is read; groupInfoOf reads its group from them. */
 function peeked(payload) {
     try {
         const bytes = Uint8Array.from(payload);
-        const value = msgpack.decode(bytes, { maxDepth: MAX_NESTING });
+        const { value } = msgpack.decodeAt(bytes, 0, { maxDepth: MAX_NESTING });
         return Array.isArray(value) && value[3] instanceof Map ? keyedAsPhones(bytes, value[3]) : null;
     } catch {
         return null;
@@ -720,39 +721,37 @@ test("the direct path reads a group id as the distro path does (SPEC §17.14): a
     assert.equal(groupInfo({ fields: new Map([[0x01, "x"]]) }), null, "no GROUP_ID: nothing to refuse");
 });
 
-test("the direct path takes a field number only from a msgpack integer key, as LXMF-rust (key_is), Android (readMap), iOS (readKey) and the distro path (groupEntriesOfPayload) take one: a float 160.0 is no 0xA0 and a float 1.0 in 0xD1 no key 1, so the message is a DM, never a group or refused; a uint 64 or int 64 key is the field; the privacy filter's first look reads a float key inside 0xD1 as its number, and the record decides", async () => {
+test("the direct path takes a field number only from a msgpack integer key, as LXMF-rust (key_is), Android (readMap), iOS (readKey) and the distro path (groupEntriesOfPayload) take one: a float 160.0 is no 0xA0 and a float 1.0 in 0xD1 no key 1, so the message is a DM, never a group or refused; a uint 64 or int 64 key is the field; the privacy filter's first look reads them as the record does (LXMF_BEHAVIOUR.md §9, field numbers)", async () => {
     const recall = (h) => (h === M ? member : null);
     const id = V.group.group_id;
     const f64 = (x) => { const b = Buffer.alloc(9); b[0] = 0xcb; b.writeDoubleBE(x, 1); return b.toString("hex"); };
     const f32 = (x) => { const b = Buffer.alloc(5); b[0] = 0xca; b.writeFloatBE(x, 1); return b.toString("hex"); };
     const wide = (type, n) => type + n.toString(16).padStart(16, "0");
     const str = (s) => (s.length < 32 ? (0xa0 | s.length).toString(16) : "d9" + s.length.toString(16).padStart(2, "0")) + ascii(s);
-    // [what, fields map, the group id every client reads (null: a DM)]
-    // [what, fields map, the group id every client reads (null: a DM), the
-    // group id the privacy filter's first look reads]. The look reads a float
-    // key inside 0xD1 as its number (the switch's decision 5): it sees a
-    // group where the record sees none, and the second step decides on the
-    // record, so such a message is judged a DM there, never a group message.
-    // A float key at the top level is no field at either step.
+    // [what, fields map, the group id every client reads (null: a DM)]. A
+    // field is found only under a msgpack integer key, of any width, at every
+    // level, inside 0xD1 too (LXMF_BEHAVIOUR.md §9, "Our rule: field
+    // numbers"): a float key, even an integral one, is no field, at the
+    // privacy filter's first look as in the record.
     const cases = [
-        ["float 64 160.0 for 0xA0, a valid id", "81" + f64(160) + str(id), null, null],
-        ["float 64 160.0 for 0xA0, \"xyz\"", "81" + f64(160) + str("xyz"), null, null],
-        ["float 32 160.0 for 0xA0", "81" + f32(160) + str(id), null, null],
-        ["float 64 1.0 for key 1 of 0xD1, a valid id", "81" + "ccd1" + "81" + f64(1) + str(id), null, id],
-        ["float 64 1.0 for key 1 of 0xD1, \"xyz\"", "81" + "ccd1" + "81" + f64(1) + str("xyz"), null, "xyz"],
-        ["float 64 1.0 for key 1 of 0xD1, beside an integer key 4 (the action)", "81" + "ccd1" + "82" + f64(1) + str(id) + "04" + str("accept"), null, id],
-        ["uint 64 0xA0", "81" + wide("cf", 0xa0) + str(id), id, id],
-        ["int 64 0xA0", "81" + wide("d3", 0xa0) + str(id), id, id],
-        ["uint 64 key 1 of 0xD1", "81" + "ccd1" + "81" + wide("cf", 1) + str(id), id, id],
+        ["float 64 160.0 for 0xA0, a valid id", "81" + f64(160) + str(id), null],
+        ["float 64 160.0 for 0xA0, \"xyz\"", "81" + f64(160) + str("xyz"), null],
+        ["float 32 160.0 for 0xA0", "81" + f32(160) + str(id), null],
+        ["float 64 1.0 for key 1 of 0xD1, a valid id", "81" + "ccd1" + "81" + f64(1) + str(id), null],
+        ["float 64 1.0 for key 1 of 0xD1, \"xyz\"", "81" + "ccd1" + "81" + f64(1) + str("xyz"), null],
+        ["float 64 1.0 for key 1 of 0xD1, beside an integer key 4 (the action)", "81" + "ccd1" + "82" + f64(1) + str(id) + "04" + str("accept"), null],
+        ["uint 64 0xA0", "81" + wide("cf", 0xa0) + str(id), id],
+        ["int 64 0xA0", "81" + wide("d3", 0xa0) + str(id), id],
+        ["uint 64 key 1 of 0xD1", "81" + "ccd1" + "81" + wide("cf", 1) + str(id), id],
     ];
-    for (const [what, fieldsHex, want, looked] of cases) {
+    for (const [what, fieldsHex, want] of cases) {
         const payload = payloadWith(fieldsHex);
         const packed = await signedByMember(payload);
         const message = await received(packed, recall);
         assert.ok(message, `${what}: read`);
         assert.equal(await keptByGroupIdRule(packed), true, `${what}: not refused (the privacy filter's group id rule)`);
         assert.equal(groupInfo(message)?.groupId ?? null, want, `${what}: the handler's group id`);
-        assert.equal(groupInfoOf(peeked(payload))?.groupId ?? null, looked, `${what}: the privacy filter's first look (lib/lxmf peekFields, read by groupInfoOf)`);
+        assert.equal(groupInfoOf(peeked(payload))?.groupId ?? null, want, `${what}: the privacy filter's first look (lib/lxmf peekFields, read by groupInfoOf) reads it so too`);
         const distro = GroupSync.groupEntriesOfPayload(payload);
         assert.deepEqual([distro.has_group_id, distro.group_id], [want !== null, want], `${what}: the distro path reads it so`);
         assert.equal(groupEntriesOf(message.groupFields).has_group_id, want !== null, `${what}: groupFields`);

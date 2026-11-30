@@ -346,18 +346,25 @@ test("a channel post's fields are keyed the same way (channelLxmUnpack)", async 
     }
 });
 
-test("every other key is kept as it was: a 64-bit key past 2^53 stays a BigInt (no field), a negative one is its number, a str or bin key is the decoder's; two NaN keys, one key in a JS Map, cost nothing else", async () => {
+test("only an integer key holds a field: a 64-bit key past 2^53 stays a BigInt, its exact value (no field of ours), a negative one is its number; a str, bin, nil, boolean or NaN key holds none, and costs nothing else", async () => {
+    // LXMF_BEHAVIOUR.md §9, "Our rule: field numbers" (vector field_keys).
+    // Until then every other key was kept as the decoder read it.
     const from = await Identity.create(), to = await Identity.create();
     const m = await receive(from, to, "", rawMap([
         [[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1],
         [[0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 2],
         [[0xa1, 0x35], 3],                                                   // the str "5"
+        [[0xc4, 0x01, 0x35], 6],                                             // the bin "5"
+        [[0xc0], 7],                                                         // nil
+        [[0xc3], 8],                                                         // true, field 01 to stock
+        [[0xc2], 9],                                                         // false
         [[0xcb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0], 4],
         [[0xcb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0], 5],
         [[0xcf, 0, 0, 0, 0, 0, 0, 0, 0x05], [["a.png", bytes(3)]]],
     ]));
+    assert.equal(m.content.toString(), "", "a message");
     assert.deepEqual([...m.fields.entries()].map(([k, v]) => [typeof k, String(k), Array.isArray(v) ? "list" : v]),
-        [["bigint", "18446744073709551615", 1], ["number", "-1", 2], ["string", "5", 3], ["number", "5", "list"]]);
+        [["bigint", "18446744073709551615", 1], ["number", "-1", 2], ["number", "5", "list"]]);
     assert.deepEqual(m.attachments.map((a) => a.name), ["a.png"]);
     assert.equal(m.fieldsUnreadable, null);
 });
