@@ -15,8 +15,15 @@
  *   - Share your identity (destination hash) so others can add you
  */
 
+// ---- Before anything else: can this browser run it? ----
+// (lib/browser_check.js; index.html loads it on its own too.) In a browser
+// whose WebCrypto lacks Ed25519 or X25519 it has put a plain page in place
+// of the app, and nothing below runs: nothing reads or writes storage.
+import { browserReady, showNotOpened } from "./lib/browser_check.js";
+
 // ---- Polyfills ----
 import { Buffer } from "buffer";
+if (!(await browserReady)) await new Promise(() => {});
 globalThis.Buffer = Buffer;
 
 // ---- The network: lib/reticulum, lib/post and lib/lxmf ----
@@ -78,6 +85,7 @@ import { addInOrder } from "./lib/message_order.js";
 import { bubbleText, enterSends, TOUCH_FIRST } from "./lib/message_text.js";
 import { QUICK_REACTIONS, applyReaction, reactionChips, reactionOf } from "./lib/reactions.js";
 import { exchangeUrlRefusal, exchangeRefusalFromViolation } from "./lib/connect_policy.js";
+import { openStoredKey } from "./lib/stored_keys.js";
 import {
     applyVisibility, filterChannelChars, initialChannelValue, pasteChannelName,
     regenerateRoot, typeChannelName, validateChannelName, visibilityHint,
@@ -86,6 +94,29 @@ import {
 
 // Initialize DistroManager after Buffer polyfill is available
 await DistroManager.init();
+
+// The keys stored here are opened before anything reads or writes the rest
+// of storage. One that does not open (lib/stored_keys.js, DistroManager
+// .init) is left exactly as it is: the page says so and why in place of the
+// app, and nothing below runs, so nothing is written (James, 2026-11-30).
+// IdMgr.load opens the identity again when the app starts (App.start).
+{
+    let identityWhy = null;
+    try {
+        const raw = localStorage.getItem("retichat_identity_private_key");
+        identityWhy = (await openStoredKey(raw === null ? null : JSON.parse(raw))).why ?? null;
+    } catch (e) {
+        identityWhy = `what is stored here cannot be read (${e?.message || e})`;
+    }
+    const failed = identityWhy ? { title: "Your identity couldn't be opened", why: identityWhy }
+        : DistroManager.loadError ? { title: "Your Distro identity couldn't be opened", why: DistroManager.loadError }
+        : null;
+    if (failed) {
+        console.error(`[retichat] ${failed.title}: ${failed.why}. Nothing was changed.`);
+        showNotOpened(failed);
+        await new Promise(() => {});
+    }
+}
 
 // =========================================================================
 //  CONFIG
@@ -699,12 +730,28 @@ const IdMgr = {
     get pubKey() { return this._id ? toHex(this._id.publicKey) : null; },
     get privKey() { return this._id ? toHex(this._id.privateKey) : null; },
 
+    // Why the identity stored here could not be opened (load()), or null.
+    loadError: null,
+
+    /** Loads the identity stored here: true once it is loaded, false when
+     *  none is stored. One stored that does not open, for any reason, is
+     *  left exactly as it is (James, 2026-11-30: a load failure never
+     *  erases or replaces a stored key): `loadError` says why, and App.start
+     *  shows that in place of the welcome screen, whose Create and Import
+     *  would write over it. */
     async load() {
-        const hex = sGet(ID_KEY);
-        if (hex && hex.length === 128) {
-            try { this._id = await Identity.fromPrivateKey(fromHex(hex)); return true; }
-            catch(e) { sSet(ID_KEY, null); }
+        this.loadError = null;
+        let stored;
+        try {
+            const raw = localStorage.getItem(PFX + ID_KEY);
+            stored = raw === null ? null : JSON.parse(raw);
+        } catch (e) {
+            this.loadError = `what is stored here cannot be read (${e?.message || e})`;
+            return false;
         }
+        const opened = await openStoredKey(stored);
+        if (opened.identity) { this._id = opened.identity; return true; }
+        if (opened.why) this.loadError = opened.why;
         return false;
     },
     async create() {
@@ -1562,19 +1609,36 @@ const PeerRatchets = {
     /** An X25519 public key. */
     SIZE: 32,
     _entries: new Map(), // destination hash (hex) → [ratchet (hex), received (s)]
+    // A load failure never erases or replaces what is stored (James,
+    // 2026-11-30): entries this page cannot read are kept as they are, and
+    // a store it cannot read at all is never written over (_frozen).
+    _unreadable: {},
+    _frozen: false,
 
     init() {
-        const stored = sGet(this.KEY);
+        let stored = null;
+        try {
+            const raw = localStorage.getItem(PFX + this.KEY);
+            stored = raw === null ? null : JSON.parse(raw);
+        } catch (e) {
+            stored = undefined;
+        }
+        if (stored === null) return;
+        if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+            this._frozen = true;
+            console.warn(`[retichat] The ratchets kept for other destinations cannot be read here: they are left as they are, and none is kept this session`);
+            return;
+        }
         const now = Date.now() / 1000;
         let dropped = false;
-        if (stored && typeof stored === "object") {
-            for (const [dest, entry] of Object.entries(stored)) {
-                if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].length === 2 * this.SIZE
-                    && typeof entry[1] === "number" && now < entry[1] + this.EXPIRY_S) {
-                    this._entries.set(dest, entry);
-                } else {
-                    dropped = true;
-                }
+        for (const [dest, entry] of Object.entries(stored)) {
+            if (!(Array.isArray(entry) && typeof entry[0] === "string" && /^[0-9a-f]+$/i.test(entry[0]) && entry[0].length === 2 * this.SIZE
+                && typeof entry[1] === "number")) {
+                this._unreadable[dest] = entry;
+            } else if (now < entry[1] + this.EXPIRY_S) {
+                this._entries.set(dest, entry);
+            } else {
+                dropped = true; // expired: dropped, as RETICULUM_BEHAVIOUR.md §16 says
             }
         }
         if (dropped) this._save();
@@ -1602,9 +1666,14 @@ const PeerRatchets = {
     },
     forget() {
         this._entries.clear();
+        this._unreadable = {};
+        this._frozen = false;
         try { localStorage.removeItem(PFX + this.KEY); } catch (e) {}
     },
-    _save() { sSet(this.KEY, Object.fromEntries(this._entries)); },
+    _save() {
+        if (this._frozen) return;
+        sSet(this.KEY, { ...this._unreadable, ...Object.fromEntries(this._entries) });
+    },
 };
 PeerRatchets.init();
 
@@ -11216,7 +11285,20 @@ const App = {
         if (savedTheme === "light" || savedTheme === "dark") this.state.theme = savedTheme;
         document.documentElement.setAttribute("data-theme", this.state.theme);
 
-        if (!(await IdMgr.load())) { this.state.view = "onboarding"; this.render(); return; }
+        const loaded = await IdMgr.load();
+        // A key stored here that does not open (IdMgr.load, DistroManager
+        // .init) is left as it is: the page says so and why, and the app goes
+        // no further. Never the welcome screen, whose Create and Import would
+        // write over it (James, 2026-11-30).
+        const failed = IdMgr.loadError ? { title: "Your identity couldn't be opened", why: IdMgr.loadError }
+            : DistroManager.loadError ? { title: "Your Distro identity couldn't be opened", why: DistroManager.loadError }
+            : null;
+        if (failed) {
+            console.error(`[retichat] ${failed.title}: ${failed.why}. Nothing was changed.`);
+            showNotOpened(failed);
+            return;
+        }
+        if (!loaded) { this.state.view = "onboarding"; this.render(); return; }
         GroupStore.migrateOwnMemberHash();
         // DISPLAY_NAMES.md §4.2 per posting identity: what this client
         // included in its channel posts before 2026-10-03 was this device's.

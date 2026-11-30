@@ -1125,12 +1125,13 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     assert.equal(count(h, /addEventListener/g), 1, "and no other listener");
     assert.doesNotMatch(code, /distro_outbox_v1/, "the outbox's storage is read through DistroOutboxStore alone");
 
-    // Nor does a script under lib/ or a page: lib/ reaches no object of the page, index.html loads app.js and
-    // nothing else, debug-standalone.html not even that (its console has its own stack), and debug.html reads the
-    // harness alone.
+    // Nor does a script under lib/ or a page: lib/ reaches no object of the page, index.html loads app.js and,
+    // before it, lib/browser_check.js (whether this browser can run the page, James, 2026-11-30), which imports
+    // nothing, and nothing else; debug-standalone.html not even app.js (its console has its own stack), and
+    // debug.html reads the harness alone.
     const named = /\bsendReaction\b|\bsendGroupReaction\b|_sendDistroSentCopy|_sendDistroChannelSync|_dispatchMessage|_dispatchQueued|_onExchangeRegistered|_followExchange|_composerKeydown|\bsendMessage\b|\bjoinChannel\b|\bleaveChannel\b|_syncChannelMembership|DistroOutboxStore|_distroOutboxInFlight|_distroUnproved|_sendDistroNeverLeft|_oweDistro/;
     const { lib, scripts } = await libScripts();
-    assert.ok(scripts.includes("distro_outbox.js") && scripts.includes("message_text.js"));
+    assert.ok(scripts.includes("distro_outbox.js") && scripts.includes("message_text.js") && scripts.includes("browser_check.js"));
     for (const file of scripts) {
         const source = withoutComments(await readFile(new URL(file, lib), "utf8"));
         assert.doesNotMatch(source, named, `lib/${file}`);
@@ -1143,7 +1144,15 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
         assert.doesNotMatch(html, named, name);
         assert.doesNotMatch(html, /distro_outbox_v1/, name);
     }
-    assert.deepEqual(index.match(/<script\b[^>]*>/g), ["<script type=\"importmap\">", "<script type=\"module\" src=\"app.js\">"], "index.html: the import map and app.js");
+    assert.deepEqual(index.match(/<script\b[^>]*>/g),
+        ["<script type=\"importmap\">", "<script type=\"module\" src=\"lib/browser_check.js\">", "<script type=\"module\" src=\"app.js\">"],
+        "index.html: the import map, lib/browser_check.js and app.js");
+    // lib/browser_check.js loads no other module: with what its strings say blanked, no `import` (a declaration,
+    // import() or import.meta) and no `export … from`. So the page's one script besides app.js's graph is that file
+    // alone, which the loop above checks as it checks every script under lib/.
+    const check = withoutComments(await readFile(new URL("browser_check.js", lib), "utf8"), true);
+    assert.doesNotMatch(check, /\bimport\b/, "lib/browser_check.js imports nothing");
+    assert.doesNotMatch(check, /\bexport\s*(?:\*|\{[^}]*\}\s*from\b)/, "lib/browser_check.js re-exports nothing");
     assert.doesNotMatch(standalone, /app\.js|RetichatTest/, "debug-standalone.html loads no app.js");
     assert.deepEqual(debug.match(/<script\b[^>]*>/g), ["<script type=\"importmap\">", "<script>", "<script type=\"module\" src=\"app.js\">", "<script type=\"module\">"]);
     const opened = debug.lastIndexOf("<script type=\"module\">");

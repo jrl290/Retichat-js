@@ -1445,9 +1445,13 @@ test("§4.2: learning takes only a post later than the record, and only for the 
 
 test("§4.2: the page gives the state saved before 2026-10-03 to this device once its identity is loaded", async () => {
     const start = methodBody("async start()");
-    const load = start.indexOf("if (!(await IdMgr.load()))");
+    // IdMgr.load() says whether the identity is loaded, and App.start goes no
+    // further when it is not: none stored, or one stored that does not open.
+    const load = start.indexOf("const loaded = await IdMgr.load();");
+    const notLoaded = start.indexOf("if (!loaded) {", load);
     const adopt = start.indexOf("ChannelPostNamesStore.adoptLegacy(ownLxmfDestinationHash());");
-    assert.ok(load !== -1 && adopt > load, "after the identity is loaded");
+    assert.ok(load !== -1 && notLoaded > load && adopt > notLoaded, "after the identity is loaded");
+    assert.match(start.slice(notLoaded, start.indexOf("\n", notLoaded)), /\breturn; \}$/, "and only when it is");
     assert.ok(adopt < start.indexOf("ActiveTab.start("), "before anything connects or posts");
 });
 

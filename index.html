@@ -31,6 +31,12 @@
 </head>
 <body>
     <div id="app"></div>
+    <!--
+        First, on its own: whether this browser can run Retichat
+        (lib/browser_check.js). Where it cannot, a plain page says so in place
+        of the app, even when the rest of the code is too new for it to load.
+    -->
+    <script type="module" src="lib/browser_check.js"></script>
     <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -1293,6 +1293,12 @@ a.msg-file:hover { border-color: var(--primary); }
     margin-bottom: 28px;
     font-size: 14px;
 }
+/* The page in place of the app when it cannot open (lib/browser_check.js):
+   a browser too old for Retichat, or a key stored here that does not open. */
+.cannot-open .subtitle { margin-bottom: 10px; }
+.cannot-open-why { margin: 6px 0 16px; font-size: 12px; color: var(--text-muted); }
+.cannot-open-key { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.cannot-open-key .secret-value { user-select: all; }
 
 .form-divider {
     display: flex;
