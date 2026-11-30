@@ -60,6 +60,26 @@ as the user's second device:
 - a stock peer's propagated message to B's own address pushed live over the
   RFed link and kept (`lib/lxmf` answerPush).
 
+**The final runs** (2026-11-29, web-switch at f191674, after the answers to
+L15 and L16, the reaction ticket check and §5.4 of 73bc69d):
+- `npm test`: 1,340 tests, 1,314 pass, 26 skipped (the page tests), none
+  failing; `npm run test:full` (the page tests too): 1,340 of 1,340.
+- LXMF end to end against stock `rnsd` with PostInterface, a stock peer and
+  `lxmd`: 19 of 19 in Node and 19 of 19 in the browser, no §1 line. The
+  browser run had failed at the 32,000-byte message: the page polled for it
+  with a chain of short timers, which a hidden tab slows to about one a
+  minute, so a message proved at 16 s went unseen past the 60 s bound. The
+  wait now ends on the message event itself (d9d02e8); the bound is the
+  same, and the run passes with the pane hidden.
+- The real app, two web clients with the local RFed node: direct messages
+  with a file and an image each way with the stock peer (fields 05, 06 and
+  the ticket, its signature valid); a Group (invite, accept, a post each
+  way); a Channel (join, a post each way through the node); a Distro made on
+  A and taken by B, a message sent as it (signed as the Distro, proved), its
+  sent copy filed on B by Distro Sync, and a Channel join synced to B. No
+  errors in the app or the node's log; nothing left running, the node's
+  folder deleted.
+
 After S1 (our helpers from `lib/message_fields.js`), attachments each way
 with the stock peer: the web client's file and GIF reached it in fields 0x05
 and 0x06 (`"gif"`), proved; the peer's file and WebP image were filed here as
