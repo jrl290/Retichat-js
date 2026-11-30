@@ -33,10 +33,15 @@ on it.
 - `_stampingSends` (a Map: message id → `{ contactHash, outgoing }`): the
   DMs whose stamp is being made.
 - `_followStamp(outgoing, contactHash, messageId)`: when `outgoing.state` is
-  `"stamping"`, sets `stamping: true` on the record, adds it to
-  `_stampingSends`, and redraws (`_onMsg`). When `outgoing.ready` settles it
-  sets `stamping: false` and `lxmfStamp` (hex, or `""` for none); when it
-  rejects, `sendError` (why), and redraws.
+  `"stamping"`, sets the record `"queued"`, `waitFor: "stamp"` and
+  `stamping: true`, adds it to `_stampingSends`, and redraws (`_onMsg`).
+  When `outgoing.ready` settles it sets `stamping: false` and `lxmfStamp`
+  (hex, or `""` for none), and moves a record still waiting for its stamp
+  to `"sending"`; when it rejects, the record fails with `sendError` (why),
+  and redraws.
+- `cancelStamp(contactHash, msgId)`: the user's Cancel on a DM waiting for
+  its stamp; its send is cancelled ("you cancelled it while its stamp was
+  being made"), and the next stamp in line starts.
 
 ## Changed methods
 
@@ -68,9 +73,14 @@ on it.
   settle first.
 - `App._deleteContact`: cancels each send in `RnsClient._stampingSends` for
   that conversation ("its conversation was deleted").
+- `sendMessage` and `_dispatchMessage`: a DM whose recipient asks a cost
+  (`costAskedBy`) and gave no ticket (`ticketFor`) is stored `"queued"`,
+  `waitFor: "stamp"` from the start, not `"sending"`.
+- `_failSending` fails a DM waiting for its stamp too, and clears its
+  `waitFor`.
 - `_packDM` is unchanged, its signature too.
-- The DM bubble shows "Making the stamp the recipient asks for, before it
-  goes" while `m.stamping`.
+- The DM bubble of a message waiting for its stamp: the hourglass, "Not sent
+  yet: it waits for the stamp the recipient asks for.", and a Cancel button.
 
 ## Results (2026-11-29, web-stamps)
 
@@ -92,13 +102,20 @@ on it.
   nothing; with the peer's ticket, a DM at cost 40 goes with the 16-byte
   ticket stamp and is taken within 3 s.
 
+- With the coordinator's three points (after James confirmed no highest
+  cost), the real app against the stock peer at cost 40: the DM was stored
+  not yet sent (the hourglass) and stayed so, never "sending"; its bubble
+  said why, with a Cancel. A second DM, sent after the peer lowered its cost
+  to 8, waited behind it. A click on Cancel failed the first (the cross,
+  "Not sent: you cancelled it while its stamp was being made"; it never
+  reached the peer), and the second's stamp started: it went from not yet
+  sent to sending to proved within 1.3 s, and the peer took it.
+
 ## Open
 
-- The highest cost: §8.4 says there is none, and only cancelling stops the
-  work; asked of the coordinator.
-- A single message has no cancel of its own in the web client: deleting its
-  conversation cancels its stamp, and a reload fails it, saying why. A Group
-  post to a member who asks a high cost stays "sending" while the stamp is
-  made; nothing cancels it.
+- No highest cost (James confirmed): only cancelling stops the work.
+- A Group post to a member who asks a cost stays "sending" while that
+  member's stamp is made, and nothing cancels it; its other members may
+  have it already. Members are Retichat clients, which ask no cost today.
 - Propagation stamps (§8.3, to the node) are still made on the page, with
   yields, as before; they could use the same worker.

@@ -4661,6 +4661,7 @@ const RnsClient = {
         clearTimeout(this._pendingTimeouts.get(msgId));
         this._pendingTimeouts.delete(msgId);
         if (why) MsgStore.update(contactHash, msgId, { sendError: why });
+        if (waitingForStamp) MsgStore.update(contactHash, msgId, { waitFor: null });
         MsgStore.updateStatus(contactHash, msgId, "failed");
         this._sendTransfers.settle(msgId);
         this._onMsg.forEach(fn => fn(null, contactHash));
