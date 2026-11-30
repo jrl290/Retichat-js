@@ -71,3 +71,34 @@ on it.
 - `_packDM` is unchanged, its signature too.
 - The DM bubble shows "Making the stamp the recipient asks for, before it
   goes" while `m.stamping`.
+
+## Results (2026-11-29, web-stamps)
+
+- `npm test`: 1,350 tests, 1,324 pass, 26 skipped (the page tests), none
+  failing; `npm run test:full`: 1,350 of 1,350.
+- LXMF end to end against stock `rnsd` with PostInterface, a stock peer and
+  `lxmd`: 26 of 26 in Node and 26 of 26 in the browser. The stock peer asks
+  a cost in its announce and enforces it. A message stamped at cost 8 is
+  taken (the stamp made in a Web Worker in the browser, 214 ms); one with a
+  short stamp is proved, then dropped by stock; at cost 40 the work goes on
+  until the send is cancelled, and nothing reaches the peer; the page's
+  longest pause meanwhile was 8 ms; the peer's ticket replaces the stamp at
+  cost 40, with no work; a nil in the next announce replaces the cost.
+- The real app in a browser, with the local RFed node: a DM to the stock
+  peer at cost 8 goes with its 32-byte stamp, kept on the record, and is
+  taken; at cost 40 it stays "sending" past the 30 s ceiling, its bubble
+  saying the stamp is being made; a reload then shows it failed, "Not sent:
+  its stamp was still being made when the page closed", and the peer got
+  nothing; with the peer's ticket, a DM at cost 40 goes with the 16-byte
+  ticket stamp and is taken within 3 s.
+
+## Open
+
+- The highest cost: §8.4 says there is none, and only cancelling stops the
+  work; asked of the coordinator.
+- A single message has no cancel of its own in the web client: deleting its
+  conversation cancels its stamp, and a reload fails it, saying why. A Group
+  post to a member who asks a high cost stays "sending" while the stamp is
+  made; nothing cancels it.
+- Propagation stamps (§8.3, to the node) are still made on the page, with
+  yields, as before; they could use the same worker.
