@@ -107,7 +107,9 @@ about the web client's behaviour stays.
    still read. Tests expect 0xcf for what the web writes, and still read the
    int 64 variant (accept_web_form_int64_at_ms) as a form the web takes.
 3. **Fields that are not msgpack at all refuse the payload whole**, as
-   LXMF_BEHAVIOUR.md §5.4 says.
+   LXMF_BEHAVIOUR.md §5.4 said then. Since 73bc69d §5.4 makes such a payload
+   no message instead: still dropped, but a push of one is answered
+   `[false, "failed"]`, not `[true]`.
 4. **A ratchet is kept across loads for a peer with a ContactStore row**,
    not for every destination encrypted to.
 5. **The filter's first look reads a float key inside 0xD1 as its number**;

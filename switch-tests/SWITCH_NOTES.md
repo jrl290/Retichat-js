@@ -115,12 +115,20 @@ at the node's cost of 16.
 - After the old tests were ported (their findings and the decisions are in
   `switch-tests/SWITCH_ANSWERS.md`): Group and Channel sync times go as a
   uint 64; a request on a path that is no push gets no answer; fields that
-  are not msgpack at all refuse the message whole (LXMF_BEHAVIOUR.md §5.4);
-  a ratchet is kept across loads only for a peer with a contact row; a
+  are not msgpack at all make the payload no message (LXMF_BEHAVIOUR.md
+  §5.4; until 73bc69d it was refused whole); a ratchet is kept across loads only for a peer with a contact row; a
   message with no content, no attachment and only stock LXMF's ticket is not
   filed; a received message's fields are always read now (an ext is kept as
   read), so "Part of this message could not be read." no longer appears; a
   deleted conversation's key stays with the endpoint until the page reloads.
+- `lib/lxmf` takes every payload stock LXMF takes, but a map
+  (LXMF_BEHAVIOUR.md §5.4 since 73bc69d): bytes after the payload's value
+  (still in the hash), nil fields (no fields), elements after the stamp, and
+  any time, title and content. A time that is no number, or an integer above
+  2^63 − 1, reads as 0; a title or content that is neither bin nor str reads
+  as empty. Before, each of these was no message. A payload that is not
+  msgpack at all is no message, where it was refused whole, so a push of one
+  is answered `[false, "failed"]` now, not `[true]`.
 - An answer to a path request no longer counts as a Group member announcing
   again, so it never closes the link a Group message is on (found in the
   browser run: a member's accept failed "closed by this end"). A real
