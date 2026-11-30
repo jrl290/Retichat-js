@@ -188,6 +188,222 @@
    "ticket_expires": 1791814400,
    "ticket": "c2375a675b69866b7fc760fd1fcd24c2"
   },
+  "delivery_notification_cases": {
+   "pins": "9 which messages are delivery notifications",
+   "ticket": "fedcba9876543210",
+   "cases": [
+    {
+     "what": "no content, no attachment, and the ticket as a str",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6285606e9423eff7c0c3e01e58dbc74e23e4f79e29f0087109d2e6f643dc14fa0ca0f744d49c5d22db58fd951d715717966372623dca3ed82a208d1bc080893a10694cb41daac4f12100000c400c400810cb066656463626139383736353433323130",
+     "hash": "ee5741e37fa3ec25ad4c470a2c338b3ac729240e6cad3b996eb249d4e2d76a70",
+     "web_client_reads_as": "notification"
+    },
+    {
+     "what": "the ticket as its 8 bytes in bin",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628a64982102a67e3e6020b4b3a137939f4805167154ec5a8380a3fb810af0313e62f66952c6e9773c4e2f6c54e81c10168ef231af2fec9a24abc002450f14cdf0a94cb41daac4f12500000c400c400810cc408fedcba9876543210",
+     "hash": "3030d5c4c6f1d6aac8a4c4031e982a1a8423bc1f9f26786c325002437e02317b",
+     "web_client_reads_as": "notification"
+    },
+    {
+     "what": "a reaction that carries the ticket",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628e3555a33f74adfb073d80370c91fc4ec11f97e74a3d985294cbe2dc6a7632184e5b01bc7e7c1d177d1dcb75d1da649e62797fc7d2bf987b85748f06f76f87c0094cb41daac4f12900000c400c40082408200c420da80746f6d0b858402a76b5663e8da9c02abd0c01a956bf97c8653d9edb3a6c901c404f09f918d0cb066656463626139383736353433323130",
+     "hash": "4b8a9ecf987318a97aadce96f75af24babb71fc79037291c4c28702795d7cd07",
+     "web_client_reads_as": "reaction"
+    },
+    {
+     "what": "an image with no caption that carries the ticket",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62804709812715cd64a45b4731ad64025aed72a6da1baa695b5a9eb45f9292be3a0b9ad39a8fd06d71be2a152564f667e7efe42460af4c17f5c32f296f9a31c880f94cb41daac4f12d00000c400c400820692a477656270c418180ac7f0b0bed18811596b53376c56564c22e199a1a0c0620cb066656463626139383736353433323130",
+     "hash": "3d489dc603975c19c6e5eaa9306220ce1a788b8566fa43e1f0ca854d859e371a",
+     "web_client_reads_as": "message"
+    },
+    {
+     "what": "a 40 that is not a map, so no reaction, and the ticket",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6281f2553bdafcfbd7cfc3bdae4ba03f8fc7c09a993d4fa9cd6f3002fc081d4717de4bb942913ded1fbc23530fe33c39da5fe97bee39ccc3711310e424ee82b8f0394cb41daac4f13100000c400c4008240a4f09f918d0cb066656463626139383736353433323130",
+     "hash": "eef101767b0a3f5f32d3932c6af4c152516792fa31e371043ffcbc85d2776401",
+     "web_client_reads_as": "notification"
+    }
+   ]
+  },
+  "payload_element_types": {
+   "pins": "5.4 reading a message: a str title or content, and what stock LXMF checks",
+   "how": "Each payload is packed by RNS's umsgpack and signed by Alice as LXMF signs a message, since LXMF itself always writes a bin for the title and the content. Each is then given to LXMF's own delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what LXMF did: whether it handed the message on, the kinds it kept for elements 0 to 2 and the fields, and what its title_as_string and content_as_string gave. 'web_client' is the reading of LXMF_BEHAVIOUR.md 5.4.",
+   "cases": [
+    {
+     "what": "a str title",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628b90ca1cc96b16a6e98b788dc8c1d9b1e0296c770df75658c34582376a51ed9c841f2f6ebc593b12e3077def968fcd5bbd83e995819a1ba7c3f35fe59453c550c94cb41daac4f14900000a74772c3bcc39f65c40548656c6c6f80",
+     "hash": "14f42bfe664a4f4f73598a4e263b57a1a5660b6cb4497051564b6245c9716014",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "str",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "fails": true
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": {
+      "title": "Grüße",
+      "content": "Hello"
+     }
+    },
+    {
+     "what": "a str content",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62871830bde61a7d55408672003917784540d8542c46138445b71b956d1540387791b3af606a9ec89b9ef44e2aff8bc26b371b2991ff52f6394dc7e2509a5835e0794cb41daac4f14900000c400a548656c6c6f80",
+     "hash": "edf157e233a3742a9336be417fbdb18a6f11dc0ff658a741c36e52abab88e2f6",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "str"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": null
+      }
+     },
+     "web_client": {
+      "title": "",
+      "content": "Hello"
+     }
+    },
+    {
+     "what": "both str, the content 32 bytes or more (d9)",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628cf535a9640e529334278bc7b9d9fb56df2fd7620c4c00a644be97ff1daa11ea3d7ca4eb7bdaed3a6dcec379d0fc7d5d0b14586e2217cc6fcd7a556580086600694cb41daac4f14900000a24869d92a48656c6c6f2c2074686973206973206120737472206f66206d6f7265207468616e20333220627974657380",
+     "hash": "37c3abda145e16824588413050f7932adfc995c6035d7e04339a723a73e3ded1",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "str",
+       "str"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "fails": true
+      },
+      "content_as_string": {
+       "gives": null
+      }
+     },
+     "web_client": {
+      "title": "Hi",
+      "content": "Hello, this is a str of more than 32 bytes"
+     }
+    },
+    {
+     "what": "a nil title",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62812e36ce0b26ae48ebd271a2c31134855d25e314bdb1af6663b40819d820e5e84ac5c9c5cfd8b808f0b8ee0650db3268efe860a06f16aee36e1ecfe5442d1be0194cb41daac4f14900000c0c40548656c6c6f80",
+     "hash": "02a5c717e0ec01c572342266bd7eb90900fd941a6ef1bccd32325beed9b5f68e",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "nil",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "fails": true
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "an integer content",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62894c7f1ab96c430088dc9300db58b534643303ce2dd7ea516e924f50b354122180064db4ca5e6ce7e267da000cbe8ef576412e0280611f5fb5f14076c56c6ab0094cb41daac4f14900000c4000580",
+     "hash": "83895bf21b5e4b68eeb3f74b8b04ca51eaec2f345f3a80272db4b92c5e8eb398",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "int"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": null
+      }
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "a str time",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62805a1377f183dffc9329e6a49d7042d6f49c41d208aaa3264889262a9905dff64d7a608f81c1f261b234bab83d422930ecf79bcf688a278340aac81181519890794a36e6f77c400c40548656c6c6f80",
+     "hash": "3ebe048b8527b0e4a11fa2e3415e62a3831c47f4a3de4e80b27c626676ed14ba",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "str",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "nil fields",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6282924e19d417aebc0c40205cccaaee63016bcc6839026339aec3992c66aee02fd7ec5a2a3f84d11dd6df078b0171678817f77aa2eb6126f3bce59329ce40d150c94cb41daac4f14900000c400c40548656c6c6fc0",
+     "hash": "797fe36122e98b04275276dada3160626f3c264a16e2ddcecd60ed492f1d463a",
+     "stock": {
+      "hands_on": true,
+      "keeps": [
+       "float",
+       "bin",
+       "bin"
+      ],
+      "fields": "map",
+      "title_as_string": {
+       "gives": ""
+      },
+      "content_as_string": {
+       "gives": "Hello"
+      }
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "fields that are an array",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628942bfc591cffcd02371088cac1ed97577269a88b7a7e48664bea3a5c24bd55906e3778195609998ac5d2b3e89aa0516b502685fdb22bbd59dbd7736938a6800494cb41daac4f14900000c400c40548656c6c6f90",
+     "hash": "c4988a33d9fef229f57bff6225b1df1da9f2a3b0887f45745ddfab89634e734e",
+     "stock": {
+      "hands_on": false
+     },
+     "web_client": "not a message"
+    },
+    {
+     "what": "three elements",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6280be5438885b3bb6ee4d050475ebf869b8cb7b49577e247f896ef4c4028f8d8bbe6d86a16363618b0fa0828cfd45350a47ccbe284fd55fe3490d287b39370470093cb41daac4f14900000c400c40548656c6c6f",
+     "hash": "b01936e7819a5e5e1068abd39926cdb86eab9bf55f5717b3cf0000f6140f8e6f",
+     "stock": {
+      "hands_on": false
+     },
+     "web_client": "not a message"
+    }
+   ]
+  },
   "message_stamped": {
    "pins": "8.1 message stamps; 5.2 the hash leaves the stamp out",
    "from": "identity_alice",
