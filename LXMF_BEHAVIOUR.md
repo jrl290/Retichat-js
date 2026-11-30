@@ -708,8 +708,11 @@ Stock LXMF clients stamp at the full announced cost. Pinned by
 
 ### 8.4 Making a stamp for a recipient
 
-**Our rule** (James, 2026-11-29): the web client makes message stamps as
-stock LXMF 1.1.1 makes them.
+**Our rule** (James, 2026-11-29): the web client finds the cost and makes a
+stamp as stock LXMF 1.1.1 does, but a setting gives the highest cost it makes
+a stamp for without asking, and above it the user is asked first. Stock LXMF
+has nothing like the setting: it works on a stamp until it finds one,
+whatever the cost, and only cancelling the message stops the work.
 
 - **The cost.** The cost is element 1 of the recipient's latest delivery
   announce (§4.1), path answers included. Each announce replaces what the
@@ -722,10 +725,13 @@ stock LXMF 1.1.1 makes them.
 - **A ticket first.** The web client may hold an unexpired ticket from the
   recipient (§8.2). Then it stamps the message with the ticket: the first 16
   bytes of the SHA-256 of the ticket then the message hash. That takes no
-  work, and is used whatever the cost, also when the recipient asks none.
+  work, and is used whatever the cost, also when the recipient asks none. So
+  a ticket stamp is never above the setting.
 - **Otherwise, the work.** With a cost asked and no ticket, the web client
   finds a stamp worth at least the cost (§8.1), over the workblock of the
-  message hash, 3,000 rounds.
+  message hash, 3,000 rounds. Each try is good with a chance of just over
+  2^−cost, so a stamp takes about 2^cost tries on average: each point of cost
+  doubles the work.
 - **Its place.** The stamp is the payload's fifth element (§5.1), and is in
   neither the hash nor the signature (§5.2), so the message hash is known
   before the work starts. The packed message includes it, and so does the
@@ -736,14 +742,39 @@ stock LXMF 1.1.1 makes them.
 - **Waiting for it.** The message is not sent until its stamp is ready. Its
   send, with the waits of §6.3, starts then. Stamps that take work are made
   one at a time, in the order the messages were sent; a ticket stamp is made
-  at once.
-- **No highest cost.** As stock LXMF does, the web client works on a stamp
-  until it finds one, whatever the cost. Only cancelling the message stops
-  the work, and the message is then not sent. Each point of cost doubles the
-  work.
+  at once. So a long stamp holds up every later message whose stamp takes
+  work, and each shows as not yet sent while it waits.
+- **The setting.** A setting gives the highest cost the web client makes a
+  stamp for without asking. It starts at 20. The setting shows the average
+  time a stamp of that cost takes on this device: about 2^cost tries, at the
+  rate this device makes them, measured on it. The setting is for message
+  stamps only: a propagation stamp (§8.3) is made as that section says,
+  whatever the setting, and nobody is asked.
+- **Above the setting.** On Send, the web client says that the recipient
+  asks a stamp above the setting, and how long one takes on this device on
+  average. The user chooses whether it is made. If they agree, the work
+  starts as above. If not, nothing is sent.
+- **Nobody to ask.** The user is asked only at Send. A send with nobody
+  there to ask, such as a queued direct message the web client sends after
+  the page starts, or a Group envelope, gets no stamp above the setting: the
+  message is not sent, and says why.
+- **While it is made.** The message shows as not yet sent, with a bar of the
+  tries made against the average, and the time the rest of the average takes
+  at this device's rate. Past the average, it says the stamp is taking longer
+  than the average. Each try is as likely to be good as the one before, so
+  the bar shows the work done, not how near the stamp is: more than a third
+  of stamps (e^−1, 37%) take longer than the average, one in seven more than
+  twice it, and one in a hundred more than 4.6 times it.
+- **What stops it.** There is no Cancel. Deleting a conversation stops the
+  work on its messages' stamps, and they are not sent.
 - **No tickets given.** The web client asks no stamp of anyone, and field
   `0c` of its messages carries its delivery-notification ticket (§9), so it
   gives no LXMF tickets.
+
+The question, the bar and the setting are the application's. The LXMF code
+offers what they need: the cost, and whether a ticket stamps the message,
+before any work starts; the tries made, as the work goes; and a way to stop
+the work.
 
 *Vectors: `message_stamped` (a stamp of cost 8), `message_ticket_stamped` (a
 ticket stamp, with no cost asked), `message_stamped_goes_direct` (270 bytes
@@ -827,6 +858,7 @@ the web client takes each for).*
 | the tickets remembered (§8.2) | one per source, across reloads, until each expires |
 | the propagation node's stamp cost and flexibility (§4.2) | across reloads, replaced by each announce of the node |
 | the stamp cost each recipient asks (§8.4) | across reloads, 45 days after the announce that told it |
+| the highest cost stamped without asking (§8.4) | across reloads, until the user changes it |
 | the identity, its ratchets, and others' ratchets | as R§11 says |
 
 ## 11. The vectors
