@@ -15,16 +15,18 @@
  *   - Share your identity (destination hash) so others can add you
  */
 
-// ---- Before anything else: can this browser run it? ----
+// ---- First: Buffer, for every module after it ----
+// buffer@6.0.3 by its full URL (lib/buffer_global.js), so that it also loads
+// in the session's shared worker, which has no import map; every module that
+// uses Buffer imports it from there.
+import { Buffer } from "./lib/buffer_global.js";
+
+// ---- Before anything else runs: can this browser run it? ----
 // (lib/browser_check.js; index.html loads it on its own too.) In a browser
 // whose WebCrypto lacks Ed25519 or X25519 it has put a plain page in place
 // of the app, and nothing below runs: nothing reads or writes storage.
 import { browserReady, showNotOpened } from "./lib/browser_check.js";
-
-// ---- Polyfills ----
-import { Buffer } from "buffer";
 if (!(await browserReady)) await new Promise(() => {});
-globalThis.Buffer = Buffer;
 
 // ---- The network: lib/reticulum, lib/post and lib/lxmf ----
 // The browser's Reticulum library (Reticulum-post js/, copied in; see
