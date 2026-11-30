@@ -17,7 +17,7 @@ import { pathHashOf } from '../lib/reticulum/requests.js';
 import { packMessage, readMessage, validityOf, Validity } from '../lib/lxmf/message.js';
 import { deliveryAppData, distroAppData, readDeliveryAppData, readPropagationAppData } from '../lib/lxmf/announce_data.js';
 import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
-import { Field, isDeliveryNotification } from '../lib/lxmf/fields.js';
+import { Field, isDeliveryNotification, lxmfTicketOf, messageDisplayNameOf } from '../lib/lxmf/fields.js';
 import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, stampValue, ticketStamp, workblock, digestMeetsCost } from '../lib/lxmf/stamps.js';
 import { GET_PATH, getOneRequest, isUploadRefusal, listRequest, lxmfData, openLxmfData, packUpload, purgeRequest, readGetAnswer, transientIdOf, NodeError } from '../lib/lxmf/propagation.js';
 
@@ -158,6 +158,35 @@ test('delivery_notification_cases (§9)', async () => {
     const as = isDeliveryNotification(read) ? 'notification' : read.fields.get(Field.REACTION) instanceof Map ? 'reaction' : 'message';
     assert.equal(as, c.web_client_reads_as, c.what);
   }
+});
+
+test('field_keys (§9, Our rule: field numbers)', async () => {
+  const v = V.field_keys;
+  assert.equal(v.cases.length, 10);
+  for (const c of v.cases) {
+    const read = await readMessage(unhex(c.packed));
+    assert.ok(read, c.what);
+    assert.equal(hex(read.hash), c.hash, c.what);
+    const numbers = [...read.fields.keys()].map(Number).sort((a, b) => a - b);
+    assert.deepEqual(numbers, c.web_client_fields, `${c.what}: the fields the web client reads`);
+    assert.equal(lxmfTicketOf(read.fields) !== null, c.web_client_fields.includes(12), `${c.what}: a ticket only under an integer key`);
+  }
+  const differs = v.cases.filter((c) => JSON.stringify(c.stock.finds) !== JSON.stringify(c.web_client_fields)).map((c) => c.what);
+  assert.deepEqual(differs, ['the ticket under the float 64 12.0', 'the ticket under the float 32 12.0', 'an image under the float 64 6.0', 'a value under true'], 'where stock differs: a float key of an integral value, and true');
+});
+
+test('the keys inside d1 and inside a reaction are field numbers too (§9, Our rule)', async () => {
+  const read = (fieldsHex) => readMessage(unhex('01'.repeat(96) + '94cb41daac4f14900000c400c400' + fieldsHex));
+  const name = '4e616d65'; // "Name"
+  assert.equal(messageDisplayNameOf((await read(`81ccd18100c404${name}`)).fields), 'Name', 'd1 key 0');
+  assert.equal(messageDisplayNameOf((await read(`81ccd181cc00c404${name}`)).fields), 'Name', 'd1 key cc 00');
+  assert.equal(messageDisplayNameOf((await read(`81ccd181cb0000000000000000c404${name}`)).fields), null, 'd1 key 0.0 is no key');
+  assert.equal(messageDisplayNameOf((await read(`81ccd181c2c404${name}`)).fields), null, 'd1 key false is no key');
+  const to = '07'.repeat(32);
+  const reaction = (await read(`81408200c420${to}01c404f09f918d`)).fields.get(Field.REACTION);
+  assert.ok(reaction instanceof Map && reaction.get(0) instanceof Uint8Array && reaction.get(1) instanceof Uint8Array, 'a reaction keyed 0 and 1');
+  const floatKeyed = (await read(`814082cb0000000000000000c420${to}01c404f09f918d`)).fields.get(Field.REACTION);
+  assert.ok(floatKeyed instanceof Map && floatKeyed.get(0) === undefined && floatKeyed.get(1) instanceof Uint8Array, 'a reaction keyed 0.0 has no REACTION_TO');
 });
 
 test('invalid_utf8_keys (§2)', () => {
