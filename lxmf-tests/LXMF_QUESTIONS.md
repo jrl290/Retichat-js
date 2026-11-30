@@ -127,3 +127,19 @@ else comes off. One change: app data that is not an array is stock's name
 with nothing removed or trimmed, where it was cleaned like element 0 here.
 The vector `stock_name_trimming` passes. This touches only stock's reading
 (`stockDisplayName`), which the web client does not show.
+
+**L15. A reaction that carries a ticket (§9).** A reaction (field `40`) has
+no content and no attachment, so one that also carries the web client's own
+ticket in `0c` has all three marks of a delivery notification, and lib/lxmf
+hands it over as one. The web client has always read it as a reaction (its
+REACTIONS-DESIGN.md §3: the reaction is looked for before the notification),
+and a reaction from another web client carries that client's ticket, as
+every message it sends does. Should §9 say that a message carrying `40` is
+never a notification, as one with an attachment is never one? *For now: the
+web client takes such a message, handed over as a notification, as a
+reaction.*
+
+**L16. A title or content written as a str (§5.4).** A payload whose element
+1 or 2 is a str, not a bin, is no message by §5.4, so lib/lxmf drops it on
+every path. The web client before the switch read such a message. Is that
+the rule, and does stock LXMF take it? *For now: no message, as §5.4 says.*

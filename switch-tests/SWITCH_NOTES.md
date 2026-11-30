@@ -105,6 +105,15 @@ at the node's cost of 16.
   says one is, as on the direct path: no content, no attachment, and the web
   client's own ticket. A message with no content and only LXMF's own
   `[expires, ticket]` is now a message there, not a dropped notification.
+- After the old tests were ported (their findings and the decisions are in
+  `switch-tests/SWITCH_ANSWERS.md`): Group and Channel sync times go as a
+  uint 64; a request on a path that is no push gets no answer; fields that
+  are not msgpack at all refuse the message whole (LXMF_BEHAVIOUR.md §5.4);
+  a ratchet is kept across loads only for a peer with a contact row; a
+  message with no content, no attachment and only stock LXMF's ticket is not
+  filed; a received message's fields are always read now (an ext is kept as
+  read), so "Part of this message could not be read." no longer appears; a
+  deleted conversation's key stays with the endpoint until the page reloads.
 - An answer to a path request no longer counts as a Group member announcing
   again, so it never closes the link a Group message is on (found in the
   browser run: a member's accept failed "closed by this end"). A real
