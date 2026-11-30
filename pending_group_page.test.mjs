@@ -19,6 +19,14 @@
  * in its header, so a member's hash in the bytes the page sent is
  * something asked of, or sent to, that member.
  *
+ * The session runs in the site's shared worker, the tab a window onto it
+ * (LXMF_BEHAVIOUR.md §11.1), as in Chromium in production: the worker sends
+ * what the stand-in keeps, and keeps the storage, in IndexedDB, where what
+ * was stored is read. The worker's script is served under the policy too,
+ * as .htaccess serves it. Playwright does not route a shared worker's
+ * requests, so a proxy in front of the browser keeps anything asked of
+ * another host than this server and esm.sh.
+ *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
  *
@@ -30,7 +38,8 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join } from "node:path";
+import { connect as netConnect } from "node:net";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
@@ -38,12 +47,42 @@ import { addressHexOf } from "./lib/hashes.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
+/** The files .htaccess sets it on (the <FilesMatch> around it): the page and the session's worker script. */
+const POLICY_FILES = new RegExp(htaccess.match(/<FilesMatch "([^"]+)">\s*\n\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s/)[1]);
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test
     : (name, fn) => test(name, { skip: "RETICHAT_BOOT_TESTS is not 1: run `npm run test:full` (deploy.sh always does)" }, fn);
 
-/** Playwright's Chromium, or null when the test was skipped for want of it. */
+/**
+ * A proxy in front of the browser for every host but this machine's (the
+ * browser asks 127.0.0.1 directly): esm.sh is let through, anything else is
+ * refused and kept in `elsewhere`. It sees the session's shared worker's
+ * requests, which Playwright's routing does not.
+ */
+async function offSiteGuard() {
+    const elsewhere = [];
+    const sockets = new Set();
+    const keep = (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); socket.on("error", () => {}); };
+    const proxy = createServer((req, res) => { elsewhere.push(req.url); res.writeHead(403).end(); });
+    proxy.on("connect", (req, socket, head) => {
+        keep(socket);
+        if (req.url !== "esm.sh:443") { elsewhere.push(`https://${req.url}`); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+        const upstream = netConnect(443, "esm.sh", () => {
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (head?.length) upstream.write(head);
+            upstream.pipe(socket);
+            socket.pipe(upstream);
+        });
+        keep(upstream);
+        upstream.on("error", () => socket.destroy());
+    });
+    await new Promise((ok) => proxy.listen(0, "127.0.0.1", ok));
+    return { arg: `--proxy-server=http://127.0.0.1:${proxy.address().port}`, elsewhere, close() { sockets.forEach((s) => s.destroy()); proxy.close(); } };
+}
+
+/** Playwright's Chromium behind offSiteGuard (`browser.offSite`: what it
+ *  refused), or null when the test was skipped for want of it. */
 async function launchChromium(t) {
     let chromium;
     try {
@@ -52,9 +91,14 @@ async function launchChromium(t) {
         t.skip("no Playwright in ../test-harnesses/distro-pipeline");
         return null;
     }
+    const guard = await offSiteGuard();
     try {
-        return await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] });
+        const browser = await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage", guard.arg] });
+        browser.offSite = guard.elsewhere;
+        browser.on("disconnected", () => guard.close());
+        return browser;
     } catch (e) {
+        guard.close();
         if (/Executable doesn't exist/i.test(e?.message ?? "")) { t.skip("Playwright has no Chromium installed"); return null; }
         throw e;
     }
@@ -106,7 +150,7 @@ async function servePageAndExchange() {
         try {
             const data = await readFile(file);
             res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store",
-                ...(file.endsWith("index.html") ? { "content-security-policy": POLICY } : {}) }).end(data);
+                ...(POLICY_FILES.test(basename(file)) ? { "content-security-policy": POLICY } : {}) }).end(data);
         } catch {
             res.writeHead(404).end();
         }
@@ -129,6 +173,38 @@ function within(promise, what) {
 
 const deliveryHash = (id) => addressHexOf(id.publicKey, "lxmf.delivery");
 const id = (byte) => Identity.fromPrivateKey(fromHex(byte.repeat(64)));
+
+/** What the session keeps under `retichat_<key>`, parsed: its storage is
+ *  IndexedDB (LXMF_BEHAVIOUR.md §11.1), the page's localStorage only what it
+ *  was moved from. Read once the session has made it. */
+const stored = (page, key) => page.evaluate((k) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("retichat_session");
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = () => reject(new Error(`the session's storage cannot be read: ${open.error}`));
+    open.onsuccess = () => {
+        const db = open.result;
+        const get = db.transaction("kv", "readonly").objectStore("kv").get(`retichat_${k}`);
+        get.onsuccess = () => { db.close(); resolve(get.result === undefined ? null : JSON.parse(get.result)); };
+        get.onerror = () => { db.close(); reject(get.error); };
+    };
+}), key);
+
+/** `check(stored(page, key))` once it holds (polled), or a failure naming
+ *  `what` after 10 s: what the tab does reaches the session's storage once
+ *  it has gone to the worker and back. */
+async function untilStored(page, key, check, what) {
+    let failed = false;
+    return within((async () => {
+        for (;;) {
+            const value = check(await stored(page, key));
+            if (value || failed) return value;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+    })(), what).catch((e) => { failed = true; throw e; });
+}
+
+/** The session's own word, in the tab's console, that it runs in the site's shared worker. */
+const IN_THE_WORKER = "This tab is a window onto the session in the site's shared worker";
 
 chromiumTest("the real page: opening a pending group's chat sends nothing that names its members; opening a joined group's chat still asks for its member, and the user's accept asks for the pending group's members", async (t) => {
     const browser = await launchChromium(t);
@@ -168,9 +244,10 @@ chromiumTest("the real page: opening a pending group's chat sends nothing that n
             ],
         });
         const page = await context.newPage();
-        const pageErrors = [], dialogs = [];
+        const pageErrors = [], dialogs = [], lines = [];
         page.on("pageerror", (e) => pageErrors.push(e.message));
         page.on("dialog", (d) => { dialogs.push(d.message()); d.accept().catch(() => {}); });
+        page.on("console", (m) => lines.push(m.text()));
         /** Which of `hashes` the page has sent a packet naming. */
         const named = (...hashes) => hashes.filter((h) => packets.some((p) => p.includes(Buffer.from(h, "hex"))));
         /** Resolves once the page has sent a packet naming every one of
@@ -184,6 +261,7 @@ chromiumTest("the real page: opening a pending group's chat sends nothing that n
 
         await page.goto(`${origin}/index.html`);
         await within(page.waitForFunction(() => window.RetichatTest?.state().status === "online", null, { timeout: 0 }), "the page online on its exchange");
+        assert.ok(lines.some((line) => line.includes(IN_THE_WORKER)), "(fixture) the session runs in the site's shared worker");
         assert.equal(await page.evaluate(() => window.RetichatTest.state().ownHash), ME);
         await untilNamed("the page's own announce", ME);
 
@@ -206,8 +284,9 @@ chromiumTest("the real page: opening a pending group's chat sends nothing that n
         await page.locator(".contact-item", { hasText: "Pending G" }).first().click();
         await page.getByRole("button", { name: "Accept", exact: true }).first().click();
         await untilNamed("the pending group's members asked for once the user accepts", I, O);
-        assert.equal(await page.evaluate((gid) => JSON.parse(localStorage.getItem("retichat_groups_v1")).find((g) => g.groupId === gid).groupStatus, PENDING), "active");
-        assert.deepEqual([dialogs, pageErrors, elsewhere], [[], [], []], "no complaint, no error, nothing left this machine but esm.sh");
+        assert.equal(await untilStored(page, "groups_v1", (groups) => groups?.find((g) => g.groupId === PENDING)?.groupStatus === "active" && "active",
+            "the group stored as joined"), "active");
+        assert.deepEqual([dialogs, pageErrors, [...elsewhere, ...browser.offSite]], [[], [], []], "no complaint, no error, nothing left this machine but esm.sh");
         await context.close();
     } finally {
         await browser.close();
@@ -254,9 +333,10 @@ chromiumTest("the real page: declining a pending invite sends the user's leave, 
             ],
         });
         const page = await context.newPage();
-        const pageErrors = [], dialogs = [];
+        const pageErrors = [], dialogs = [], lines = [];
         page.on("pageerror", (e) => pageErrors.push(e.message));
         page.on("dialog", (d) => { dialogs.push(d.message()); d.accept().catch(() => {}); });
+        page.on("console", (m) => lines.push(m.text()));
         const named = (...hashes) => hashes.filter((h) => packets.some((p) => p.includes(Buffer.from(h, "hex"))));
         const untilNamed = (what, ...hashes) => {
             let failed = false;
@@ -267,6 +347,7 @@ chromiumTest("the real page: declining a pending invite sends the user's leave, 
 
         await page.goto(`${origin}/index.html`);
         await within(page.waitForFunction(() => window.RetichatTest?.state().status === "online", null, { timeout: 0 }), "the page online on its exchange");
+        assert.ok(lines.some((line) => line.includes(IN_THE_WORKER)), "(fixture) the session runs in the site's shared worker");
         await untilNamed("the page's own announce", ME);
         await page.locator(".contact-item", { hasText: "Pending G" }).first().click();
         await page.locator(".pending-invite-bar").waitFor();
@@ -276,14 +357,17 @@ chromiumTest("the real page: declining a pending invite sends the user's leave, 
         // The user declines.
         await page.getByRole("button", { name: "Decline", exact: true }).first().click();
         assert.deepEqual(dialogs, ["Decline this group invite? You won't be able to join this group later."]);
-        const stored = (key) => page.evaluate((k) => JSON.parse(localStorage.getItem(`retichat_${k}`)), key);
-        assert.equal((await stored("groups_v1")).some((g) => g.groupId === PENDING), false, "the group is gone at once");
-        assert.deepEqual(await stored("groups_closed_v1"), [[PENDING, "rejected"]], "and recorded as declined");
+        // At once: the tab closes it as the click runs, and the session (its storage) as that call reaches its worker,
+        // with no wait for the network (the leave is never delivered here: no path is answered).
+        assert.equal(await untilStored(page, "groups_v1", (groups) => groups && !groups.some((g) => g.groupId === PENDING) && "gone",
+            "the group gone"), "gone", "the group is gone at once");
+        assert.deepEqual(await untilStored(page, "groups_closed_v1", (closed) => closed, "the group recorded as closed"), [[PENDING, "rejected"]],
+            "and recorded as declined");
         await untilNamed("the leave on its way to the inviter and to the member still invited", I, O);
         await within(afterExchanges(2), "two more exchanges");
         assert.deepEqual(named(X), [], "nothing for X, who declined before");
         assert.equal(await page.locator(".contact-item", { hasText: "Pending G" }).count(), 0, "not offered any more");
-        assert.deepEqual([pageErrors, elsewhere], [[], []], "no error, nothing left this machine but esm.sh");
+        assert.deepEqual([pageErrors, [...elsewhere, ...browser.offSite]], [[], []], "no error, nothing left this machine but esm.sh");
         await context.close();
     } finally {
         await browser.close();

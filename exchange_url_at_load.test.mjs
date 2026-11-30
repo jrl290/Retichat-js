@@ -53,7 +53,8 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join } from "node:path";
+import { connect as netConnect } from "node:net";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exchangeUrlRefusal, exchangeRefusalFromViolation } from "./lib/connect_policy.js";
 import { Identity } from "./lib/reticulum/index.js";
@@ -64,6 +65,8 @@ import { app, build, compile, constValue, fn, methodBody } from "./test_app_sour
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
+/** The files .htaccess sets it on (the <FilesMatch> around it): the page and the session's worker script. */
+const POLICY_FILES = new RegExp(htaccess.match(/<FilesMatch "([^"]+)">\s*\n\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s/)[1]);
 const PAGE = "https://retichat.com/";
 const BLOCKED = "https://other-node.example/reticulum";       // a host the policy names nowhere
 const ALLOWED = "https://selectivesubconscious.com/reticulum"; // a production exchange it names
@@ -139,9 +142,22 @@ test("PagePolicy.header: a read its server has not answered in 5 s is a §1 fail
 
 // ── loadConfig: which URL is the saved one ─────────────────────────────────
 
+/** Where app.js is served from, in these runs: its import.meta.url, in a
+ *  page and in the session's shared worker alike (lib/session_worker.js
+ *  imports it), which loadConfig reads config.json beside. */
+const APP_URL = "https://node.example/retichat/app.js";
+
+/** app.js's own CONFIG_URL, made as app.js makes it, from APP_URL. */
+function configUrl() {
+    const made = /\nconst CONFIG_URL = ([^;\n]+);\n/.exec(app);
+    assert.ok(made, "const CONFIG_URL is missing from app.js");
+    return new Function("APP_URL", `return ${made[1].replaceAll("import.meta.url", "APP_URL")};`)(APP_URL);
+}
+
 /** The real loadConfig over `stored` (localStorage as sGet sees it) and a
- *  node whose config.json says `nodeUrl` (null: no config.json). */
-function loadConfigOver(stored, nodeUrl) {
+ *  node whose config.json says `nodeUrl` (null: no config.json); `asked`
+ *  lists each URL it fetches. */
+function loadConfigOver(stored, nodeUrl, asked = []) {
     const start = app.indexOf("\nasync function loadConfig() {");
     assert.notEqual(start, -1, "async function loadConfig() is missing from app.js");
     const open = app.indexOf("{", start);
@@ -152,11 +168,17 @@ function loadConfigOver(stored, nodeUrl) {
     }
     const env = {
         DEFAULT_CONFIG: constValue("DEFAULT_CONFIG"),
-        fetch: async () => (nodeUrl ? response(200, { "x-json": JSON.stringify({ exchangeUrl: nodeUrl }) }) : response(404)),
+        fetch: async (url) => {
+            asked.push(String(url));
+            return nodeUrl ? response(200, { "x-json": JSON.stringify({ exchangeUrl: nodeUrl }) }) : response(404);
+        },
         sGet: (k) => stored[k] ?? null,
         OwnNames: { finishMigration() {} },
+        APP_URL, CONFIG_URL: configUrl(),
     };
-    return new Function(...Object.keys(env), `return (async () => {${app.slice(open + 1, close)}})();`)(...Object.values(env));
+    // A function made from source text is no module: app.js's own URL is bound in its place.
+    const body = app.slice(open + 1, close).replaceAll("import.meta.url", "APP_URL");
+    return new Function(...Object.keys(env), `return (async () => {${body}})();`)(...Object.values(env));
 }
 
 test("loadConfig marks the exchange URL as saved only when one saved in this browser differs from the node's own", async () => {
@@ -171,8 +193,10 @@ test("loadConfig marks the exchange URL as saved only when one saved in this bro
         [{ exchangeUrl: BLOCKED }, null, BLOCKED, true],
         [{ exchangeUrl: `${node}/` }, node, `${node}/`, true],                   // another spelling is checked (and allowed)
     ]) {
-        const cfg = await loadConfigOver(stored, nodeUrl);
+        const asked = [];
+        const cfg = await loadConfigOver(stored, nodeUrl, asked);
         assert.deepEqual([cfg.exchangeUrl, cfg.exchangeUrlSaved], [url, saved], JSON.stringify({ stored, nodeUrl }));
+        assert.deepEqual(asked, ["https://node.example/retichat/config.json"], "the node's config.json, beside app.js");
     }
 });
 
@@ -512,12 +536,52 @@ test("Settings opens on the field it was opened for, once, on its own focus time
 });
 
 // ── the real page, in Chromium ─────────────────────────────────────────────
+//
+// The session runs in the site's shared worker, the tab a window onto it
+// (LXMF_BEHAVIOUR.md §11.1), as in Chromium in production: the worker makes
+// every connection, under the policy of its own script, which .htaccess sets
+// as it sets the page's; it reads that policy (PagePolicy, its own URL), and
+// hears the browser's refusals itself. A worker's violations are not the
+// page's events: the server sends the same policy report-only too, and keeps
+// what the browser reports against it (the page's and the worker's), which
+// the browser reports once for each refused URL; each request the session's
+// interface makes to the exchange it says in the tab's console. Playwright
+// does not route a shared worker's requests, so a proxy in front of the
+// browser keeps anything asked of another host than this server and esm.sh.
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test
     : (name, fn) => test(name, { skip: "RETICHAT_BOOT_TESTS is not 1: run `npm run test:full` (deploy.sh always does)" }, fn);
 
-/** Playwright's Chromium, or null when the test was skipped for want of it. */
+/**
+ * A proxy in front of the browser for every host but this machine's (the
+ * browser asks 127.0.0.1 directly): esm.sh is let through, anything else is
+ * refused and kept in `elsewhere`. It sees the session's shared worker's
+ * requests, which Playwright's routing does not.
+ */
+async function offSiteGuard() {
+    const elsewhere = [];
+    const sockets = new Set();
+    const keep = (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); socket.on("error", () => {}); };
+    const proxy = createServer((req, res) => { elsewhere.push(req.url); res.writeHead(403).end(); });
+    proxy.on("connect", (req, socket, head) => {
+        keep(socket);
+        if (req.url !== "esm.sh:443") { elsewhere.push(`https://${req.url}`); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+        const upstream = netConnect(443, "esm.sh", () => {
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (head?.length) upstream.write(head);
+            upstream.pipe(socket);
+            socket.pipe(upstream);
+        });
+        keep(upstream);
+        upstream.on("error", () => socket.destroy());
+    });
+    await new Promise((ok) => proxy.listen(0, "127.0.0.1", ok));
+    return { arg: `--proxy-server=http://127.0.0.1:${proxy.address().port}`, elsewhere, close() { sockets.forEach((s) => s.destroy()); proxy.close(); } };
+}
+
+/** Playwright's Chromium behind offSiteGuard (`browser.offSite`: what it
+ *  refused), or null when the test was skipped for want of it. */
 async function launchChromium(t) {
     let chromium;
     try {
@@ -526,21 +590,29 @@ async function launchChromium(t) {
         t.skip("no Playwright in ../test-harnesses/distro-pipeline");
         return null;
     }
+    const guard = await offSiteGuard();
     try {
-        return await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] });
+        const browser = await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage", guard.arg] });
+        browser.offSite = guard.elsewhere;
+        browser.on("disconnected", () => guard.close());
+        return browser;
     } catch (e) {
+        guard.close();
         if (/Executable doesn't exist/i.test(e?.message ?? "")) { t.skip("Playwright has no Chromium installed"); return null; }
         throw e;
     }
 }
 
 /**
- * The page from this directory, index.html with the nodes' policy, and a
- * config.json naming an exchange on this server ('self') that answers 503,
- * as deploy.sh's boot gate serves it. With `holdPolicyRead`, every request
- * for index.html that is not the navigation (PagePolicy's read of the
- * policy) is held unanswered; `policyReadHeld` resolves when the first one
- * arrives. connect() starts that read after it has added its interface, so
+ * The page from this directory, index.html and the session's worker script
+ * with the nodes' policy (`reports`: what the browser reported against it,
+ * `directive blocked-uri`, and `reportedBy`, the path of the page or worker
+ * each came from), and a config.json naming an exchange on this server
+ * ('self') that answers 503, as deploy.sh's boot gate serves it. With
+ * `holdPolicyRead`, every request a script makes for either of them (not
+ * the browser loading the page or the worker: PagePolicy's read of the
+ * policy, which the session reads at its own URL, the worker's) is held
+ * unanswered; `policyReadHeld` resolves when the first one arrives. connect() starts that read after it has added its interface, so
  * the read can reach this server after the exchange has answered, or after
  * the browser has refused the interface's first request: a test waits for
  * it (readArrives) before it says the read is held. Until 2026-10-01 they
@@ -552,10 +624,20 @@ async function servePage({ holdPolicyRead = false } = {}) {
     const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json" };
     const exchangeHits = [];
     const held = [];
+    const reports = [], reportedBy = [];
     let readHeld;
     const policyReadHeld = new Promise((resolve) => { readHeld = resolve; });
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, "http://x").pathname;
+        if (path === "/csp-report") {
+            let body = "";
+            for await (const chunk of req) body += chunk;
+            const report = JSON.parse(body)["csp-report"];
+            reports.push(`${report["effective-directive"]} ${report["blocked-uri"]}`);
+            reportedBy.push(new URL(report["document-uri"]).pathname);
+            res.writeHead(204).end();
+            return;
+        }
         if (path === "/config.json") {
             res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
                 .end(JSON.stringify({ exchangeUrl: `http://127.0.0.1:${server.address().port}/no-exchange` }));
@@ -563,18 +645,21 @@ async function servePage({ holdPolicyRead = false } = {}) {
         }
         if (path.startsWith("/no-exchange")) { exchangeHits.push(path); res.writeHead(503).end(); return; }
         const file = join(ROOT, path.endsWith("/") ? `${path}index.html` : path);
-        if (holdPolicyRead && file.endsWith("index.html") && req.headers["sec-fetch-mode"] !== "navigate") { held.push(res); readHeld(); return; }
+        if (holdPolicyRead && POLICY_FILES.test(basename(file)) && req.headers["sec-fetch-dest"] === "empty") { held.push(res); readHeld(); return; }
         try {
             const body = await readFile(file);
+            // The policy as .htaccess sets it, and the same policy report-only, which tells this server what it refused,
+            // in the worker too.
             res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store",
-                ...(file.endsWith("index.html") ? { "content-security-policy": POLICY } : {}) }).end(body);
+                ...(POLICY_FILES.test(basename(file)) ? { "content-security-policy": POLICY,
+                    "content-security-policy-report-only": `${POLICY}; report-uri /csp-report` } : {}) }).end(body);
         } catch {
             res.writeHead(404).end();
         }
     });
     await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
     return {
-        origin: `http://127.0.0.1:${server.address().port}`, exchangeHits, held, policyReadHeld,
+        origin: `http://127.0.0.1:${server.address().port}`, exchangeHits, held, policyReadHeld, reports, reportedBy,
         close() { held.forEach((r) => r.destroy()); server.close(); },
     };
 }
@@ -612,8 +697,37 @@ async function openPage(browser, origin, seed) {
     const until = (what, condition, arg = null) => page.waitForFunction(condition, arg, { timeout: 10_000 }).catch((e) => {
         throw new Error(`${what}: not within 10 s (${e.message.split("\n")[0]})\n${consoleLines.slice(-25).join("\n")}`);
     });
-    return { context, page, pageErrors, dialogs, elsewhere, until };
+    /** The session's word, in this tab's console, that it runs in the site's shared worker. */
+    const inWorker = () => consoleLines.some((line) => line.includes("This tab is a window onto the session in the site's shared worker"));
+    /** How many requests the session's interface has made to the blocked exchange, as it says each. */
+    const asked = () => consoleLines.filter((line) => line.includes(`with ${BLOCKED}: asking for a challenge`)).length;
+    return { context, page, pageErrors, dialogs, elsewhere, until, inWorker, asked };
 }
+
+/** `check()` (a test-side condition, polled), or a failure naming `what` after 10 s. */
+async function eventually(check, what) {
+    for (const started = Date.now(); Date.now() - started < 10_000;) {
+        const value = await check();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`${what}: not within 10 s`);
+}
+
+/** What the session keeps under `retichat_<key>`, parsed: its storage is
+ *  IndexedDB (LXMF_BEHAVIOUR.md §11.1), the page's localStorage only what it
+ *  was moved from. Read once the session has made it. */
+const stored = (page, key) => page.evaluate((k) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("retichat_session");
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = () => reject(new Error(`the session's storage cannot be read: ${open.error}`));
+    open.onsuccess = () => {
+        const db = open.result;
+        const get = db.transaction("kv", "readonly").objectStore("kv").get(`retichat_${k}`);
+        get.onsuccess = () => { db.close(); resolve(get.result === undefined ? null : JSON.parse(get.result)); };
+        get.onerror = () => { db.close(); reject(get.error); };
+    };
+}), key);
 
 /** servePage's `policyReadHeld`: the page's policy read reaching its server,
  *  within 10 s (a test-failure bound only, never a pass path). */
@@ -641,7 +755,7 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
         const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: toHex(who.publicKey), hidden: true, allowlisted,
             localName: null, messageName: null, messageNameAt: null, announceName: null, legacyName: null, isDistro: false });
         const GID = "ab".repeat(16);
-        const { context, page, pageErrors, dialogs, elsewhere, until } = await openPage(browser, origin, {
+        const { context, page, pageErrors, dialogs, elsewhere, until, inWorker, asked } = await openPage(browser, origin, {
             identity_private_key: OWN_KEY,
             exchangeUrl: BLOCKED,
             groupMembersAllowlisted: 2,
@@ -654,6 +768,7 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
 
         const banner = page.locator("#exchange-blocked");
         await until("the line under the status dot", (notice) => document.getElementById("exchange-blocked")?.textContent.startsWith(notice), NOTICE);
+        assert.ok(inWorker(), "(fixture) the session runs in the site's shared worker");
         assert.equal(await banner.textContent(), `${NOTICE} Open Settings`);
         // Read in one step in the page: a sidebar refresh replaces the element.
         const shown = () => page.evaluate(() => {
@@ -670,11 +785,14 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
             "the debug surface says it too; the client is built (its own hash is known)");
         // The interface's first request was refused by the browser before it
         // was sent (the one violation a blocked saved URL costs a page load);
-        // the check then stopped it, so it is never asked again.
-        await until("the browser's refusal of the interface's first request", () => window.__violations.length > 0);
-        const violations = await page.evaluate(() => window.__violations);
+        // the check then stopped it, so it is never asked again. The
+        // session's worker made it: the browser reports the refusal there.
+        await eventually(() => served.reports.length > 0 && asked() > 0, "the browser's refusal of the interface's first request");
+        const violations = [...served.reports];
         assert.ok(violations.length >= 1 && violations.every((v) => /^connect-src https:\/\/other-node\.example\b/.test(v)),
             `only the blocked exchange, refused by the browser: ${JSON.stringify(violations)}`);
+        assert.deepEqual([...new Set(served.reportedBy)], ["/lib/session_worker.js"], "in the session's worker, which makes the requests");
+        const asks = asked();
         assert.deepEqual(exchangeHits, [], "no exchange was reached");
         // The network "comes back": a running interface would ask again at
         // once (PostInterface.check), and be refused again. A stopped one
@@ -686,11 +804,13 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
         // accept said "Still receiving member keys (2/3)" and did nothing.
         await page.locator(".contact-item", { hasText: "Pending G" }).first().click();
         await page.getByRole("button", { name: "Accept", exact: true }).first().click();
-        await until("the group joined", (gid) => JSON.parse(localStorage.getItem("retichat_groups_v1")).find((g) => g.groupId === gid)?.groupStatus === "active", GID);
-        const joined = await page.evaluate(([gid, other]) => ({
-            allowlisted: JSON.parse(localStorage.getItem("retichat_contacts_v2")).find((c) => c.destHash === other)?.allowlisted,
-            system: JSON.parse(localStorage.getItem(`retichat_gmsg_${gid}`) ?? "[]").map((m) => m.content),
-        }), [GID, deliveryHash(other)]);
+        // What the session stored, once the tab's acts have reached its worker.
+        await eventually(async () => (await stored(page, "groups_v1"))?.find((g) => g.groupId === GID)?.groupStatus === "active", "the group joined");
+        const joined = {
+            allowlisted: await eventually(async () => (await stored(page, "contacts_v2"))?.find((c) => c.destHash === deliveryHash(other))?.allowlisted,
+                "the member's row allowed"),
+            system: (await eventually(async () => (await stored(page, `gmsg_${GID}`))?.length > 0 && stored(page, `gmsg_${GID}`), "the group's notice")).map((m) => m.content),
+        };
         assert.deepEqual(joined, { allowlisted: true, system: ['You joined "Pending G"'] }, "joined, every member allowed");
         assert.deepEqual([dialogs, pageErrors], [[], []], "no complaint, no error");
 
@@ -714,15 +834,17 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
         await until("the new exchange reported down", () => window.RetichatTest.state().exchange === "down" && window.RetichatTest.state().status === "offline");
         assert.ok(exchangeHits.length > 0, "the exchange it was given was asked");
         assert.equal(await page.locator("#status-dot").getAttribute("class"), "status-dot offline");
-        assert.deepEqual(await page.evaluate(() => window.__violations), violations, "no violation since: the blocked interface never asked again");
+        assert.deepEqual(served.reports, violations, "no violation since");
+        assert.equal(asked(), asks, "the blocked interface never asked again");
+        assert.deepEqual(await page.evaluate(() => window.__violations), [], "the page itself asked it nothing: the session's worker makes the requests");
 
         // Reloaded with the node's own URL saved, nothing is said.
         await page.reload();
         await until("the reloaded page's status", () => /status-dot (connecting|offline|online)/.test(document.getElementById("status-dot")?.className));
         assert.equal(await banner.textContent(), "", "no line for an exchange the policy allows");
-        assert.deepEqual(await page.evaluate(() => window.__violations), [], "and no violation");
+        assert.deepEqual([await page.evaluate(() => window.__violations), served.reports], [[], violations], "and no violation");
         assert.deepEqual(pageErrors, []);
-        assert.deepEqual(elsewhere, [], "nothing left this machine but esm.sh");
+        assert.deepEqual([...elsewhere, ...browser.offSite], [], "nothing left this machine but esm.sh");
         await context.close();
     } finally {
         await browser.close();
@@ -742,12 +864,13 @@ chromiumTest("the real page: a policy read the page's server never answers holds
         // Saved: the node's own exchange in another spelling (a trailing
         // slash), which the policy allows ('self') and loadConfig counts as
         // saved, so the page reads the policy for it.
-        const { context, page, pageErrors, elsewhere, until } = await openPage(browser, origin, {
+        const { context, page, pageErrors, elsewhere, until, inWorker } = await openPage(browser, origin, {
             identity_private_key: OWN_KEY,
             exchangeUrl: `${origin}/no-exchange/`,
         });
         await page.goto(`${origin}/index.html`);
-        await until("its exchange asked, and reported down (503)", () => window.RetichatTest.state().exchange === "down" && window.RetichatTest.state().status === "offline");
+        await until("its exchange asked, and reported down (503)", () => window.RetichatTest?.state().exchange === "down" && window.RetichatTest.state().status === "offline");
+        assert.ok(inWorker(), "(fixture) the session runs in the site's shared worker");
         assert.ok(exchangeHits.length > 0, "the exchange was asked");
         await readArrives(policyReadHeld);
         assert.equal(held.length, 1, "while the policy read is still held");
@@ -755,7 +878,8 @@ chromiumTest("the real page: a policy read the page's server never answers holds
             "and the client is built (its LXMF router: its own hash is known)");
         assert.equal(await page.locator("#exchange-blocked").textContent(), "", "nothing said: nothing is known to be blocked");
         assert.deepEqual(await page.evaluate(() => [window.__violations, !!window.RetichatTest.state().exchangeBlocked]), [[], false]);
-        assert.deepEqual([pageErrors, elsewhere], [[], []]);
+        assert.deepEqual(served.reports, [], "nothing refused, in the page or the session's worker");
+        assert.deepEqual([pageErrors, [...elsewhere, ...browser.offSite]], [[], []]);
         await context.close();
     } finally {
         await browser.close();
@@ -774,12 +898,13 @@ chromiumTest("the real page: a saved exchange the policy blocks is said from the
     const served = await servePage({ holdPolicyRead: true });
     const { origin, exchangeHits, held, policyReadHeld } = served;
     try {
-        const { context, page, pageErrors, elsewhere, until } = await openPage(browser, origin, {
+        const { context, page, pageErrors, elsewhere, until, inWorker, asked } = await openPage(browser, origin, {
             identity_private_key: OWN_KEY,
             exchangeUrl: BLOCKED,
         });
         await page.goto(`${origin}/index.html`);
         await until("the line under the status dot", (notice) => document.getElementById("exchange-blocked")?.textContent.startsWith(notice), NOTICE);
+        assert.ok(inWorker(), "(fixture) the session runs in the site's shared worker");
         await readArrives(policyReadHeld);
         assert.equal(held.length, 1, "while the policy read is still held");
         const state = () => page.evaluate(() => {
@@ -792,6 +917,8 @@ chromiumTest("the real page: a saved exchange the policy blocks is said from the
         assert.match(s.exchangeBlocked, /^This page's Content-Security-Policy lets it connect only to .*The exchange https:\/\/other-node\.example\/reticulum is not among them/,
             "the reason, from the policy the browser's event carries");
         assert.equal(await page.locator("#status-dot").getAttribute("class"), "status-dot blocked");
+        assert.deepEqual(await page.evaluate(() => window.Harness.events.filter((e) => e.kind === "exchange-blocked").map((e) => e.detail.found)), ["violation"],
+            "found from the browser's refusal, heard in the session's worker");
 
         // Stopped at the first refusal: the network "coming back" asks
         // nothing more, so the one violation stays the only one.
@@ -799,10 +926,13 @@ chromiumTest("the real page: a saved exchange the policy blocks is said from the
         await page.locator("#exchange-blocked").getByRole("button", { name: "Open Settings" }).click();
         await until("Settings on the exchange field", () => document.activeElement?.id === "cfg-exchange");
         assert.equal(await page.locator("#cfg-exchange-refusal").textContent(), s.exchangeBlocked, "Settings says why");
-        const violations = await page.evaluate(() => window.__violations);
-        assert.deepEqual(violations, [`connect-src ${BLOCKED}/v1/interfaces/challenge`], "one refusal, of the first request (the challenge, since Stage 1); none since");
+        await eventually(() => served.reports.length > 0, "the browser's report of its refusal");
+        assert.deepEqual(served.reports, [`connect-src ${BLOCKED}/v1/interfaces/challenge`], "one refusal, of the first request (the challenge, since Stage 1)");
+        assert.deepEqual(served.reportedBy, ["/lib/session_worker.js"], "in the session's worker, which makes the requests");
+        assert.equal(asked(), 1, "none since: the interface asked once");
+        assert.deepEqual(await page.evaluate(() => window.__violations), [], "the page itself asked it nothing");
         assert.equal(held.length, 1, "the read is still held");
-        assert.deepEqual([exchangeHits, pageErrors, elsewhere], [[], [], []], "no exchange reached, no error, nothing left this machine but esm.sh");
+        assert.deepEqual([exchangeHits, pageErrors, [...elsewhere, ...browser.offSite]], [[], [], []], "no exchange reached, no error, nothing left this machine but esm.sh");
         await context.close();
     } finally {
         await browser.close();

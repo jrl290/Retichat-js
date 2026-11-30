@@ -649,7 +649,7 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
     };
     install(self, env, [
         "async _dispatchMessage(contact, outMsg)",
-        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
         "async _propagateMessage(contact, outMsg)", "_signerFor(srcHash)",
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_followTransfer(outgoing, convHash, msgId, leg)",

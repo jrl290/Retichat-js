@@ -33,8 +33,12 @@ const Harness = { recordInbound() {}, event() {}, error() {} };
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const CHANNEL = "public.order";
 
-/** The shipped post handler on a page whose open channel is `onScreen()`, over
- *  the real ChannelMsgStore; `touched` lists each ChannelStore.touch. */
+/** The shipped post handler on a page whose open channel is `onScreen` (a
+ *  name, or null for none), over the real ChannelMsgStore; `touched` lists
+ *  each ChannelStore.touch. RnsClient.channelOnScreen(name) says whether
+ *  channel `name` is open on a screen: App._wire's answer in a page that runs
+ *  the session, the shared worker's (any tab shows it) in the worker
+ *  (LXMF_BEHAVIOUR.md §11.1; page_resume.test.mjs pins both). */
 async function page(onScreen) {
     const storage = memoryStorage();
     const ContactStore = build("ContactStore", {
@@ -50,7 +54,7 @@ async function page(onScreen) {
     const me = await Identity.create();
     // A poster's key, kept on its row, goes to the endpoint (_rememberLxmfKey):
     // this page has none, so it goes nowhere.
-    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: onScreen, _endpoint: null };
+    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: (name) => name === onScreen, _endpoint: null };
     install(self, { addressHexOf, PeerRatchets: { load: () => null }, console: quiet }, ["async _rememberLxmfKey(publicKey, endpoint = this._endpoint)"]);
     const handle = compile("async _handleChannelPacket(packetData)", {
         Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore, Date,
@@ -62,7 +66,7 @@ async function page(onScreen) {
 }
 
 test("a post that comes in while the channel is open moves it to the top, one it loads on opening included", async () => {
-    const { handle, touched, ChannelMsgStore } = await page(() => CHANNEL);
+    const { handle, touched, ChannelMsgStore } = await page(CHANNEL);
     // Posted an hour ago, while nobody had the channel open: a pull on opening brings it in.
     const missed = await channelLxmPack(CHANNEL, await Identity.create(), "while you were away", DN.ABSENT, Date.now() - 3_600_000);
     assert.equal(await handle(missed.wire), true);
@@ -74,7 +78,7 @@ test("a post that comes in while the channel is open moves it to the top, one it
 });
 
 test("a post that comes in while the channel is not open leaves it in its place", async () => {
-    for (const onScreen of [() => null, () => "another.channel"]) {
+    for (const onScreen of [null, "another.channel"]) {
         const { handle, touched, ChannelMsgStore } = await page(onScreen);
         const post = await channelLxmPack(CHANNEL, await Identity.create(), "nobody is looking", DN.ABSENT);
         assert.equal(await handle(post.wire), true);
@@ -127,8 +131,9 @@ test("touch is called on a post sent from the channel and on one that came in wh
     assert.equal([...app.matchAll(/ChannelStore\.touch\(/g)].length, 3,
         "two in sendChannelMessage (a post the exchange refused at once, a post sent), one in _handleChannelPacket");
     assert.equal(methodBody("async sendChannelMessage(channelName, content)").match(/ChannelStore\.touch\(channelName\);/g)?.length, 2);
+    // Asked of the post's own channel: whether it is open on a screen.
     assert.match(methodBody("async _handleChannelPacket(packetData)"),
-        /if \(this\.channelOnScreen\(\) === ch\.channelName\) ChannelStore\.touch\(ch\.channelName\);/);
+        /if \(this\.channelOnScreen\(ch\.channelName\)\) ChannelStore\.touch\(ch\.channelName\);/);
     for (const opening of ["async openChannel(channelName)", "async pullChannel(channelName)", "openChat(hash, activateChannel = true)"])
         assert.doesNotMatch(methodBody(opening), /ChannelStore\.touch|lastActivity/, opening);
 });

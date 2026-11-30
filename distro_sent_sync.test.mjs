@@ -51,10 +51,14 @@ import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { constValue, fn, install, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { SendTransfers } from "./lib/send_progress.js";
+import { appImports, build, compile, constValue, fn, install, installMethods, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 import { T0, rfedPair, until } from "./test_link_pair.mjs";
+import { groupClient, settle as settleClients } from "./test_group_net.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
+/** Every name app.js imports, as its modules export them (test_app_source.mjs appImports). */
+const APP_IMPORTS = await appImports();
 
 function extractMethod(source, signature) {
     const start = source.indexOf(`\n    ${signature} {`);
@@ -123,8 +127,15 @@ test("a DM's dispatch sends the copy once, only when sending as the distro to so
     const body = extractMethod(app, "async _dispatchMessage(contact, outMsg)");
     const calls = body.match(/_sendDistroSentCopy\(/g) || [];
     assert.equal(calls.length, 1, "exactly one call site in _dispatchMessage");
-    // It names M by its LXMF hash (key 12, REACTIONS-DESIGN.md §5.2), once _sentHashFor knows it.
-    assert.match(body, /if \(sender\.isDistro && contact\.destHash !== sender\.hash\) \{\s*this\._sentHashFor\(contact, outMsg\)\.then\(\(hash\) => this\._sendDistroSentCopy\(contact\.destHash, "", content, \{ hash \}\)\)/);
+    // It names M by its LXMF hash (key 12, REACTIONS-DESIGN.md §5.2), once _sentHashFor knows it. A DM carried on
+    // after the session stopped in its stamp (`resumed`, LXMF_BEHAVIOUR.md §11.1) goes as the same message, and is
+    // owed its copy once in all: the record is marked (sentCopyOwed) only once _sendDistroSentCopy has owed the copy,
+    // and a resumed dispatch skips it only when that mark is set, so a session stopped before the copy was owed (in
+    // the stamp, or while the copy was packed) owes it after the restart. The next two tests run both cases.
+    assert.match(body, /if \(sender\.isDistro && contact\.destHash !== sender\.hash && !\(resumed && outMsg\.sentCopyOwed\)\) \{\s*this\._sentHashFor\(contact, outMsg\)\s*\.then\(\(hash\) => this\._sendDistroSentCopy\(contact\.destHash, "", content, \{ hash \}\)\)\s*\.then\(\(\) => MsgStore\.update\(contact\.destHash, outMsg\.id, \{ sentCopyOwed: true \}\)\)\s*\.catch\(/);
+    const code = withoutComments(app);
+    assert.equal(count(code, /\bsentCopyOwed\b/g), 2, "the mark: read by the dispatch's skip, set once the copy is owed, and nowhere else");
+    assert.equal(count(extractMethod(code, "async _dispatchMessage(contact, outMsg)"), /\bsentCopyOwed\b/g), 2);
     const copyAt = body.indexOf("_sendDistroSentCopy(");
     assert.ok(copyAt < body.indexOf("setTimeout("), "sent before, not inside, the propagation fallback timer");
     // After, not before, M's dispatch: a _sendPacket that throws ends
@@ -137,15 +148,173 @@ test("a DM's dispatch sends the copy once, only when sending as the distro to so
     }
     // No other path that can re-send the same message may copy it again.
     // (The direct send over a peer's link is lib/lxmf's now, not the page's.)
+    // (The Distro identity transfer is built in the session now, RnsClient.sendDistroIdentity, from the page's
+    // App._sendDistroViaLxmf.)
     for (const sig of ["sendMessage(contact, content, attachments = [])", "_dispatchQueued()", "async _propagateMessage(contact, outMsg)",
-        "async _flushPropagation()", "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
-        "async _sentHashFor(contact, outMsg)", "async _sendDistroViaLxmf()"]) {
+        "async _flushPropagation()", "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
+        "async _sentHashFor(contact, outMsg)", "async _sendDistroViaLxmf()", "async sendDistroIdentity(destHash)"]) {
         assert.doesNotMatch(extractMethod(app, sig), /_sendDistroSentCopy|DISTRO_SENT_TYPE/, `${sig} must not copy`);
     }
     // The other call is a DM reaction's (sendReaction, REACTIONS-DESIGN.md
     // §2), which has no record and no re-send path of its own.
     assert.equal((app.match(/_sendDistroSentCopy\(/g) || []).length, 3, "one definition, a DM's call and a DM reaction's");
     assert.equal((extractMethod(app, "async sendReaction(contact, record, emoji)").match(/_sendDistroSentCopy\(/g) || []).length, 1, "a DM reaction copies once");
+});
+
+/** test_group_net.mjs's client `u` (lib/lxmf's client behind it: what it is handed is `u.sent`, what is owed the
+ *  Distro `u.owed`), with a DM's send path compiled onto it from app.js: _dispatchMessage and what it calls, and
+ *  the queue's carry-on (_dispatchQueued). The page's timers (the propagated copy's delay, the send ceiling) never
+ *  fire here. */
+function dmSends(u) {
+    const env = {
+        ...APP_IMPORTS, MsgStore: u.MsgStore, GroupMsgStore: u.GroupMsgStore, GroupStore: u.GroupStore, ContactStore: u.ContactStore,
+        Harness: u.Harness, console: quiet, Date, IdMgr: { has: true, id: u.me, pubKey: u.pubKey }, DistroManager: u.DistroManager,
+        NameLedgerStore: u.NameLedgerStore, OwnNames: { message: u.name }, setTimeout: () => 0, clearTimeout() {},
+        LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        Attachments: { warm: async () => [], cool() {} },
+    };
+    Object.assign(u.self, {
+        _pendingTimeouts: new Map(), _propagationCopies: new Map(), _sendTransfers: new SendTransfers(), _onSendProgress: [],
+        _cfg: { propagationNodeHash: "b".repeat(32) }, _attachmentFieldNow: () => null, _attachmentField: async () => null,
+    });
+    installMethods(u.self, env, [
+        "async _dispatchMessage(contact, outMsg)", "_dispatchQueued()",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
+        "_followStamp(outgoing, contactHash, messageId)", "_followTransfer(outgoing, convHash, msgId, leg)",
+        "async _propagateMessage(contact, outMsg)", "async _sentHashFor(contact, outMsg)",
+        "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
+        "_recordNameDelivered(contactHash, msgId)", "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
+        "async _sendDistroSentCopy(recipientHex, title, content, sent = null)",
+    ]);
+    return u;
+}
+
+/** Waits until `check()` holds, the clients settled between each look; a failure naming `what` after `ms` real
+ *  milliseconds (a failure bound only, never a pass path: the condition is the event waited for). */
+async function settledUntil(check, what, ms = 30_000) {
+    for (const started = Date.now(); Date.now() - started < ms;) {
+        await settleClients();
+        if (check()) return;
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.fail(`not within ${ms / 1000} s: ${what}`);
+}
+
+/** The Distro sent copy a DM's dispatch owes on its own, fire-and-forget (_sentHashFor, then _sendDistroSentCopy,
+ *  which packs, seals and owes it), followed on client `u`: the result says whether any of that work is in
+ *  flight, so a test waits for it to end before it counts what was owed. */
+function followCopies(u) {
+    const inFlight = new Set();
+    for (const name of ["_sentHashFor", "_sendDistroSentCopy"]) {
+        const method = u.self[name];
+        u.self[name] = (...args) => {
+            const work = method(...args);
+            inFlight.add(work);
+            const done = () => inFlight.delete(work);
+            work.then(done, done);
+            return work;
+        };
+    }
+    return () => inFlight.size > 0;
+}
+
+test("a DM carried on after the session stopped in its stamp (LXMF_BEHAVIOUR.md §11.1) goes as the same message, and the Distro is owed one sent copy of it in all", async () => {
+    // The device sends as its Distro, to a contact who asks a stamp of work. lib/lxmf makes the stamp before the
+    // message goes, and the direct send waits for it (§8.4), so the sent copy (RFed SPEC §17.11), which follows the
+    // direct send, is not owed yet. The session stops while the stamp is made (its last tab closed): the message
+    // never went. The next session carries it on (_dispatchQueued): the same message, its first packing's signer,
+    // time and ticket, so the same hash; and the Distro is owed one sent copy of it, naming that hash.
+    const storage = memoryStorage();
+    const [me, distro, peer] = await Promise.all([Identity.create(), Identity.create(), Identity.create()]);
+    const P = lxmfHash(peer);
+    const first = dmSends(await groupClient({ me, storage, distro, name: "You" }));
+    first.know(peer);
+    await settleClients();
+    const handOn = first.self._lxmf.send;
+    first.self._lxmf.costAskedBy = () => 8;
+    first.self._lxmf.send = (message, options) => {
+        const outgoing = handOn(message, options);
+        // The stamp is being made, and the session stops before it is: never ready.
+        outgoing.state = "stamping";
+        outgoing._ready = () => {};
+        return outgoing;
+    };
+    const record = first.MsgStore.add(P, { dir: "out", content: "caught in its stamp", status: "queued", destHash: P });
+    void first.self._dispatchMessage(first.ContactStore.get(P), record);
+    const held = () => first.MsgStore.get(P).find((m) => m.id === record.id);
+    await settledUntil(() => held()?.stamping === true, "its stamp being made");
+    const cut = held();
+    assert.deepEqual([cut.status, cut.waitFor, cut.srcHash], ["queued", "stamp", lxmfHash(distro)], "(fixture) not gone, its stamp being made, as the Distro");
+    assert.equal(first.owed.length, 0, "(fixture) the sent copy follows the direct send, which waits for the stamp: none owed yet");
+    const firstPacking = first.sent.at(-1).message;
+    assert.equal(firstPacking.hashHex, cut.lxmfHash);
+
+    // The next session, over the same storage: the carry-on at its first registration.
+    const next = dmSends(await first.reload());
+    const copying = followCopies(next);
+    next.know(peer);
+    await settleClients();
+    next.self._dispatchQueued();
+    const carried = () => next.MsgStore.get(P).find((m) => m.id === record.id);
+    await settledUntil(() => next.sent.length === 1 && carried()?.status === "sending", "the carried-on send");
+    const again = next.sent[0].message;
+    assert.deepEqual([again.hashHex, Number(again.timestamp), toHex(again.sourceHash)], [cut.lxmfHash, cut.lxmfTimestamp, lxmfHash(distro)],
+        "the same message: its first packing's time, ticket and signer, so its hash");
+    assert.equal(carried().lxmfTicket, cut.lxmfTicket);
+    // Its copy, owed once its stamp is made, and the record marked once it is; no copy work left in flight.
+    await settledUntil(() => carried()?.sentCopyOwed === true && !copying(), "the carried-on message's sent copy owed, and its record marked");
+    const copies = [...first.owed, ...next.owed].filter((entry) => entry.kind === "sent");
+    assert.equal(copies.length, 1, "one sent copy of it owed the Distro, in all");
+    const fields = (await readMessage(Uint8Array.from(Buffer.from(copies[0].packed, "base64")))).fields;
+    assert.equal(sentHashFromFields(fields), cut.lxmfHash, "naming the message that went");
+});
+
+test("a DM carried on after the session stopped in its stamp, its sent copy owed before the stamp began, is not owed it again: one in all, naming the same message", async () => {
+    // A DM to a Distro address goes propagated only (no direct send), so its sent copy is owed at once, and the
+    // propagated copy, with no stamp decided by a direct send, waits for the stamp its recipient asks (§8.4). The
+    // session stops while that stamp is made; the next carries the message on as the same message, its copy
+    // already owed.
+    const [me, distro, theirs] = await Promise.all([Identity.create(), Identity.create(), Identity.create()]);
+    const T = lxmfHash(theirs);
+    const first = dmSends(await groupClient({ me, storage: memoryStorage(), distro, name: "You" }));
+    first.know(theirs);
+    Object.assign(first.ContactStore.get(T), { isDistro: true });
+    first.ContactStore._save();
+    await settleClients();
+    const record = first.MsgStore.add(T, { dir: "out", content: "to a Distro address", status: "queued", destHash: T });
+    const held = () => first.MsgStore.get(T).find((m) => m.id === record.id);
+    const copyingFirst = followCopies(first);
+    await first.self._dispatchMessage(first.ContactStore.get(T), record);
+    // The dispatch owes the copy on its own (packed and sealed, then owed) and marks the record once it is: waited
+    // for, before the session stops.
+    await settledUntil(() => held()?.sentCopyOwed === true && !copyingFirst(), "(fixture) its sent copy owed, and its record marked");
+    assert.equal(first.owed.filter((entry) => entry.kind === "sent").length, 1, "(fixture) its sent copy owed before the propagated copy's stamp");
+    const handOn = first.self._lxmf.send;
+    first.self._lxmf.costAskedBy = () => 8;
+    first.self._lxmf.send = (message, options) => {
+        const outgoing = handOn(message, options);
+        outgoing.state = "stamping";
+        outgoing._ready = () => {};
+        return outgoing;
+    };
+    void first.self._propagateMessage(first.ContactStore.get(T), held());
+    await settledUntil(() => held()?.stamping === true, "the propagated copy's stamp being made");
+    const cut = held();
+
+    const next = dmSends(await first.reload());
+    const copying = followCopies(next);
+    next.know(theirs);
+    await settleClients();
+    next.self._dispatchQueued();
+    await settledUntil(() => next.MsgStore.get(T).find((m) => m.id === record.id)?.resumed === undefined, "the carried-on dispatch");
+    void next.self._propagateMessage(next.ContactStore.get(T), next.MsgStore.get(T).find((m) => m.id === record.id));
+    await settledUntil(() => next.sent.length === 1, "the carried-on propagated copy");
+    assert.equal(next.sent[0].message.hashHex, cut.lxmfHash, "the same message");
+    // Any copy work the carried-on dispatch started has ended before what was owed is counted.
+    await settledUntil(() => !copying(), "no sent copy still being owed");
+    const copies = [...first.owed, ...next.owed].filter((entry) => entry.kind === "sent");
+    assert.equal(copies.length, 1, "its sent copy not owed again: one in all");
+    assert.equal(sentHashFromFields((await readMessage(Uint8Array.from(Buffer.from(copies[0].packed, "base64")))).fields), cut.lxmfHash);
 });
 
 /** Every macrotask queued before this one has run. */
@@ -647,6 +816,54 @@ function memberText(code, spans, name) {
     return code.slice(found[0].start, found[0].end);
 }
 
+/**
+ * Where the session runs in the site's shared worker (LXMF_BEHAVIOUR.md
+ * §11.1), a tab that is a window onto it has the session's methods run
+ * there: SessionViewBridge.install makes each method SessionViewBridge.CALLS
+ * names, in the tab, that same call sent to the worker whole (its name and
+ * its arguments), and SessionWorker.call, which only the worker's host gives
+ * a tab's call, runs that method on the session's data with those arguments
+ * (a DM and a DM reaction with the session's own row of the contact the tab
+ * named), and refuses any other. So a name written in CALLS, or in
+ * SessionWorker.call's cases, is the same caller reaching the same method
+ * through the tab's link to the worker, never a new one; and the worker runs
+ * no method of RnsClient for a tab but those and setMaxStampCost, the
+ * setting.
+ */
+function sessionForwarding(code, spans) {
+    const member = (name) => memberText(code, spans, name);
+    assert.match(member("SessionViewBridge.install"), /\n {8}for \(const name of this\.CALLS\) RnsClient\[name\] = \(\.\.\.args\) => view\.call\(`RnsClient\.\$\{name\}`, args\);\n/,
+        "in a tab, a call of a name in CALLS is that call, sent to the worker whole");
+    assert.deepEqual([...code.matchAll(/\bview\.call\(\s*([^,)]*)/g)].map((m) => m[1]),
+        ["`RnsClient.${name}`", "\"Session.start\"", "\"Session.useHere\"", "\"RnsClient.setMaxStampCost\"", "`DistroManager.${name}`", "\"Session.reset\""],
+        "what a tab asks of the worker: the methods CALLS names, the setting, the Distro identity, and the session's own start, lock and reset");
+    // SessionWorker.call, run over a session whose RnsClient has every method (so only the call decides).
+    const { CALLS } = build("SessionViewBridge", {});
+    const ran = [];
+    const RnsClient = new Proxy({}, { get: (_, name) => (...args) => { ran.push([name, args]); return { group: null }; } });
+    const row = { destHash: "ab".repeat(16), publicKey: "the session's row" };
+    const call = compile("call(path, args)", {
+        RnsClient, SessionViewBridge: { CALLS }, ContactStore: { get: (hash) => (hash === row.destHash ? row : null) },
+        DistroManager: {}, ActiveTab: {}, console: quiet,
+    })({});
+    const contactArgs = new Set(["sendMessage", "sendReaction"]);
+    for (const name of [...CALLS, "setMaxStampCost"]) {
+        ran.length = 0;
+        call(`RnsClient.${name}`, contactArgs.has(name) ? [{ destHash: row.destHash, publicKey: "the tab's copy" }, "said", 1] : ["said", 1]);
+        assert.deepEqual(ran, [[name, contactArgs.has(name) ? [row, "said", 1] : ["said", 1]]],
+            `RnsClient.${name}: the same method, with the tab's arguments${contactArgs.has(name) ? " and the session's own row of the contact" : ""}`);
+    }
+    for (const name of ["_oweDistro", "_oweDistroMessage", "_uploadOwed", "_uploadForDistro", "_sendDistroOutbox", "_sendDistroNeverLeft",
+        "_sendDistroSentCopy", "_sendDistroChannelSync", "_sendDistroGroupSync", "_syncChannelMembership", "_dispatchMessage", "_dispatchQueued",
+        "_onExchangeRegistered", "_followExchange", "connect"]) {
+        ran.length = 0;
+        assert.throws(() => call(`RnsClient.${name}`, []), { message: `the session has no RnsClient.${name}` }, `RnsClient.${name}: refused`);
+        assert.deepEqual(ran, [], `RnsClient.${name}: run nowhere`);
+    }
+    assert.deepEqual(sites(code, /\bthis\.call\(|\bSessionWorker\.call\(/g, spans), ["SessionWorker.start"],
+        "the worker runs a tab's call, given it by its host, and nothing else calls it");
+}
+
 test("the per-entry upload (_uploadOwed) has today's three callers and no other, and the upload it makes (_uploadForDistro) that one: the coming-up pass, the user's own action (_oweDistro), and the exchange's return for what never left the device (_sendDistroNeverLeft); an upload is decided only where it is decided today", async () => {
     // _uploadOwed reads an entry's failure record only when a coming-up
     // pass calls it (`comingUp`). Called without one, it uploads at once
@@ -839,13 +1056,21 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     // Nothing else closes an rfed.link, or fires a link's close or a loss report.
     assert.deepEqual([...code.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\?\.|\.)\s*close\s*\(/g)].map((m) => m[1]),
         ["GroupStore", "link", "link", "link", "link", "visit", "left", "left", "left", "left",
-            "link", "link", "link", "link", "GroupStore", "GroupStore"],
+            "link", "link", "link", "link", "self", "self", "GroupStore", "GroupStore"],
         "today's closes: a group left on another device of the distro (GROUPS-DISTRO-DESIGN.md §11.2), an old-version node's rfed.link, "
         + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello; the backup's (RFed.md §7.3): a link of its "
         + "own to the node the held link goes to now, the link held at a node left once the switch back "
         + "or the giving up has said the rest on it, a link of its own once its run ends; disconnect()'s links of their own, rfed.links and every link "
-        + "the endpoint holds (lib/lxmf's, to peers and to the propagation node), a group deleted from this device only (§8.7), and a group. "
+        + "the endpoint holds (lib/lxmf's, to peers and to the propagation node); the session's shared worker ending itself (LXMF_BEHAVIOUR.md "
+        + "§11.1), after disconnect(), for another version and for Reset all; a group deleted from this device only (§8.7), and a group. "
         + "A close of rfed.link decides the Distro Syncs on it: only its own close may");
+    // The worker's two: its own global scope's close (a shared worker's self), once disconnect() has run, and nothing else.
+    const workerStart = memberText(code, spans, "SessionWorker.start");
+    assert.match(workerStart, /try \{ await RnsClient\.disconnect\(\); \} catch \(e\) \{\}[\s\S]*?Session\.lock\.release\(\);\s*self\.close\(\);/,
+        "another version: the session stops (disconnect()), then the worker ends");
+    assert.match(memberText(code, spans, "SessionWorker.reset"), /try \{ await RnsClient\.disconnect\(\); \} catch \(e\) \{\}[\s\S]*?setTimeout\(\(\) => self\.close\(\), 0\);/,
+        "Reset all: the session stops (disconnect()), then the worker ends");
+    assert.equal(count(code, /\bself\.close\(/g), 2);
     assert.doesNotMatch(code, /\._linkClosed\b|\._teardown\b|\._close\(/, "the page never runs a link's close for it");
     // And every place the page says close or lost, or fires an event, so that a close of a link or a loss report
     // is new here however it is written: an optional call (link.close?.()), an alias, a computed name. Names are
@@ -856,10 +1081,12 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
         "RnsClient._onRfedLinkAnnounce", "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain", "RnsClient._closeRefusedRfedLink",
         "RnsClient._rfedRetarget", "RnsClient._backupBack", "RnsClient._backupBack", "RnsClient._backupBack",
         "RnsClient._giveUpNode", "RnsClient._rfedVisit",
-        "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "App._deleteGroupFromDevice", "App._quitGroup",
+        "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "SessionWorker.start", "SessionWorker.reset",
+        "App._deleteGroupFromDevice", "App._quitGroup",
         "App._renderSettingsModal", "App._renderSettingsModal", "App._renderIdentityModal", "App._renderIdentityModal"],
         "close in the page's code: the closes above (the backup's among them: a backup node of another version left, "
-        + "the link held at a node left, a link of its own, RFed.md §7.3), a group's two closes, and two dialogs' own close");
+        + "the link held at a node left, a link of its own, RFed.md §7.3; the shared worker's end of itself), a group's two closes, "
+        + "and two dialogs' own close");
     assert.deepEqual(sites(code, /(["'`])(?:closed?|lost)\1/g, spans), ["RnsClient._followExchange", "RnsClient._dmPacketLost", "RnsClient._dmPacketLost",
         "RnsClient._uploadOwed", "RnsClient._uploadForDistro", "RnsClient._sendPacket", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed",
         "RnsClient._rfedOpening"],
@@ -889,7 +1116,11 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     }
     assert.deepEqual(closesAndLosses, {
         "distro_upload.js": ["DistroUploads.proved", "DistroUploads.lost"],
-    }, "the page's own scripts under lib/ say close, lost, up, active, established and recovered only where they do today: an upload's state. "
+        "kv_store.js": ["indexedDbKvBackend", "indexedDbKvBackend"],
+        "session_boot.js": ["startTabSession", "sessionLock", "sessionLock"],
+    }, "the page's own scripts under lib/ say close, lost, up, active, established and recovered only where they do today: an upload's state; "
+        + "and the session's (LXMF_BEHAVIOUR.md §11.1): its storage's IndexedDB database closed (lib/kv_store.js, and a tab's own once it joins "
+        + "the shared worker), and the session lock's BroadcastChannel closed (lib/session_boot.js sessionLock). "
         + "So none of them closes a link, or fires a link's close or coming-up or a loss report, however it is written. The libraries "
         + "(lib/reticulum, lib/post, lib/lxmf) fire those events only where counted above; where a Link closes and when the exchange "
         + "reports packets lost are their own tests' (Reticulum-post js/test/, lxmf-tests/)");
@@ -933,7 +1164,10 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     assert.equal(count(code, /_sendDistroGroupSync/g), 2, "made for the user's own group action alone");
     assert.equal(count(method("_syncGroupAction(op, groupId, extra = null)"), /this\._sendDistroGroupSync\(op, group, extra\);/g), 1);
     assert.deepEqual(sites(code, "_syncGroupAction", members(code)), ["RnsClient.sendGroupReaction", "RnsClient._syncGroupAction", "RnsClient._dispatchGroupMessage", "RnsClient.createGroup",
-        "App._acceptGroupInvite", "App._quitGroup"], "the user's reaction, post, create, accept and leave, and nothing else");
+        "SessionViewBridge.CALLS", "App._acceptGroupInvite", "App._quitGroup"],
+        "the user's reaction, post, create, accept and leave, and nothing else (in a tab that is a window onto the session's shared worker, "
+        + "the accept's and the leave's call goes there whole: SessionViewBridge.CALLS)");
+    sessionForwarding(code, spans);
 });
 
 test("Distro Sync (RFed.md §5.5): both kinds are sealed where they are packed, in the write that owes them; each send is built from those bytes, marked and stamped in one place, and sent as /distro/sync in one place", () => {
@@ -1031,28 +1265,33 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     const at = (what) => sites(code, what, spans);
     const member = (name) => memberText(code, spans, name);
 
-    // Every place each name is written, in the code or in a string.
+    // Every place each name is written, in the code or in a string. In a tab that is a window onto the session in the
+    // site's shared worker (LXMF_BEHAVIOUR.md §11.1), the user's DM, reaction, join and leave are the same call sent
+    // there whole (SessionViewBridge.CALLS) and run there as they are called (SessionWorker.call): sessionForwarding,
+    // below. The outbox is also one of the session's stores by name (SESSION_STORES), read again in a tab
+    // (SessionViewBridge._reloadStores): below.
     const places = {
         _oweDistro: ["RnsClient._oweDistroMessage", "RnsClient._oweDistro"],
         _oweDistroMessage: ["RnsClient._sendDistroSentCopy", "RnsClient._oweDistroMessage", "RnsClient._sendDistroChannelSync", "RnsClient._sendDistroGroupSync"],
         _sendDistroSentCopy: ["RnsClient.sendReaction", "RnsClient._dispatchMessage", "RnsClient._sendDistroSentCopy"],
         _sendDistroChannelSync: ["RnsClient._syncChannelMembership", "RnsClient._sendDistroChannelSync"],
         _dispatchMessage: ["RnsClient.sendMessage", "RnsClient._dispatchMessage", "RnsClient._dispatchQueued"],
-        sendMessage: ["RnsClient.sendMessage", "App._buildDmChatView", "App._buildGroupChatView", "App._buildChannelChatView",
+        sendMessage: ["RnsClient.sendMessage", "SessionWorker.call", "SessionViewBridge.CALLS", "App._buildDmChatView", "App._buildGroupChatView", "App._buildChannelChatView",
             "App._composerKeydown", "App.sendMessage", "App.sendMessage", "RetichatTest.send"],
         _composerKeydown: ["App._buildDmChatView", "App._buildGroupChatView", "App._buildChannelChatView", "App._composerKeydown"],
         _dispatchQueued: ["RnsClient._dispatchQueued", "RnsClient._onExchangeRegistered"],
         _onExchangeRegistered: ["RnsClient._followExchange", "RnsClient._onExchangeRegistered"],
         _followExchange: ["RnsClient._followExchange", "RnsClient.connect"],
         _syncChannelMembership: ["RnsClient._syncChannelMembership", "RnsClient.joinChannel", "RnsClient.leaveChannel"],
-        joinChannel: ["RnsClient.joinChannel", "App._renderChannelForm", "RetichatTest.joinChannel", "RetichatTest.joinChannel", "RetichatTest.help"],
-        leaveChannel: ["RnsClient.leaveChannel", "App._renderChannelInfoModal", "RetichatTest.leaveChannel", "RetichatTest.leaveChannel", "RetichatTest.help"],
+        joinChannel: ["RnsClient.joinChannel", "SessionViewBridge.CALLS", "App._renderChannelForm", "RetichatTest.joinChannel", "RetichatTest.joinChannel", "RetichatTest.help"],
+        leaveChannel: ["RnsClient.leaveChannel", "SessionViewBridge.CALLS", "App._renderChannelInfoModal", "RetichatTest.leaveChannel", "RetichatTest.leaveChannel", "RetichatTest.help"],
         doJoin: ["App._renderChannelForm", "App._renderChannelForm", "App._renderChannelForm"],
         RetichatTest: ["RetichatTest", "RetichatTest.help", "statement: console.log", "statement: console.log"],
         DistroOutboxStore: ["DistroOutboxStore", "RnsClient._oweDistro", "RnsClient._oweDistro", "RnsClient._sendDistroOutbox",
             "RnsClient._sendDistroNeverLeft", "RnsClient._uploadOwed", "RnsClient._uploadOwed", "RnsClient._uploadOwed",
-            "RnsClient._uploadOwed", "RnsClient._stillOwed", "RnsClient._dropMembershipOwedToOtherDistros", "RetichatTest.distroOwed"],
-        DistroOutbox: ["statement: import", "DistroOutboxStore"],
+            "RnsClient._uploadOwed", "RnsClient._stillOwed", "RnsClient._dropMembershipOwedToOtherDistros", "SESSION_STORES",
+            "SessionViewBridge._reloadStores", "RetichatTest.distroOwed"],
+        DistroOutbox: ["statement: import", "DistroOutboxStore", "SessionViewBridge._reloadStores"],
         _distroOutboxInFlight: ["RnsClient._distroOutboxInFlight", "RnsClient._distroAttemptOpen", "RnsClient._uploadOwed",
             "RnsClient._uploadOwed", "RnsClient._uploadOwed", "RnsClient._dropMembershipOwedToOtherDistros"],
         _distroUnproved: ["RnsClient._distroUnproved", "RnsClient._oweDistro", "RnsClient._sendDistroNeverLeft", "RnsClient._sendDistroNeverLeft",
@@ -1061,12 +1300,24 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
         _sendDistroNeverLeft: ["RnsClient._followExchange", "RnsClient._sendDistroNeverLeft"],
         // A DM reaction (REACTIONS-DESIGN.md §2) and a Group reaction (§4): the user's tap on a quick reaction in a
         // message's menu, and nothing else.
-        sendReaction: ["RnsClient.sendReaction", "App._react"],
-        sendGroupReaction: ["RnsClient.sendGroupReaction", "App._react"],
+        sendReaction: ["RnsClient.sendReaction", "SessionWorker.call", "SessionViewBridge.CALLS", "App._react"],
+        sendGroupReaction: ["RnsClient.sendGroupReaction", "SessionViewBridge.CALLS", "App._react"],
         _react: ["App._toggleMessageMenu", "App._react"],
         _toggleMessageMenu: ["App._buildMessageActions", "App._toggleMessageMenu"],
     };
     for (const [name, where] of Object.entries(places)) assert.deepEqual(at(name), where, `${name}: written where it is today, and nowhere else`);
+    sessionForwarding(code, spans);
+    // The outbox by name: a store call a tab made that wrote its own copy is run again, the same call, on the
+    // session's data (SessionWorker.run), and the tab's copy is read again from the storage the worker keeps current.
+    // No tab owes the outbox itself: in a tab, the user's actions above are the worker's (CALLS), and what keeps the
+    // outbox in step with the Distro does nothing there (SessionViewBridge.install).
+    assert.match(member("SessionWorker.run"), /^ {4}run\(path, args\) \{\s*const \[name, method\] = path\.split\("\."\);\s*const store = SESSION_STORES\[name\];\s*if \(typeof store\?\.\[method\] !== "function"\) throw new Error\([^\n]*\);\s*store\[method\]\(\.\.\.args\);\s*\},\s*$/,
+        "a tab's store call, the same call on the session's data, and nothing else");
+    assert.match(member("SessionViewBridge._wrapStores"), /if \(localStorage\.writes !== before\) \{\s*try \{\s*view\.run\(`\$\{storeName\}\.\$\{method\}`, args\);/,
+        "sent from a tab only once the call wrote its copy");
+    assert.deepEqual(at(/\b(?:this|view)\.run\(/g), ["SessionWorker.start", "SessionViewBridge._wrapStores"], "and nothing else runs one");
+    assert.match(member("SessionViewBridge.install"), /for \(const name of \["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_backupInStep"\]\) RnsClient\[name\] = \(\) => \{\};/);
+    assert.match(member("SessionViewBridge._reloadStores"), /Object\.assign\(DistroOutboxStore, new DistroOutbox\(nameStorage\)\);/, "a tab's copy, read again");
 
     // A reaction: the react button's click opens the menu, whose quick reactions are clicks; the reactions in a
     // bubble's footer take none.
@@ -1098,8 +1349,19 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
         "_initialized: set where it is today, and nowhere else");
     assert.deepEqual([...code.matchAll(initialized)].map((m) => m[1]), ["false", "true", "false"],
         "set at the first registration, and made to wait again by disconnect() alone");
-    assert.deepEqual(at(/(["'`])init\1/g), ["RnsClient.sendMessage", "RnsClient._dispatchQueued", "RnsClient.sendGroupMessage"],
-        "a DM waits for the registration only as sendMessage queues it (a group message has no copy)");
+    // (SessionViewBridge._wrapStores names a store's own init, which it leaves as it is: no message waits there.)
+    assert.match(member("SessionViewBridge._wrapStores"), /const skip = new Set\(\["constructor", "init", "onChange", "_notify"\]\);/);
+    // _dispatchQueued's own: a DM the user sent whose stamp the session's stop cut off (LXMF_BEHAVIOUR.md §11.1), an
+    // outgoing one still waiting for its stamp that no stamp of this session's is being made for, is carried on,
+    // marked resumed, as the same message; what it owes the Distro is "a DM carried on after the session stopped in
+    // its stamp" above: one sent copy in all. Only _dispatchMessage reads that mark.
+    assert.match(member("RnsClient._dispatchQueued"), /const waiting = \(msg\.status === "queued" && msg\.waitFor === "stamp"\) \|\| \(msg\.status === "sending" && msg\.stamping\);\s*if \(msg\.dir !== "out" \|\| !waiting \|\| this\._stampingSends\.has\(msg\.id\)\) continue;\s*MsgStore\.update\(contact\.destHash, msg\.id, \{ status: "queued", waitFor: "init", stamping: false, resumed: true \}\);/,
+        "a DM caught in its stamp, carried on and marked so");
+    assert.deepEqual([...new Set(at("resumed"))], ["RnsClient._dispatchMessage", "RnsClient._dispatchQueued"], "marked there, read and cleared in the dispatch alone");
+    assert.equal(count(member("RnsClient._dispatchQueued"), /\bresumed\b/g), 1);
+    assert.deepEqual(at(/(["'`])init\1/g), ["RnsClient.sendMessage", "RnsClient._dispatchQueued", "RnsClient._dispatchQueued", "RnsClient.sendGroupMessage",
+        "SessionViewBridge._wrapStores"],
+        "a DM waits for the registration only as sendMessage queues it, or as _dispatchQueued carries on one caught in its stamp (a group message has no copy)");
     assert.match(member("RnsClient.sendMessage"), /if \(!this\._initialized\) \{\s*const queued = MsgStore\.add\(contact\.destHash, \{\s*dir: "out", content, status: "queued", waitFor: "init",/);
     assert.match(member("RnsClient._dispatchQueued"), /MsgStore\.update\(contact\.destHash, msg\.id, \{ waitFor: null \}\);\s*this\._dispatchMessage\(contact, msg\)\.catch\(/,
         "a queued DM waits no more before it goes, so it goes once");

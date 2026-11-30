@@ -23,6 +23,14 @@
  * _handleDistroBlob, the handlers every route of it ends in.
  * distro_channels.test.mjs runs the same code under Node.
  *
+ * The page runs with no shared worker, so that the tab runs the session
+ * itself (LXMF_BEHAVIOUR.md §11.1: a browser without shared workers does,
+ * a supported mode): rfed is played at the session's seams, and the
+ * session's handlers and outbox are driven and read through
+ * window.RetichatTest, which are the page's own only where the session
+ * runs in the page. Where it runs in the site's shared worker, the tab is a
+ * window onto it, and nothing here could reach the worker's RnsClient.
+ *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
  *
@@ -34,7 +42,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Buffer } from "node:buffer";
 import { Identity } from "./lib/reticulum/index.js";
@@ -49,6 +57,8 @@ import { channelSyncFields, readChannelSync } from "./lib/channel_sync.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
+/** The files .htaccess sets it on (the <FilesMatch> around it): the page and the session's worker script. */
+const POLICY_FILES = new RegExp(htaccess.match(/<FilesMatch "([^"]+)">\s*\n\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s/)[1]);
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test
@@ -105,7 +115,7 @@ async function servePageAndExchange() {
         try {
             const data = await readFile(file);
             res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store",
-                ...(file.endsWith("index.html") ? { "content-security-policy": POLICY } : {}) }).end(data);
+                ...(POLICY_FILES.test(basename(file)) ? { "content-security-policy": POLICY } : {}) }).end(data);
         } catch {
             res.writeHead(404).end();
         }
@@ -167,6 +177,8 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         });
         const channel = (name, lastActivity) => ({ channelName: name, channelHash: hashOf[name],
             rfedNodeHash: "aa".repeat(16), isSubscribed: true, lastActivity });
+        // No shared worker: the tab runs the session itself (see above).
+        await context.addInitScript(() => { delete globalThis.SharedWorker; });
         await context.addInitScript(([seed, distroKey]) => {
             if (sessionStorage.getItem("seeded")) return;
             for (const [k, v] of Object.entries(seed)) localStorage.setItem(`retichat_${k}`, JSON.stringify(v));
@@ -181,8 +193,12 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         page.on("pageerror", (e) => pageErrors.push(e.message));
         page.on("dialog", (d) => { dialogs.push(d.message()); d.accept().catch(() => {}); });
 
+        const lines = [];
+        page.on("console", (m) => lines.push(m.text()));
         await page.goto(`${origin}/index.html`);
         await within(page.waitForFunction(() => window.RetichatTest?.state().status === "online", null, { timeout: 0 }), "the page online on its exchange");
+        assert.equal(await page.evaluate(() => typeof globalThis.SharedWorker), "undefined");
+        assert.ok(!lines.some((line) => line.includes("a window onto the session")), "(fixture) the tab runs the session itself");
         assert.equal(await page.evaluate(() => window.RetichatTest.distro().lxmfDeliveryHash), D, "(fixture) the page holds the distro");
         assert.equal(await page.evaluate(() => window.RetichatTest.channelPoster()), D, "it posts as the distro");
 

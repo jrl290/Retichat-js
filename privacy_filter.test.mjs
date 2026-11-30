@@ -2847,13 +2847,47 @@ test("migration, once: every member of a group held as active passes the filter,
     assert.deepEqual([nameOnly, listed, rowless].map((h) => narrow.ContactStore.allowlisted(h)), [true, true, true]);
     assert.equal(s.sGet("groupMembersAllowlisted"), 2);
 
-    // App.start runs it once the identity is loaded and the groups hold
-    // this device's delivery hash, with this device's hashes and its distro's.
+    // What the session does once its identity is loaded (sessionStartsWork,
+    // where the session runs: LXMF_BEHAVIOUR.md §11.1) runs it once the
+    // groups hold this device's delivery hash, with this device's hashes and
+    // its distro's: here over the stores above.
+    const fresh = memory();
+    fresh.sSet("contacts_v2", contacts(false));
+    fresh.sSet("groups_v1", groups);
+    const held = stores(me, fresh);
+    const order = [];
+    const migrate = held.GroupStore.migrateOwnMemberHash;
+    held.GroupStore.migrateOwnMemberHash = function () { order.push("migrateOwnMemberHash"); return migrate.call(this); };
+    const allow = held.ContactStore.allowHeldGroupMembers;
+    held.ContactStore.allowHeldGroupMembers = function (list, ownHashes) { order.push(["allowHeldGroupMembers", ownHashes]); return allow.call(this, list, ownHashes); };
+    fn("sessionStartsWork", "", {
+        GroupStore: held.GroupStore, ContactStore: held.ContactStore, ChannelPostNamesStore: { adoptLegacy() {} },
+        ownLxmfDestinationHash: () => ME, IdMgr: { hash: me.hashHex }, DistroManager: { lxmfDeliveryHash: DISTRO },
+    })();
+    assert.deepEqual(order, ["migrateOwnMemberHash", ["allowHeldGroupMembers", OWN]], "after migrateOwnMemberHash(), with this device's hashes and its distro's");
+    assert.deepEqual([created, accepted, nameOnly, listed, rowless].map((h) => held.ContactStore.allowlisted(h)), [true, true, true, true, true]);
+    assert.deepEqual([pending, poster, ME].map((h) => held.ContactStore.allowlisted(h)), [false, false, false]);
+    assert.equal(held.ContactStore.get(DISTRO), null);
+
+    // It runs where the session starts, after IdMgr.load() and before the
+    // first message can arrive: App.start in a page that runs the session,
+    // App._enterApp once the welcome screen has made or imported the
+    // identity, and SessionWorker.startSession in the shared worker, once.
     const start = methodBody("async start()");
-    const own = start.indexOf("GroupStore.migrateOwnMemberHash();");
-    const step = start.indexOf("ContactStore.allowHeldGroupMembers(GroupStore.getAll(),\n            [ownLxmfDestinationHash(), IdMgr.hash, DistroManager.lxmfDeliveryHash].filter(Boolean));");
-    assert.ok(own > start.indexOf("IdMgr.load()") && step > own, "after IdMgr.load() and migrateOwnMemberHash()");
-    assert.ok(step < start.indexOf("ActiveTab.start"), "before the first message can arrive");
+    const work = start.indexOf("if (SESSION_HERE) sessionStartsWork();");
+    assert.ok(work > start.indexOf("if (!loaded) {") && start.indexOf("if (!loaded) {") > start.indexOf("IdMgr.load()"), "App.start: after IdMgr.load()");
+    assert.ok(work < start.indexOf("ActiveTab.start"), "App.start: before the first message can arrive");
+    const enter = methodBody("async _enterApp()");
+    assert.ok(enter.includes("if (SESSION_HERE) sessionStartsWork();") && enter.indexOf("sessionStartsWork();") < enter.indexOf("ActiveTab.start"),
+        "App._enterApp: before the first message can arrive");
+    const session = methodBody("startSession()");
+    assert.ok(session.trimStart().startsWith("if (this.started) return this._lockAgain();"), "the worker: once");
+    const there = session.indexOf("this.started = true;\n            sessionStartsWork();");
+    assert.ok(there > session.indexOf("if (!(await IdMgr.load())) return;") && session.indexOf("if (!(await IdMgr.load())) return;") !== -1,
+        "the worker: after IdMgr.load()");
+    assert.ok(there < session.indexOf("ActiveTab.start"), "the worker: before the first message can arrive");
+    assert.equal(app.split("\n").filter((line) => /\bsessionStartsWork\(\);/.test(line) && !/^\s*(?:\/\/|\/?\*)/.test(line)).length, 3,
+        "run there, and nowhere else");
 });
 
 test("the Identity screen says where a distro identity is received: with the filter on, add the sending device first (#distro-receive-hint); off, only the step on that device; and this device's address either way", () => {

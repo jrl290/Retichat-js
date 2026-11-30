@@ -24,6 +24,15 @@
  * rfed link, which the stand-in does not speak: message_newlines.test.mjs
  * runs the shipped channel handler on a real post instead.
  *
+ * The session runs in the site's shared worker, the tab a window onto it
+ * (LXMF_BEHAVIOUR.md §11.1), as in Chromium in production: the worker
+ * makes every connection (to this server, which it reaches as the page
+ * does) and keeps the storage, in IndexedDB, where what was stored is read.
+ * The worker's script is served under the policy too, as .htaccess serves
+ * it, and what the browser reports against it is kept; Playwright does not
+ * route a shared worker's requests, so a proxy in front of the browser
+ * keeps anything asked of another host than this server and esm.sh.
+ *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
  *
@@ -35,7 +44,8 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join } from "node:path";
+import { connect as netConnect } from "node:net";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
@@ -46,12 +56,42 @@ import { groupEntry, RF_GROUP_ID } from "./lib/retichat_field.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
+/** The files .htaccess sets it on (the <FilesMatch> around it): the page and the session's worker script. */
+const POLICY_FILES = new RegExp(htaccess.match(/<FilesMatch "([^"]+)">\s*\n\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s/)[1]);
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test
     : (name, fn) => test(name, { skip: "RETICHAT_BOOT_TESTS is not 1: run `npm run test:full` (deploy.sh always does)" }, fn);
 
-/** Playwright's Chromium, or null when the test was skipped for want of it. */
+/**
+ * A proxy in front of the browser for every host but this machine's (the
+ * browser asks 127.0.0.1 directly): esm.sh is let through, anything else is
+ * refused and kept in `elsewhere`. It sees the session's shared worker's
+ * requests, which Playwright's routing does not.
+ */
+async function offSiteGuard() {
+    const elsewhere = [];
+    const sockets = new Set();
+    const keep = (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); socket.on("error", () => {}); };
+    const proxy = createServer((req, res) => { elsewhere.push(req.url); res.writeHead(403).end(); });
+    proxy.on("connect", (req, socket, head) => {
+        keep(socket);
+        if (req.url !== "esm.sh:443") { elsewhere.push(`https://${req.url}`); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+        const upstream = netConnect(443, "esm.sh", () => {
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (head?.length) upstream.write(head);
+            upstream.pipe(socket);
+            socket.pipe(upstream);
+        });
+        keep(upstream);
+        upstream.on("error", () => socket.destroy());
+    });
+    await new Promise((ok) => proxy.listen(0, "127.0.0.1", ok));
+    return { arg: `--proxy-server=http://127.0.0.1:${proxy.address().port}`, elsewhere, close() { sockets.forEach((s) => s.destroy()); proxy.close(); } };
+}
+
+/** Playwright's Chromium behind offSiteGuard (`browser.offSite`: what it
+ *  refused), or null when the test was skipped for want of it. */
 async function launchChromium(t) {
     let chromium;
     try {
@@ -60,24 +100,40 @@ async function launchChromium(t) {
         t.skip("no Playwright in ../test-harnesses/distro-pipeline");
         return null;
     }
+    const guard = await offSiteGuard();
     try {
-        return await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] });
+        const browser = await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage", guard.arg] });
+        browser.offSite = guard.elsewhere;
+        browser.on("disconnected", () => guard.close());
+        return browser;
     } catch (e) {
+        guard.close();
         if (/Executable doesn't exist/i.test(e?.message ?? "")) { t.skip("Playwright has no Chromium installed"); return null; }
         throw e;
     }
 }
 
-/** The page from this directory, index.html under the nodes' policy, and a
- *  stand-in exchange that registers the page and delivers the packets given
- *  to deliver() (base64), each once, on its next exchange. */
+/** The page from this directory, index.html and the session's worker
+ *  script under the nodes' policy (`reports`: what the browser reported
+ *  against it, the page's and the worker's), and a stand-in exchange that
+ *  registers the page and delivers the packets given to deliver() (base64),
+ *  each once, on its next exchange. */
 async function servePage() {
     const queued = [];
+    const reports = [];
     const ROOT = fileURLToPath(new URL(".", import.meta.url));
     const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json" };
     const json = (res, body) => res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, "http://x").pathname;
+        if (path === "/csp-report") {
+            let body = "";
+            for await (const chunk of req) body += chunk;
+            const report = JSON.parse(body)["csp-report"];
+            reports.push(`${report["effective-directive"]} ${report["blocked-uri"]} (${new URL(report["document-uri"]).pathname})`);
+            res.writeHead(204).end();
+            return;
+        }
         if (path === "/config.json") { json(res, { exchangeUrl: `http://127.0.0.1:${server.address().port}/exchange` }); return; }
         if (path.startsWith("/exchange/")) {
             for await (const _ of req);
@@ -102,14 +158,17 @@ async function servePage() {
         const file = join(ROOT, path.endsWith("/") ? `${path}index.html` : path);
         try {
             const data = await readFile(file);
+            // The policy as .htaccess sets it, and the same policy report-only, which tells this server what it refused
+            // in the worker too (a worker's violations are not the page's events).
             res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store",
-                ...(file.endsWith("index.html") ? { "content-security-policy": POLICY } : {}) }).end(data);
+                ...(POLICY_FILES.test(basename(file)) ? { "content-security-policy": POLICY,
+                    "content-security-policy-report-only": `${POLICY}; report-uri /csp-report` } : {}) }).end(data);
         } catch {
             res.writeHead(404).end();
         }
     });
     await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
-    return { origin: `http://127.0.0.1:${server.address().port}`, deliver: (b64) => queued.push(b64), close() { server.close(); } };
+    return { origin: `http://127.0.0.1:${server.address().port}`, reports, deliver: (b64) => queued.push(b64), close() { server.close(); } };
 }
 
 /** A failure bound for a test step: `promise`, or a failure naming `what`
@@ -171,9 +230,12 @@ function seed() {
     };
 }
 
-/** A context on the served page with `storage` seeded once, nothing but the
- *  page's origin and esm.sh reachable, and every complaint kept. */
-async function openPage(browser, origin, storage, options = {}) {
+/** A context on the served page with `storage` seeded once (the page's
+ *  localStorage, which the first load moves into the session's storage),
+ *  nothing but the page's origin and esm.sh reachable, and every complaint
+ *  kept: the page's and the session worker's. */
+async function openPage(browser, served, storage, options = {}) {
+    const { origin } = served;
     const context = await browser.newContext({ serviceWorkers: "block", ...options });
     const elsewhere = [];
     await context.route("**/*", (route) => {
@@ -191,12 +253,16 @@ async function openPage(browser, origin, storage, options = {}) {
         sessionStorage.setItem("seeded", "1");
     }, storage);
     const page = await context.newPage();
-    const pageErrors = [], dialogs = [];
+    const pageErrors = [], dialogs = [], lines = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
     page.on("dialog", (d) => { dialogs.push(d.message()); d.dismiss().catch(() => {}); });
+    page.on("console", (m) => lines.push(m.text()));
     await page.goto(`${origin}/index.html`);
     await within(page.waitForFunction(() => window.RetichatTest?.state().status === "online", null, { timeout: 0 }), "the page online on its exchange");
-    const complaints = async () => ({ pageErrors, dialogs, elsewhere, csp: await page.evaluate(() => window.__cspViolations) });
+    assert.ok(lines.some((line) => line.includes("This tab is a window onto the session in the site's shared worker")),
+        "(fixture) the session runs in the site's shared worker, as in Chromium in production");
+    const complaints = async () => ({ pageErrors, dialogs, elsewhere: [...elsewhere, ...browser.offSite],
+        csp: [...await page.evaluate(() => window.__cspViolations), ...served.reports] });
     return { context, page, complaints };
 }
 
@@ -208,8 +274,34 @@ const drawn = (locator) => locator.evaluate((el) => {
     return { text: el.innerText, lines: new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size };
 });
 
-/** The stored records of a conversation. */
-const stored = (page, key) => page.evaluate((k) => JSON.parse(localStorage.getItem(`retichat_${k}`)), key);
+/** What the session keeps under `retichat_<key>`, parsed: its storage is
+ *  IndexedDB (LXMF_BEHAVIOUR.md §11.1), the page's localStorage only what it
+ *  was moved from. Read once the session has made it. */
+const stored = (page, key) => page.evaluate((k) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("retichat_session");
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = () => reject(new Error(`the session's storage cannot be read: ${open.error}`));
+    open.onsuccess = () => {
+        const db = open.result;
+        const get = db.transaction("kv", "readonly").objectStore("kv").get(`retichat_${k}`);
+        get.onsuccess = () => { db.close(); resolve(get.result === undefined ? null : JSON.parse(get.result)); };
+        get.onerror = () => { db.close(); reject(get.error); };
+    };
+}), key);
+
+/** `check(stored(page, key))` once it holds (polled), or a failure naming
+ *  `what` after 10 s: the session stores what the tab asked once the call has
+ *  gone to its worker and back. */
+async function untilStored(page, key, check, what) {
+    let failed = false;
+    return within((async () => {
+        for (;;) {
+            const value = check(await stored(page, key));
+            if (value || failed) return value;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+    })(), what).catch((e) => { failed = true; throw e; });
+}
 
 chromiumTest("the real page: a message's line breaks are drawn in DM, group and channel bubbles, stored and sent with Shift+Enter; a long word wraps; previews stay one line; a copy keeps the breaks", async (t) => {
     const browser = await launchChromium(t);
@@ -217,7 +309,7 @@ chromiumTest("the real page: a message's line breaks are drawn in DM, group and 
     const served = await servePage();
     try {
         const { A, storage } = seed();
-        const { context, page, complaints } = await openPage(browser, served.origin, storage, { viewport: { width: 1280, height: 800 } });
+        const { context, page, complaints } = await openPage(browser, served, storage, { viewport: { width: 1280, height: 800 } });
         await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: served.origin });
 
         // Each chat-list preview is one line, its line breaks drawn as spaces.
@@ -253,7 +345,8 @@ chromiumTest("the real page: a message's line breaks are drawn in DM, group and 
             await within(sent.waitFor(), `${chat.name}: the sent bubble`);
             assert.deepEqual(await drawn(sent), { text: "first\nsecond\nthird", lines: 3 }, `${chat.name}: the sent message is three lines`);
             assert.equal(await page.locator("#composer-input").inputValue(), "", `${chat.name}: the composer is cleared`);
-            const out = (await stored(page, chat.key)).filter((m) => m.dir === "out");
+            const out = await untilStored(page, chat.key, (records) => records?.some((m) => m.dir === "out") && records.filter((m) => m.dir === "out"),
+                `${chat.name}: the sent message stored`);
             assert.deepEqual(out.map((m) => m.content), ["first\nsecond\nthird"], `${chat.name}: stored as typed`);
             assert.equal((await stored(page, chat.key)).find((m) => m.id === chat.received).content, RECEIVED,
                 `${chat.name}: the stored record is not rewritten`);
@@ -311,7 +404,7 @@ chromiumTest("the real page: a DM and a group message arriving over the exchange
     try {
         const { A, storage } = seed();
         const [own, alice] = [OWN, ALICE];
-        const { context, page, complaints } = await openPage(browser, served.origin, storage, { viewport: { width: 1280, height: 800 } });
+        const { context, page, complaints } = await openPage(browser, served, storage, { viewport: { width: 1280, height: 800 } });
         const arrivals = [
             { name: "Alice", key: `msg_${A}`, fields: new Map() },
             { name: "Gee", key: `gmsg_${GID}`, fields: new Map([[GROUP_ID_FIELD, GID]]) },
@@ -321,10 +414,8 @@ chromiumTest("the real page: a DM and a group message arriving over the exchange
             served.deliver(await lxmfPacket(alice, own, WIRE, chat.fields));
             // The page's own receive path: exchange, transport, router,
             // connect()'s handler (and _handleGroupMessage), the store.
-            const arrived = await within(page.waitForFunction(([k, old]) =>
-                (JSON.parse(localStorage.getItem(`retichat_${k}`)) ?? []).find((m) => m.dir === "in" && !old.includes(m.id)) ?? null,
-            [chat.key, seeded], { timeout: 0 }), `${chat.name}: the message from the exchange stored`);
-            const rec = await arrived.jsonValue();
+            const rec = await untilStored(page, chat.key, (records) => (records ?? []).find((m) => m.dir === "in" && !seeded.includes(m.id)),
+                `${chat.name}: the message from the exchange stored`);
             assert.equal(rec.content, WIRE, `${chat.name}: stored byte for byte`);
 
             await page.locator(".contact-item", { hasText: chat.name }).first().click();
@@ -348,7 +439,7 @@ chromiumTest("the real page on a phone: the return key breaks the line instead o
     const served = await servePage();
     try {
         const { A, storage } = seed();
-        const { context, page, complaints } = await openPage(browser, served.origin, storage,
+        const { context, page, complaints } = await openPage(browser, served, storage,
             { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
         assert.equal(await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches), true, "a touch-first device");
 
@@ -366,7 +457,8 @@ chromiumTest("the real page on a phone: the return key breaks the line instead o
         const sent = page.locator(".msg-row.own .msg-text", { hasText: "one" });
         await within(sent.waitFor(), "the sent bubble");
         assert.deepEqual(await drawn(sent), { text: "one\ntwo", lines: 2 });
-        assert.deepEqual((await stored(page, `msg_${A}`)).filter((m) => m.dir === "out").map((m) => m.content), ["one\ntwo"]);
+        assert.deepEqual((await untilStored(page, `msg_${A}`, (records) => records?.some((m) => m.dir === "out") && records, "the sent message stored"))
+            .filter((m) => m.dir === "out").map((m) => m.content), ["one\ntwo"]);
         assert.deepEqual(await drawn(page.locator('.msg-row[data-msg-id="dm-in"] .msg-text')), { text: SHOWN, lines: 3 });
         assert.deepEqual(await complaints(), { pageErrors: [], dialogs: [], elsewhere: [], csp: [] });
         await context.close();

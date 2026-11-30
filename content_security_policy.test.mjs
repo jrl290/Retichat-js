@@ -1,5 +1,6 @@
 /**
- * The page's Content-Security-Policy (.htaccess, on index.html only) against
+ * The page's Content-Security-Policy (.htaccess, on index.html and the
+ * session's shared worker script only, LXMF_BEHAVIOUR.md §11.1) against
  * what the page loads:
  *
  *   - script-src is this origin, exactly the hosts index.html's importmap and
@@ -25,7 +26,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 
@@ -129,12 +130,17 @@ test("the walls and what the page needs: objects, base, framing, forms, styles, 
         "(the exchange is requested under its base URL)");
 });
 
-test("set on the app's document only, by mod_headers, beside the cache policy", () => {
+test("set on the app's document and the session's worker script only, by mod_headers, beside the cache policy", () => {
+    // The session's shared worker (lib/session_worker.js, LXMF_BEHAVIOUR.md
+    // §11.1) makes the client's connections, and a worker takes its policy
+    // from its own script's headers: the policy is set on that script too.
     const { at } = policy();
     const before = htaccess.slice(0, at);
     const open = before.lastIndexOf("<Files");
     assert.notEqual(open, -1);
-    assert.match(before.slice(open), /^<Files "index\.html">\s*$/m, "inside <Files \"index.html\">: never the exchange's or anyone else's pages");
+    assert.equal(before.slice(open).trim(), '<FilesMatch "^(index\\.html|session_worker\\.js)$">',
+        "inside <FilesMatch> of the app's document and the session's worker script: never the exchange's or anyone else's pages");
+    assert.ok(existsSync(new URL("./lib/session_worker.js", import.meta.url)), "(the session's worker script)");
     assert.ok(before.lastIndexOf("<IfModule mod_headers.c>") > before.lastIndexOf("</IfModule>"), "inside <IfModule mod_headers.c>");
 });
 

@@ -31,6 +31,14 @@
  * request() gives a pending request with its `response` and its
  * "delivered" event.
  *
+ * The page runs with no shared worker, so that the tab runs the session
+ * itself (LXMF_BEHAVIOUR.md §11.1: a browser without shared workers does,
+ * a supported mode): rfed is played at the session's seams, which are the
+ * page's own only where the session runs in the page. Where it runs in the
+ * site's shared worker, the tab is a window onto it, and nothing here could
+ * reach the worker's RnsClient. What is tested is the page's drawing of a
+ * post's status, which is the same in both.
+ *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
  *
@@ -42,13 +50,15 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { channelHash } from "./lib/rfed_channel.js";
 import { decode } from "./lib/reticulum/msgpack.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
+/** The files .htaccess sets it on (the <FilesMatch> around it): the page and the session's worker script. */
+const POLICY_FILES = new RegExp(htaccess.match(/<FilesMatch "([^"]+)">\s*\n\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s/)[1]);
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test
@@ -105,7 +115,7 @@ async function servePageAndExchange() {
         try {
             const data = await readFile(file);
             res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store",
-                ...(file.endsWith("index.html") ? { "content-security-policy": POLICY } : {}) }).end(data);
+                ...(POLICY_FILES.test(basename(file)) ? { "content-security-policy": POLICY } : {}) }).end(data);
         } catch {
             res.writeHead(404).end();
         }
@@ -139,6 +149,8 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             elsewhere.push(route.request().url());
             return route.abort("blockedbyclient");
         });
+        // No shared worker: the tab runs the session itself (see above).
+        await context.addInitScript(() => { delete globalThis.SharedWorker; });
         await context.addInitScript((seed) => {
             if (sessionStorage.getItem("seeded")) return;
             for (const [k, v] of Object.entries(seed)) localStorage.setItem(`retichat_${k}`, JSON.stringify(v));
@@ -154,8 +166,12 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
         page.on("pageerror", (e) => pageErrors.push(e.message));
         page.on("dialog", (d) => { dialogs.push(d.message()); d.accept().catch(() => {}); });
 
+        const lines = [];
+        page.on("console", (m) => lines.push(m.text()));
         await page.goto(`${origin}/index.html`);
         await within(page.waitForFunction(() => window.RetichatTest?.state().status === "online", null, { timeout: 0 }), "the page online on its exchange");
+        assert.equal(await page.evaluate(() => typeof globalThis.SharedWorker), "undefined");
+        assert.ok(!lines.some((line) => line.includes("a window onto the session")), "(fixture) the tab runs the session itself");
 
         // rfed, at the page's seams: subscribed, the stream bound, and an
         // rfed.link that keeps each request and lets the test answer it.
@@ -250,14 +266,21 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
 
         // 5. A record whose status changed without an event of its own: the
         // next message event (here a post received) brings its bubble in line.
+        // The session's storage is no longer the page's localStorage
+        // (LXMF_BEHAVIOUR.md §11.1): it is the one app.js gives lib/distro.js
+        // (DistroManager.storage), written here behind the stores' back, as
+        // the page's localStorage was. In a tab that runs the session nothing
+        // hears its writes.
         assert.equal(await statusOf("posted earlier"), "sending");
-        await page.evaluate((ch) => {
+        await page.evaluate(async (ch) => {
+            const storage = (await import(new URL("lib/distro.js", location.href).href)).default.storage;
             const key = `retichat_cmsg_${ch}`;
-            const records = JSON.parse(localStorage.getItem(key));
+            const records = JSON.parse(storage.getItem(key));
             records.find((m) => m.id === "seeded").status = "failed";
-            localStorage.setItem(key, JSON.stringify(records));
-            window.RetichatTest.client._onMsg.forEach((fn) => fn({ kind: "channel-receive" }, ch));
+            storage.setItem(key, JSON.stringify(records));
         }, CH);
+        assert.equal(await statusOf("posted earlier"), "sending", "(fixture) the write alone redraws nothing");
+        await page.evaluate((ch) => window.RetichatTest.client._onMsg.forEach((fn) => fn({ kind: "channel-receive" }, ch)), CH);
         assert.equal(await statusOf("posted earlier"), "failed");
 
         assert.deepEqual([dialogs, pageErrors, elsewhere], [[], [], []], "no complaint, no error, nothing left this machine but esm.sh");

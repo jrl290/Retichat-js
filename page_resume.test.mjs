@@ -20,7 +20,10 @@
  * the propagation node by sending what was parked for it and LXMF's /get
  * (_initPropagation; lib/lxmf opens its link to the node when it needs one).
  * Until RFed version 3 it pulled the channel on screen and the distro
- * itself. Only the tab holding the identity does anything.
+ * itself. Only the tab holding the identity does anything. Where the
+ * session runs in the site's shared worker (LXMF_BEHAVIOUR.md §11.1), a tab
+ * sends these events to it (SessionViewBridge), and SessionWorker.page
+ * resumes as above.
  *
  * The exchange coming back after it went down is the same event
  * (_followExchange), the web's interface up-edge (app-links
@@ -257,7 +260,7 @@ test("no page event pulls a channel itself, not even the one on screen: each say
         _rfedUsing: null,
         _rfedOpenedChannelHashes: new Set(rows.filter((r) => r.channelName !== "gamma").map((r) => r.channelHash)),
         _rfedPullState: new Map(),
-        channelOnScreen: () => { screen.read++; return screen.name; },
+        channelOnScreen: (name) => { screen.read++; return name === screen.name; },
         pullChannel: async (name) => { pulls.push(name); },
         _rfedHelloAgain: async (link, trigger) => { hellos.push([link, trigger]); return { ok: true }; },
         _pullDistroMessages: () => {},
@@ -278,10 +281,35 @@ test("no page event pulls a channel itself, not even the one on screen: each say
     }
     assert.equal(screen.read, 0, "the resume does not ask which channel is on screen");
 
-    // The UI still says which channel is on screen (a post that comes in
-    // while it is open moves it to the top of the chat list).
+    // The UI still says whether a channel is on screen (a post that comes in
+    // while it is open moves it to the top of the chat list): the page that
+    // runs the session, of its own screen; the session's shared worker, of
+    // every tab's, which each tab reports (LXMF_BEHAVIOUR.md §11.1).
     assert.match(extractMethod("_wire()"),
-        /RnsClient\.channelOnScreen = \(\) => \(this\.state\.activeHash && ChannelStore\.get\(this\.state\.activeHash\) \? this\.state\.activeHash : null\);/);
+        /RnsClient\.channelOnScreen = \(name\) => this\.state\.activeHash === name && Boolean\(ChannelStore\.get\(name\)\);/);
+    assert.match(extractMethod("start()"),
+        /RnsClient\.channelOnScreen = \(name\) => \[\.\.\.this\._onScreen\.values\(\)\]\.includes\(name\);/);
+
+    // In a tab that is a window onto the session in the shared worker, the
+    // page's events go to the worker (SessionViewBridge), whose
+    // SessionWorker.page hears them as a page that runs the session does:
+    // each is the same one resume, and none pulls a channel itself; a tab's
+    // report of its screen is only kept.
+    const resumes = [];
+    const worker = { started: true, _onScreen: new Map() };
+    const RnsClient = { _onPageResume: (trigger) => resumes.push(trigger), pullChannel: (name) => pulls.push(name),
+        _pullDistroMessages: () => pulls.push("distro") };
+    const page = compile("page(event, tab)", { RnsClient })(worker);
+    page({ channelOnScreen: "beta" }, "tab 1");
+    assert.deepEqual([resumes, pulls, [...worker._onScreen]], [[], [], [["tab 1", "beta"]]], "the channel on a tab's screen is kept, and nothing runs");
+    for (const trigger of ["visible", "online", "pageshow"]) page(trigger, "tab 1");
+    assert.deepEqual(resumes, ["visible", "online", "pageshow"], "one resume per event");
+    assert.deepEqual(pulls, [], "and no pull of the channel on screen");
+    page("visible", "tab 2");
+    worker.started = false;
+    page("online", "tab 1");
+    assert.deepEqual(resumes, ["visible", "online", "pageshow", "visible"], "nothing before the session has started");
+    assert.doesNotMatch(extractMethod("install()"), /pullChannel\(|_pullDistroMessages\(/, "the tab's page events go to the worker, and pull nothing");
 });
 
 /** _followExchange over a stand-in exchange that emits as PostInterface does. */

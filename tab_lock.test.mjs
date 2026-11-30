@@ -537,11 +537,31 @@ test("no tab registers with the exchange before it holds the lock", async () => 
     assert.equal(takenOver.configLoads, 1);
     assert.deepEqual(takenOver.made, [], "no interface after the lock is gone");
 
-    // Every start path goes through ActiveTab.
-    assert.match(extractMethod("async start()"), /await ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\);/);
-    assert.match(extractMethod("async _enterApp()"), /await ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\);/);
-    assert.equal((app.match(/ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\)/g) ?? []).length, 2);
+    // Every start path goes through ActiveTab, where the session runs
+    // (LXMF_BEHAVIOUR.md §11.1): in a page that runs it (App.start, and
+    // App._enterApp after the welcome screen), and in the site's shared
+    // worker (SessionWorker.startSession), which holds the identity's lock as
+    // such a tab does, so that it and an older client's tab never register
+    // the identity at once.
+    const startPath = /if \(SESSION_HERE\) await ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\);\n\s*else RnsClient\.connect\(\)\.catch\(/;
+    assert.match(extractMethod("async start()"), startPath);
+    assert.match(extractMethod("async _enterApp()"), startPath);
+    assert.match(extractMethod("startSession()"), /\n\s*await ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\);\n/);
+    assert.equal((app.match(/ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\)/g) ?? []).length, 3);
     assert.doesNotMatch(app, /await RnsClient\.connect\(/, "every connect goes through ActiveTab");
+    // A tab that does not run the session is a window onto the worker's: its
+    // connect() is the bridge's, installed before App.start, and asks the
+    // worker to start its session (Session.start), which registers under the
+    // worker's lock; the tab registers nothing itself.
+    assert.match(app, /\nconst SESSION_HERE = Session\.mode !== "view";\n/);
+    assert.match(app, /\nif \(IN_SESSION_WORKER\) SessionWorker\.start\(\);\nelse \{\n\s*if \(Session\.mode === "view"\) SessionViewBridge\.install\(\);\n\s*App\.start\(\);\n\}/);
+    assert.match(extractMethod("install()"), /\n\s*RnsClient\.connect = \(\) => view\.call\("Session\.start"\);\n/);
+    assert.match(extractMethod("call(path, args)"), /case "Session\.start": return this\.startSession\(\);/);
+    // A tab's Session.start once the worker's session has started: the worker
+    // takes the lock only if it is free, as a tab of today's client does as it
+    // opens, and connects only then.
+    assert.match(extractMethod("startSession()"), /^\s*if \(this\.started\) return this\._lockAgain\(\);/);
+    assert.match(extractMethod("async _lockAgain()"), /if \(await lock\.tryAcquire\(\)\) await ActiveTab\._activate\(\);\n\s*else ActiveTab\._show\("blocked"\);/);
 });
 
 /** A browser's localStorage holding `items`: its keys are what Object.keys gives. */

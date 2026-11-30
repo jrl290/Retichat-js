@@ -1444,15 +1444,45 @@ test("§4.2: learning takes only a post later than the record, and only for the 
 });
 
 test("§4.2: the page gives the state saved before 2026-10-03 to this device once its identity is loaded", async () => {
+    // What the session does once its identity is loaded, before it connects
+    // (sessionStartsWork; LXMF_BEHAVIOUR.md §11.1: it runs where the session
+    // runs) gives it to this device's delivery hash.
+    const adopted = [];
+    fn("sessionStartsWork", "", {
+        GroupStore: { migrateOwnMemberHash() {}, getAll: () => [] }, ContactStore: { allowHeldGroupMembers() {} },
+        ChannelPostNamesStore: { adoptLegacy: (hash) => adopted.push(hash) },
+        ownLxmfDestinationHash: () => "d0".repeat(16), IdMgr: { hash: "e0".repeat(16) }, DistroManager: { lxmfDeliveryHash: "f0".repeat(16) },
+    })();
+    assert.deepEqual(adopted, ["d0".repeat(16)], "to this device's own delivery hash");
+
+    // A page that runs the session: IdMgr.load() says whether the identity
+    // is loaded, and App.start goes no further when it is not: none stored,
+    // or one stored that does not open.
     const start = methodBody("async start()");
-    // IdMgr.load() says whether the identity is loaded, and App.start goes no
-    // further when it is not: none stored, or one stored that does not open.
     const load = start.indexOf("const loaded = await IdMgr.load();");
     const notLoaded = start.indexOf("if (!loaded) {", load);
-    const adopt = start.indexOf("ChannelPostNamesStore.adoptLegacy(ownLxmfDestinationHash());");
+    const adopt = start.indexOf("if (SESSION_HERE) sessionStartsWork();");
     assert.ok(load !== -1 && notLoaded > load && adopt > notLoaded, "after the identity is loaded");
     assert.match(start.slice(notLoaded, start.indexOf("\n", notLoaded)), /\breturn; \}$/, "and only when it is");
     assert.ok(adopt < start.indexOf("ActiveTab.start("), "before anything connects or posts");
+    // App._enterApp, once the welcome screen has made or imported the identity (_showIdCreated).
+    const enter = methodBody("async _enterApp()");
+    assert.ok(enter.includes("if (SESSION_HERE) sessionStartsWork();")
+        && enter.indexOf("sessionStartsWork();") < enter.indexOf("ActiveTab.start("), "a new identity: before anything connects or posts");
+    // The session's shared worker: once, after the identity is loaded and
+    // opens, before it connects.
+    const session = methodBody("startSession()");
+    const loaded = session.indexOf("if (!(await IdMgr.load())) return;");
+    const opens = session.indexOf("if (IdMgr.loadError || DistroManager.loadError) {", loaded);
+    const there = session.indexOf("this.started = true;\n            sessionStartsWork();", opens);
+    assert.ok(session.trimStart().startsWith("if (this.started) return this._lockAgain();"), "the worker: once");
+    assert.ok(loaded !== -1 && opens > loaded && there > opens, "the worker: after the identity is loaded");
+    assert.match(session.slice(opens, there), /\n\s*return;\n\s*\}/, "and only when it opens");
+    assert.ok(there < session.indexOf("ActiveTab.start("), "the worker: before anything connects or posts");
+    // There and nowhere else.
+    assert.deepEqual(app.split("\n").filter((line) => /\bsessionStartsWork\b/.test(line) && !/^\s*(?:\/\/|\/?\*)/.test(line)).map((line) => line.trim()),
+        ["function sessionStartsWork() {", "sessionStartsWork();", "if (SESSION_HERE) sessionStartsWork();", "if (SESSION_HERE) sessionStartsWork();"],
+        "made once, and run by the worker, App.start and App._enterApp alone");
 });
 
 // ═════════════════════════════════════════════════════════════════════════

@@ -16,7 +16,8 @@
  *   - the Group envelopes: invite, accept, the creator's status, a post, a
  *     reaction to it (sendGroupReaction), a leave;
  *   - a Distro sent copy of a direct message (_sendDistroSentCopy);
- *   - the identity transfer (App._sendDistroViaLxmf);
+ *   - the identity transfer (RnsClient.sendDistroIdentity, from
+ *     App._sendDistroViaLxmf);
  *   - the Channel and Group syncs, whose 0x0C is RFed SPEC §17.12 and
  *     §17.14's empty bin (lib/channel_sync.js, lib/group_sync.js: no ticket,
  *     so that a client older than those sections drops them), never a ticket.
@@ -85,7 +86,7 @@ function sends(u) {
         "async sendGroupReaction(groupId, record, emoji)", "_applyReaction(store, convHash, record, reactor, emoji, at)",
         "_takeReaction(reaction, chat)",
         "async _dispatchMessage(contact, outMsg)",
-        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
         "async _propagateMessage(contact, outMsg)", "async _sentHashFor(contact, outMsg)",
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_followTransfer(outgoing, convHash, msgId, leg)", "_recordNameDelivered(contactHash, msgId)",
@@ -214,16 +215,24 @@ test("the Group envelopes carry no ticket: the invite, the accept, the creator's
 });
 
 test("the Distro's field-only messages carry no ticket: the identity transfer; the Channel and Group syncs carry only the empty 0x0C of RFed SPEC §17.12 and §17.14", async () => {
-    // The identity transfer (App._sendDistroViaLxmf), from a device to another of the user's.
+    // The identity transfer, from a device to another of the user's: the
+    // page's action (App._sendDistroViaLxmf), which the session builds and
+    // sends (RnsClient.sendDistroIdentity; in a tab that is a window onto the
+    // session's shared worker, the same call made there, LXMF_BEHAVIOUR.md
+    // §11.1).
     const u = sends(await groupClient({ name: "You" }));
     const other = await Identity.create();
     const O = lxmfHash(other);
     u.know(other);
     await settle();
     const alerts = [];
+    const distroManager = { has: true, exportHex: () => "11".repeat(64) };
+    installMethods(u.self, {
+        ...IMPORTS, ContactStore: u.ContactStore, DistroManager: distroManager, IdMgr: { id: u.me }, console: quiet, Date,
+    }, ["async sendDistroIdentity(destHash)"]);
     const page = installMethods({}, {
         ...IMPORTS, document: { getElementById: (id) => (id === "distro-lxmf-dest" ? { value: O } : null) },
-        ContactStore: u.ContactStore, DistroManager: { has: true, exportHex: () => "11".repeat(64) }, RnsClient: u.self,
+        ContactStore: u.ContactStore, DistroManager: distroManager, RnsClient: u.self,
         IdMgr: { id: u.me }, alert: (text) => alerts.push(text), console: quiet,
     }, ["async _sendDistroViaLxmf()"]);
     await page._sendDistroViaLxmf();

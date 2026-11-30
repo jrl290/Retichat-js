@@ -219,7 +219,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
     };
     install(self, env, [
         "sendMessage(contact, content, attachments = [])", "async _dispatchMessage(contact, outMsg)",
-        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
         "async _propagateMessage(contact, outMsg)", "_signerFor(srcHash)",
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",

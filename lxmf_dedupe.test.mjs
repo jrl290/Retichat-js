@@ -110,7 +110,7 @@ function makeSender({ storage, me }) {
         _dmPacketLost() {},
     };
     install(self, env, [
-        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
         "async _propagateMessage(contact, outMsg)",
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_signerFor(srcHash)",

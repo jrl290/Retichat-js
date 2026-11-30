@@ -299,7 +299,7 @@ const alice = { destHash: lxmfHash(peer), publicKey: toHex(peer.publicKey), isDi
 
 const DM_METHODS = [
     "sendMessage(contact, content, attachments = [])", "async _dispatchMessage(contact, outMsg)",
-    "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+    "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null)",
     "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
     "async _propagateMessage(contact, outMsg)", "_signerFor(srcHash)",
     "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)", "_propagationFailed(contactHash, msgId, why)",
