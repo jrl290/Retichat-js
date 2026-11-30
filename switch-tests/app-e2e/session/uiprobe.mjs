@@ -3,7 +3,7 @@
 //
 // The composer in a tab that is a window onto the session: typed, Enter,
 // the question for a stamp above the max setting (§8.4), and both tabs.
-import { browser, tab, until, createIdentity, command, events, wait } from './lib.mjs';
+import { browser, tab, until, createIdentity, command, events, wait, peerAsks } from './lib.mjs';
 const [url, rfedNode] = process.argv.slice(2);
 const info = await (await fetch(new URL('/e2e/info', url))).json();
 const peer = info.peer.destination;
@@ -11,6 +11,8 @@ const hex = (s) => Buffer.from(s, 'utf8').toString('hex');
 let fails = 0;
 const check = (ok, what) => { console.log(ok ? 'PASS' : 'FAIL', what); if (!ok) fails++; };
 const markIn = (t, text) => t.page.evaluate((text) => [...document.querySelectorAll('.msg-row[data-msg-id]')].reverse().find((el) => el.textContent.includes(text))?.querySelector('.msg-status')?.getAttribute('data-msg-status') ?? null, text);
+// A stamp above the max stamp setting (20), which the composer asks about.
+await peerAsks(url, 24);
 const { b, context } = await browser({ rfedNode });
 try {
   const A = await tab(context, url, 'A');

@@ -108,3 +108,17 @@ export async function persistentBrowser({ dir, rfedNode, headless = true } = {})
   if (rfedNode) await context.addInitScript((hash) => { if (!localStorage.getItem('retichat_rfedNodeHash')) localStorage.setItem('retichat_rfedNodeHash', JSON.stringify(hash)); }, rfedNode);
   return { context };
 }
+
+// The rig's stock peer asks a stamp of `cost` (0: none), and announces it.
+// The rig's PHP node may keep answering path requests with an announce it
+// heard before (switch-tests/SESSION_NOTES.md), so a run sets the cost it
+// needs before its client first asks for the peer's path.
+export async function peerAsks(base, cost) {
+  const count = async () => (await events(base)).length;
+  let mark = await count();
+  await command(base, { cmd: 'stamp_cost', cost });
+  await until(async () => (await events(base)).slice(mark).some((e) => e.event === 'stamp_cost' && e.cost === cost), { timeout: 15000, what: "the peer's cost" });
+  mark = await count();
+  await command(base, { cmd: 'announce' });
+  await until(async () => (await events(base)).slice(mark).some((e) => e.event === 'announced'), { timeout: 15000, what: "the peer's announce" });
+}

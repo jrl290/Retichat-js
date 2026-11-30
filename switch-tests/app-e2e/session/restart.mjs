@@ -8,7 +8,7 @@
 import { rmSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { persistentBrowser, tab, until, createIdentity, command, events, wait } from './lib.mjs';
+import { persistentBrowser, tab, until, createIdentity, command, events, wait, peerAsks } from './lib.mjs';
 
 const [url, rfedNode, costArg = '24'] = process.argv.slice(2);
 const base = url;
@@ -27,8 +27,10 @@ const statusOf = (t) => t.page.evaluate(() => window.RetichatTest?.client?.statu
 const mine = (t, text) => t.page.evaluate(([p, text]) => (window.RetichatTest.messages(p) || []).filter((m) => m.content === text).map((m) => ({ status: m.status, id: m.id, hash: m.lxmfHash ?? null })), [peer, text]);
 const peerGot = async (text, from) => (await events(base)).slice(from).some((e) => e.event === 'message' && e.content?.startsWith(hex(text)));
 const tabs = [];
+let context = null;
 try {
-  let { context } = await persistentBrowser({ dir, rfedNode });
+  await peerAsks(base, COST);
+  ({ context } = await persistentBrowser({ dir, rfedNode }));
   let A = await tab(context, url, 'A');
   tabs.push(A);
   await until(() => A.page.evaluate(() => document.body.innerText.includes('Create New Identity')), { what: 'the welcome screen' });
@@ -48,6 +50,10 @@ try {
     text = `restarted: the browser closed while its stamp was made (${attempt})`;
     say('sends:', await A.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, text]));
     await until(async () => (await stampingNow()) > 0 || (await peerGot(text, from)), { timeout: 20000, what: 'the stamp to start' });
+    // A moment for the session's storage to take the message's state: its
+    // writes reach IndexedDB a little behind (lib/kv_store.js), and a browser
+    // killed within milliseconds of a change can lose it.
+    await wait(1500);
     if ((await stampingNow()) > 0 && !(await peerGot(text, from))) break;
     if (attempt === 4) throw new Error('no send was caught in the middle of its stamp');
     say('its stamp was done before the browser could close: sent again');
@@ -81,6 +87,8 @@ try {
   say('FAIL', e?.message ?? e);
 } finally {
   if (fails) for (const t of tabs) say('--- tab', t.name, ':\n  ' + t.logs.filter((l) => !/messages for|^log   \[|^table /.test(l)).slice(-40).join('\n  '));
+  // Its browser closed whatever happened, or this run would not end.
+  await context?.close().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
   say(fails ? `${fails} failure(s)` : 'all passed');
 }

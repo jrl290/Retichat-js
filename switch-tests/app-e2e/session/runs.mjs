@@ -153,7 +153,6 @@ try {
   check(true, 'the send made before the reload reached the peer');
   await until(async () => (await mine(B, t4))[0]?.status === DONE, { timeout: 60000, what: 'delivered in B after the reload' });
   check((await mine(B, t4)).length === 1, 'delivered, once, after the reload');
-  await command(base, { cmd: 'stamp_cost', cost: 0 });
 
   if (only === 'reload') throw 'done';
 
