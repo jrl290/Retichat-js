@@ -14,7 +14,7 @@ import { sha256, X25519Pair } from '../lib/reticulum/crypto.js';
 import { destinationHashFor } from '../lib/reticulum/names.js';
 import { decodePacket } from '../lib/reticulum/packet.js';
 import { pathHashOf } from '../lib/reticulum/requests.js';
-import { packMessage, readMessage, validityOf, Validity } from '../lib/lxmf/message.js';
+import { MAX_OPPORTUNISTIC_CONTENT, packMessage, readMessage, validityOf, Validity, withStamp } from '../lib/lxmf/message.js';
 import { deliveryAppData, distroAppData, readDeliveryAppData, readPropagationAppData } from '../lib/lxmf/announce_data.js';
 import { checkPayload, PayloadRefused } from '../lib/lxmf/payload.js';
 import { Field, isDeliveryNotification } from '../lib/lxmf/fields.js';
@@ -300,6 +300,8 @@ test('message_stamped (§5.2, §8.1)', async () => {
   assert.equal(hex(await sha256(block)), v.workblock_sha256);
   assert.equal(await stampValue(block, unhex(v.stamp)), v.stamp_value);
   assert.ok(v.stamp_value >= v.stamp_cost);
+  // §8.4: the stamp put on the message as packed gives the same bytes.
+  assert.equal(hex(withStamp(await repack(v), unhex(v.stamp)).packed), v.packed);
 });
 
 test('message_ticket_stamped (§8.2)', async () => {
@@ -308,6 +310,26 @@ test('message_ticket_stamped (§8.2)', async () => {
   assert.equal(hex(stamp), v.stamp);
   const { read } = await checkMessage(v, { stamp });
   assert.equal(hex(read.stamp), v.stamp);
+  assert.equal(hex(withStamp(await repack(v), stamp).packed), v.packed, 'the ticket stamp put on the message as packed (§8.4)');
+});
+
+test('message_stamped_goes_direct (§8.4)', async () => {
+  const v = V.message_stamped_goes_direct;
+  const { made } = await checkMessage(v, { stamp: unhex(v.stamp) });
+  const plain = await repack(v);
+  assert.equal(plain.contentSize, v.content_size_without_stamp);
+  assert.ok(plain.contentSize <= MAX_OPPORTUNISTIC_CONTENT, 'without its stamp it would go opportunistically');
+  assert.equal(plain.representation, 'opportunistic');
+  const stamped = withStamp(plain, unhex(v.stamp));
+  assert.equal(hex(stamped.packed), v.packed);
+  assert.equal(stamped.contentSize, v.content_size_without_stamp + 34, 'a 32-byte stamp adds 34 bytes');
+  assert.equal(stamped.representation, v.representation, 'with it, it goes directly as a link packet');
+  assert.equal(made.representation, v.representation);
+  assert.equal(v.method, 'direct');
+  assert.equal(v.desired_method, 'opportunistic');
+  const block = await workblock(unhex(v.hash), v.workblock_rounds);
+  assert.equal(hex(await sha256(block)), v.workblock_sha256);
+  assert.ok((await stampValue(block, unhex(v.stamp))) >= v.stamp_cost);
 });
 
 test('message_propagated (§6.3, §7.3, §8.3)', async () => {
