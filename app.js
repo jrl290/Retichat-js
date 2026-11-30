@@ -4154,8 +4154,12 @@ const RnsClient = {
             console.warn(`[retichat] ✗ Not sent to ${contact.destHash.slice(0,8)}: the exchange is down`);
             return withAttachments(failed);
         }
+        // LXMF_BEHAVIOUR.md §8.4: a DM whose recipient asks a stamp, and gave
+        // no ticket, is not yet sent while its stamp is made, so it never
+        // shows as sending meanwhile (_followStamp moves it on).
+        const waitsForStamp = this._lxmf?.costAskedBy?.(contact.destHash) != null && !this._lxmf.ticketFor?.(contact.destHash);
         const outMsg = withAttachments(MsgStore.add(contact.destHash, {
-            dir: "out", content, status: "sending",
+            dir: "out", content, ...(waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" }),
             srcHash: this.sendingIdentity().hash, destHash: contact.destHash,
         }));
         this._dispatchMessage(contact, outMsg).catch(error =>
@@ -4188,8 +4192,11 @@ const RnsClient = {
         // copy of a message the recipient already has is still a duplicate
         // (LxmfSeen).
         const lxmfName = this._decideMessageName(signer.hash, contact.destHash);
-        MsgStore.update(contact.destHash, outMsg.id, { status: "sending", srcHash: signer.hash, lxmfName });
-        if (outMsg.status !== "sending") this._onMsg.forEach(fn => fn(null, contact.destHash));
+        // Not yet sent while a stamp of work is to be made (§8.4, sendMessage).
+        const waitsForStamp = this._lxmf?.costAskedBy?.(contact.destHash) != null && !this._lxmf.ticketFor?.(contact.destHash);
+        const status = waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" };
+        MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName });
+        if (outMsg.status !== status.status) this._onMsg.forEach(fn => fn(null, contact.destHash));
 
         // The propagated copy goes once: at once when the direct attempt
         // fails (as on Android and iOS, a DIRECT failure starts the copy and
@@ -4342,6 +4349,17 @@ const RnsClient = {
         });
     },
 
+    /** The user cancels a DM still waiting for its stamp (LXMF_BEHAVIOUR.md
+     *  §8.4, where cancelling is the only way out): its work stops, it is
+     *  not sent, it shows not delivered (_followStamp), and the next stamp
+     *  in line starts (lib/lxmf StampMaker). False when it is not waiting. */
+    cancelStamp(contactHash, msgId) {
+        const waiting = this._stampingSends.get(msgId);
+        if (!waiting || waiting.contactHash !== contactHash) return false;
+        console.log(`[retichat] ✗ ${msgId.slice(0,8)} to ${contactHash.slice(0,8)}: the user cancelled it while its stamp was being made`);
+        return waiting.outgoing.cancel("you cancelled it while its stamp was being made");
+    },
+
     /** LXMF_BEHAVIOUR.md §8.4 for a DM's send (its direct attempt, or a
      *  propagated copy with no stamp decided yet): while lib/lxmf makes its
      *  stamp, the record says so (`stamping`), and the stamp it goes with is
@@ -4351,26 +4369,34 @@ const RnsClient = {
      *  why. */
     _followStamp(outgoing, contactHash, messageId) {
         const stamping = outgoing.state === "stamping";
+        const record = () => MsgStore.get(contactHash).find(m => m.id === messageId);
+        const waitingForStamp = (m) => m?.status === "queued" && m.waitFor === "stamp";
         if (stamping) {
             this._stampingSends.set(messageId, { contactHash, outgoing });
-            MsgStore.update(contactHash, messageId, { stamping: true });
+            // Not yet sent: queued for its stamp, never "sending" meanwhile.
+            MsgStore.update(contactHash, messageId, { status: "queued", waitFor: "stamp", stamping: true });
             console.log(`[retichat] ⛏️ Making a stamp of cost ${outgoing.stampCost} for ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} before it goes`);
             this._onMsg.forEach(fn => fn(null, contactHash));
         }
         const forget = () => {
             if (this._stampingSends.get(messageId)?.outgoing === outgoing) this._stampingSends.delete(messageId);
         };
-        const held = () => MsgStore.get(contactHash).some(m => m.id === messageId);
         outgoing.ready.then((message) => {
             forget();
-            if (!held()) return;
-            MsgStore.update(contactHash, messageId, { stamping: false, lxmfStamp: message.stamp ? toHex(message.stamp) : "" });
-            if (stamping) this._onMsg.forEach(fn => fn(null, contactHash));
+            const m = record();
+            if (!m) return;
+            const going = waitingForStamp(m) ? { status: "sending", waitFor: null } : {};
+            MsgStore.update(contactHash, messageId, { ...going, stamping: false, lxmfStamp: message.stamp ? toHex(message.stamp) : "" });
+            if (stamping || going.status) this._onMsg.forEach(fn => fn(null, contactHash));
         }, (error) => {
             forget();
-            if (!held()) return;
-            const why = error?.code === "cancelled" ? `its stamp was cancelled (${error.message})` : `the stamp it needs could not be made (${error?.message ?? error})`;
-            MsgStore.update(contactHash, messageId, { stamping: false, sendError: why });
+            const m = record();
+            if (!m) return;
+            // It never went: not delivered, saying why.
+            const why = error?.code === "cancelled" ? error.message : `the stamp it needs could not be made (${error?.message ?? error})`;
+            const failed = waitingForStamp(m) || m.status === "sending" ? { status: "failed", waitFor: null } : {};
+            MsgStore.update(contactHash, messageId, { ...failed, stamping: false, sendError: why });
+            this._sendTransfers.settle(messageId);
             this._onMsg.forEach(fn => fn(null, contactHash));
         });
     },
@@ -4629,7 +4655,9 @@ const RnsClient = {
      *  _flushPropagation still sends. Its ceiling has nothing left to do. */
     _failSending(contactHash, msgId, why = null) {
         const msg = MsgStore.get(contactHash).find(m => m.id === msgId);
-        if (msg?.status !== "sending") return;
+        // A DM still waiting for its stamp (§8.4) never went: it fails too.
+        const waitingForStamp = msg?.status === "queued" && msg.waitFor === "stamp";
+        if (msg?.status !== "sending" && !waitingForStamp) return;
         clearTimeout(this._pendingTimeouts.get(msgId));
         this._pendingTimeouts.delete(msgId);
         if (why) MsgStore.update(contactHash, msgId, { sendError: why });
@@ -4754,8 +4782,9 @@ const RnsClient = {
         // "sending" for a send that is not happening.
         for (const contact of ContactStore.getAll()) {
             for (const msg of MsgStore.get(contact.destHash)) {
-                if (msg.dir !== "out" || msg.status !== "sending" || !msg.stamping || this._stampingSends.has(msg.id)) continue;
-                MsgStore.update(contact.destHash, msg.id, { status: "failed", stamping: false, sendError: "its stamp was still being made when the page closed" });
+                const waiting = (msg.status === "queued" && msg.waitFor === "stamp") || (msg.status === "sending" && msg.stamping);
+                if (msg.dir !== "out" || !waiting || this._stampingSends.has(msg.id)) continue;
+                MsgStore.update(contact.destHash, msg.id, { status: "failed", waitFor: null, stamping: false, sendError: "its stamp was still being made when the page closed" });
                 console.warn(`[retichat] ✗ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)} was not sent: its stamp was still being made when the page closed`);
                 this._onMsg.forEach(fn => fn(null, contact.destHash));
             }
@@ -12052,8 +12081,15 @@ const App = {
                     text ? h("div", { className: "msg-text" }, text) : null,
                     progress !== null ? this._buildProgressBar(progress) : null,
                     isOwn && m.status === "failed" && m.sendError ? h("div", { className: "msg-attach-note" }, `Not sent: ${m.sendError}`) : null,
-                    // LXMF_BEHAVIOUR.md §8.4: it has not gone yet, and why.
-                    isOwn && m.status === "sending" && m.stamping ? h("div", { className: "msg-attach-note" }, "Making the stamp the recipient asks for, before it goes") : null,
+                    // LXMF_BEHAVIOUR.md §8.4: not sent yet, why, and a way out:
+                    // only cancelling stops the work.
+                    isOwn && m.status === "queued" && m.waitFor === "stamp" ? h("div", { className: "msg-attach-note" },
+                        "Not sent yet: it waits for the stamp the recipient asks for.",
+                        h("button", {
+                            className: "msg-stamp-cancel", type: "button",
+                            onClick: (e) => { e.stopPropagation(); RnsClient.cancelStamp(m.destHash, m.id); },
+                        }, "Cancel"),
+                    ) : null,
                     h("div", { className: "msg-meta" },
                         h("span", { className: "msg-time" }, fmtTime(m.timestamp)),
                         statusIcon ? h("span", { className: `msg-status ${m.status}`, "data-msg-status": m.status }, statusIcon) : null,
@@ -12898,7 +12934,7 @@ const App = {
     /** Returns the icon character for a given message status. */
     _statusIcon(status) {
         switch (status) {
-            case "queued":      return "⏳";  // hourglass — waiting for initialization or the propagation link
+            case "queued":      return "⏳";  // hourglass — not sent yet: waiting for initialization, the propagation link, or its stamp
             case "sending":     return "●";   // filled dot — awaiting proof
             case "propagated":  return "✓";   // single check — stored at propagation node
             case "proved":      return "✓✓";  // double check — direct proof received

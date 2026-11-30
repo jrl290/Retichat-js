@@ -985,6 +985,17 @@ a.msg-file:hover { border-color: var(--primary); }
     color: var(--warning);
     margin-top: 2px;
 }
+/* LXMF_BEHAVIOUR.md §8.4: cancelling a message that waits for its stamp. */
+.msg-stamp-cancel {
+    margin-left: 6px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
 .msg-progress {
     width: 120px;
     max-width: 100%;
