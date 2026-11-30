@@ -1028,6 +1028,48 @@ a.msg-file:hover { border-color: var(--primary); }
     color: var(--warning);
     margin-top: 2px;
 }
+/* LXMF_BEHAVIOUR.md §8.5: under the stamping mark, the time its stamp takes
+   and Cancel (App._syncStampControls), in the bubble's own colour. */
+.msg-stamp {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px 8px;
+    margin-top: 4px;
+    font-size: 11px;
+    line-height: 1.35;
+}
+.msg-stamp-time,
+.msg-stamp-ran { opacity: 0.8; }
+/* Shown once its work has run 5 seconds: the delay, set on the element, is
+   what is left of them. */
+.msg-stamp.later {
+    visibility: hidden;
+    animation: stamp-reveal 0s linear forwards;
+}
+@keyframes stamp-reveal { to { visibility: visible; } }
+/* How long its work has run, counting up as m:ss from when it started (the
+   element's negative delays), with no timer on the page. */
+@property --stamp-minutes { syntax: "<integer>"; inherits: false; initial-value: 0; }
+@property --stamp-seconds { syntax: "<integer>"; inherits: false; initial-value: 0; }
+.msg-stamp-ran {
+    counter-reset: stamp-minutes var(--stamp-minutes) stamp-seconds var(--stamp-seconds);
+    animation: stamp-minutes 360000s steps(6000) forwards, stamp-seconds 60s steps(60) infinite;
+}
+.msg-stamp-ran::before { content: counter(stamp-minutes) ":" counter(stamp-seconds, decimal-leading-zero) " so far"; }
+@keyframes stamp-minutes { from { --stamp-minutes: 0; } to { --stamp-minutes: 6000; } }
+@keyframes stamp-seconds { from { --stamp-seconds: 0; } to { --stamp-seconds: 60; } }
+.msg-stamp-cancel {
+    font: inherit;
+    padding: 2px 10px;
+    border-radius: 10px;
+    border: 1px solid currentColor;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+.msg-stamp-cancel:disabled { opacity: 0.5; cursor: default; }
 .msg-progress {
     width: 120px;
     max-width: 100%;

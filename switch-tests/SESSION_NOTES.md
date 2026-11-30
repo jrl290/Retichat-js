@@ -1,8 +1,8 @@
 # The shared session (branch web-session)
 
 LXMF_BEHAVIOUR.md §11.1: one shared worker runs the session, and every open
-tab is a window onto it. This branch builds that under today's interface: no
-Cancel on a stamp and no time shown yet (§8.5's later part).
+tab is a window onto it. It is built under today's interface, with §8.5's
+time and Cancel added once the shared session worked.
 
 ## How it is built
 
@@ -70,6 +70,34 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
 - **For DevTools:** `RetichatSession` in the worker (chrome://inspect/#workers)
   holds the session's RnsClient, storage and DistroManager, as `RetichatTest`
   does in a tab.
+
+## While a stamp is made: the time and Cancel (§8.5)
+
+- Under the stamping mark, every tab shows the time and a Cancel button.
+  The time is the average a stamp of its cost takes on this device (as the
+  max stamp setting measures it) and, once its work has started, how long it
+  has run, counting up as m:ss. They show from the start when the average is
+  over 5 seconds, otherwise once the work has run 5 seconds. There is no
+  countdown.
+- The session keeps, for each message, the stamps it waits for (`_stampWaits`):
+  their cost, the average once measured, and when the work started (lib/lxmf
+  `stamp-started`, StampMaker `started`). The tabs get what to show
+  (`stampShown`) with the session's state.
+- The page has one interval, the announce timer, and an old guard
+  (day_markers) keeps it that way. So the running time counts up, and the 5
+  seconds pass, in style.css: animated integer properties and an animation
+  delay, set from when the work started. The page draws the controls again
+  only on the session's events.
+- Cancel (`cancelStamp`) stops every stamp the message waits for, and any
+  asked for it later (`_stampsCancelled`): a Group member whose envelope
+  waited for its path, or a propagated fallback. Nothing that waited is sent,
+  and the message says "Not sent: its stamp was cancelled" in every tab.
+  - **A DM:** its direct send fails, saying so.
+  - **Its propagated copy:** fails through `_propagationFailed`; a direct attempt still open may yet deliver it.
+  - **A Group post:** each cancelled member's delivery is refused, so the post ends failed, and the members they were for are not sent it.
+  - **A channel post:** its stamp's handle comes from `postStamp`'s `onMaking`.
+- Deleting a conversation stops all of its stamps (`stopStampsFor`).
+- `cancel.mjs` runs it in the browser: a DM's time and Cancel in two tabs, Cancel from the other tab, the 5-second reveal, and a channel post's (the rig started with `RFED_POST_COST=24`).
 
 ## Sends when the session ends (§11.1)
 

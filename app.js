@@ -347,6 +347,9 @@ const RFED_HELLO_PULL_PAGES = 8;
 // version and the default node is used instead (James, 2026-11-24: "Use
 // the default"; the apps' own words).
 const RFED_OLD_VERSION_NOTICE = "Your RFed node runs an older version, so Retichat now uses its default node";
+// LXMF_BEHAVIOUR.md §8.5: what a message whose stamp the user cancelled says
+// ("Not sent: …"), and how a cancel by the user is told from the others.
+const STAMP_CANCELLED = "its stamp was cancelled";
 
 // The largest request rfed.link takes from the node: the destination's
 // largest request (lib/reticulum's maxRequestSize, RETICULUM_BEHAVIOUR.md
@@ -569,6 +572,16 @@ function stampTime(seconds) {
     if (seconds < 5400) return whole(Math.round(seconds / 60), "minute");
     if (seconds < 172800) return whole(Math.round(seconds / 3600), "hour");
     return whole(Math.round(seconds / 86400), "day");
+}
+// How long a stamp's work has run, said plainly (LXMF_BEHAVIOUR.md §8.5):
+// "4 seconds", "3 minutes", "2 hours". Never a countdown: however long it has
+// run, the work still to come is on average the whole average again.
+function stampElapsed(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    const unit = (n, name) => `${n} ${name}${n === 1 ? "" : "s"}`;
+    if (s < 120) return unit(s, "second");
+    if (s < 7200) return unit(Math.floor(s / 60), "minute");
+    return unit(Math.floor(s / 3600), "hour");
 }
 function sSet(k, v) { try { localStorage.setItem(PFX+k, JSON.stringify(v)); } catch(e) {} }
 // sSet that answers whether storage kept the write (false: refused, a full
@@ -2672,6 +2685,13 @@ const ChannelMsgStore = {
         if (m) { m.status = newStatus; sSet("cmsg_"+channelName, msgs); }
         return m;
     },
+    /** As GroupMsgStore.update: `changes` onto one record. */
+    update(channelName, msgId, changes) {
+        const msgs = this.get(channelName);
+        const m = msgs.find(x => x.id === msgId);
+        if (m) { Object.assign(m, changes); sSet("cmsg_"+channelName, msgs); }
+        return m;
+    },
     remove(channelName) {
         sSet("cmsg_"+channelName, []);
     },
@@ -2782,6 +2802,16 @@ const RnsClient = {
     // (LXMF_BEHAVIOUR.md §8.3, §8.4), by message id: how many of their sends
     // wait for one (_showStamping). Their bubbles show it (App._shownStatus).
     _stampingNow: new Map(),
+    // §8.5: the stamps each message waits for, by message id:
+    // { conversationHash, waits: Map(key -> { cost, kind, started, estimate,
+    // cancel }) }, key the send (or a channel post's stamp) it is made for.
+    // Its bubble shows one (stampShown), and Cancel stops them all
+    // (cancelStamp).
+    _stampWaits: new Map(),
+    // §8.5: the messages whose stamps the user cancelled: a stamp asked for
+    // them later (a Group member's envelope that waited for its path, a
+    // propagated fallback) stops at once too.
+    _stampsCancelled: new Set(),
     // A Group post's envelopes, by their LXMF hash, while they are handed to
     // delivery: { groupId, postId }, so the stamps made for them show on the
     // post (_sendGroupEnvelope, _deliverGroupEnvelope).
@@ -4604,6 +4634,73 @@ const RnsClient = {
         for (const { contactHash: to, outgoing } of [...this._stampingSends.values()]) {
             if (to === contactHash) outgoing.cancel(why);
         }
+        for (const entry of [...this._stampWaits.values()]) {
+            if (entry.conversationHash === contactHash) for (const wait of [...entry.waits.values()]) wait.cancel(why);
+        }
+    },
+
+    /** §8.5: what message `messageId`'s bubble shows while it waits for a
+     *  stamp: the stamp whose work runs (the earliest started), else the
+     *  first that waits its turn. Its cost, the average a stamp of that cost
+     *  takes here (as the max stamp setting measures it, §8.4; null until
+     *  measured), and when its work started (ms since the epoch; null while
+     *  it waits its turn). Null when it waits for none. */
+    stampShown(messageId) {
+        const waits = [...(this._stampWaits.get(messageId)?.waits.values() ?? [])];
+        if (!waits.length) return null;
+        const running = waits.filter((w) => w.started).sort((a, b) => a.started - b.started)[0];
+        const shown = running ?? waits[0];
+        return { cost: shown.cost, started: shown.started, estimate: shown.estimate };
+    },
+
+    /** §8.5 Cancel: the work on every stamp message `messageId` waits for
+     *  stops, and on any asked for it later, and nothing that waited for
+     *  one is sent. The message stays where it is, marked not sent, and
+     *  says that its stamp was cancelled. For a Group post every stamp
+     *  still to be made stops, and the members they were for are not sent
+     *  it. */
+    cancelStamp(messageId) {
+        const entry = this._stampWaits.get(messageId);
+        if (!entry) return false;
+        console.log(`[retichat] ⛏️ ${messageId.slice(0,8)}: the user cancelled its stamp, so it is not sent`);
+        this._stampsCancelled.add(messageId);
+        if (GroupStore.isGroupChat(entry.conversationHash)) GroupMsgStore.update(entry.conversationHash, messageId, { sendError: STAMP_CANCELLED });
+        for (const wait of [...entry.waits.values()]) wait.cancel(STAMP_CANCELLED);
+        return true;
+    },
+
+    // A stamp message `messageId` waits for (`key`: the send, or the post's
+    // stamp, it is made for), shown on its bubble until it is made or
+    // stopped (§8.5). `maker` measures the average (§8.4).
+    _stampWaitBegins(conversationHash, messageId, key, { cost, kind, cancel, maker }) {
+        let entry = this._stampWaits.get(messageId);
+        if (!entry) this._stampWaits.set(messageId, entry = { conversationHash, waits: new Map() });
+        const wait = { cost, kind, started: null, estimate: null, cancel };
+        entry.waits.set(key, wait);
+        // Asked after its message's stamp was cancelled: it stops too, once
+        // the event that asked it is told.
+        if (this._stampsCancelled.has(messageId)) queueMicrotask(() => cancel(STAMP_CANCELLED));
+        Promise.resolve(cost ? maker?.estimateSeconds?.(cost) : null).then((seconds) => {
+            if (entry.waits.get(key) !== wait || !Number.isFinite(seconds)) return;
+            wait.estimate = seconds;
+            this._onMsg.forEach(fn => fn(null, conversationHash));
+        }, () => {});
+        return wait;
+    },
+
+    _stampWorkStarted(messageId, key, at) {
+        const entry = this._stampWaits.get(messageId);
+        const wait = entry?.waits.get(key);
+        if (!wait || wait.started) return;
+        wait.started = at;
+        this._onMsg.forEach(fn => fn(null, entry.conversationHash));
+    },
+
+    _stampWaitEnds(messageId, key) {
+        const entry = this._stampWaits.get(messageId);
+        if (!entry) return;
+        entry.waits.delete(key);
+        if (!entry.waits.size) this._stampWaits.delete(messageId);
     },
 
     /** The user dismissed the RFed notice (App._applyStatusDot). */
@@ -4637,10 +4734,24 @@ const RnsClient = {
         const show = (on) => {
             if (on === shown) return;
             shown = on;
+            if (on) {
+                // §8.5: its cost, the average, when its work starts, and Cancel.
+                const asked = outgoing.stamping;
+                this._stampWaitBegins?.(conversationHash, messageId, outgoing, {
+                    cost: asked?.cost ?? null,
+                    kind: asked?.for ?? null,
+                    cancel: (why) => outgoing.cancel(why),
+                    maker: asked?.for === "node" ? this._lxmf?.nodeStamps : this._lxmf?.stamps,
+                });
+                if (asked?.started) this._stampWorkStarted?.(messageId, outgoing, asked.started);
+            } else {
+                this._stampWaitEnds?.(messageId, outgoing);
+            }
             this._countStamping(conversationHash, messageId, on);
         };
         if (outgoing.stamping) show(true);
         outgoing.on("stamping", () => show(true));
+        outgoing.on("stamp-started", (asked) => { if (shown) this._stampWorkStarted?.(messageId, outgoing, asked.started); });
         outgoing.on("stamped", () => show(false));
         outgoing.once("failed", () => show(false));
     },
@@ -4847,8 +4958,14 @@ const RnsClient = {
             this._onMsg.forEach(fn => fn(null, contact.destHash));
         });
         outgoing.once("failed", (error) => {
-            // Stopped by a direct proof: the message is delivered, nothing to do.
-            if (error?.code === "cancelled") return;
+            // Its stamp cancelled by the user (§8.5): not sent, saying so,
+            // unless the direct attempt still open delivers it. Otherwise
+            // stopped by a direct proof: the message is delivered, nothing to
+            // do.
+            if (error?.code === "cancelled") {
+                if (error.message === STAMP_CANCELLED) this._propagationFailed(contact.destHash, outMsg.id, STAMP_CANCELLED);
+                return;
+            }
             // Never handed to the node (its key or path is not known yet, its
             // link did not come up): parked for the next event that reaches it
             // (_initPropagation). Refused, or failed on the way: the copy's
@@ -7701,7 +7818,7 @@ const RnsClient = {
             copy.once("sent", () => fulfill("propagation"));
             copy.once("failed", (error) => {
                 console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error);
-                if (error?.code === "stamp-cost") evidence.refuse?.(error);
+                if (error?.code === "stamp-cost" || (error?.code === "cancelled" && error.message === STAMP_CANCELLED)) evidence.refuse?.(error);
             });
         };
         if (ContactStore.get(memberHash)?.isDistro) {
@@ -7720,9 +7837,15 @@ const RnsClient = {
             (sent) => this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate(sent)), // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
             (error) => {
                 // Above the max stamp setting: not made, so this member is not
-                // sent it, and nothing else will deliver it.
+                // sent it, and nothing else will deliver it. So too when the
+                // user cancelled the post's stamps (§8.5).
                 if (error?.code === "stamp-cost") {
                     console.warn(`[retichat] 👥 ${memberHash.slice(0,8)} asks for a stamp above the max stamp setting: the envelope is not sent to them`);
+                    evidence.refuse?.(error);
+                    return;
+                }
+                if (error?.code === "cancelled" && error.message === STAMP_CANCELLED) {
+                    console.warn(`[retichat] 👥 The stamp of the envelope for ${memberHash.slice(0,8)} was cancelled: it is not sent to them`);
                     evidence.refuse?.(error);
                     return;
                 }
@@ -10918,10 +11041,18 @@ const RnsClient = {
             // mark meanwhile (_shownStatus), as every message does.
             let stamp = null;
             if (stampCost) {
+                const maker = this._lxmf?.nodeStamps ?? (this._nodeStampMaker ??= new StampMaker());
+                let making = null;
                 this._countStamping?.(channelName, outMsg.id, true);
                 try {
-                    stamp = await Rfed.postStamp(channelBytes, postBytes, stampCost, { maker: this._lxmf?.nodeStamps ?? (this._nodeStampMaker ??= new StampMaker()) });
+                    // §8.5: its average, when its work starts, and Cancel.
+                    stamp = await Rfed.postStamp(channelBytes, postBytes, stampCost, { maker, onMaking: (m) => {
+                        making = m;
+                        this._stampWaitBegins?.(channelName, outMsg.id, m, { cost: stampCost, kind: "post", cancel: (why) => m.cancel(why), maker });
+                        m.started?.then((at) => this._stampWorkStarted?.(outMsg.id, m, at), () => {});
+                    } });
                 } finally {
+                    if (making) this._stampWaitEnds?.(outMsg.id, making);
                     this._countStamping?.(channelName, outMsg.id, false);
                 }
             }
@@ -10990,6 +11121,8 @@ const RnsClient = {
                 // The post's own failure (a no-op once it has an outcome).
                 this._channelPublishes.failed(post, e.message);
             } else {
+                // Its stamp cancelled (§8.5): not sent, saying so.
+                if (e?.code === "cancelled") ChannelMsgStore.update(channelName, outMsg.id, { sendError: e.message });
                 this._setChannelPostStatus(channelName, outMsg.id, "failed");
                 console.warn(`[retichat] 📡 Channel send failed for #${channelName}:`, e.message);
             }
@@ -11319,6 +11452,7 @@ const SessionWorker = {
             endpoint: Boolean(RnsClient._endpoint),
             iface: iface ? { interfaceId: iface.interfaceId ?? null, isRegistered: Boolean(iface.isRegistered), isUp: Boolean(iface.isUp), isDown: Boolean(iface.isDown) } : null,
             stamping: [...RnsClient._stampingNow.entries()],
+            stampShown: [...RnsClient._stampWaits.keys()].map((id) => [id, RnsClient.stampShown(id)]),
             stampingSends: [...RnsClient._stampingSends.entries()].map(([id, s]) => [id, s.contactHash]),
             transfers: RnsClient._sendTransfers.progressAll(),
             pulls: [...RnsClient._rfedPullState.entries()].map(([hash, p]) => [hash, { inFlight: p?.inFlight === true, morePending: p?.morePending === true }]),
@@ -11410,7 +11544,7 @@ const SessionViewBridge = {
     // What the session does, asked of the worker: each gives a promise.
     CALLS: ["reconnect", "sendMessage", "sendReaction", "sendGroupMessage", "sendGroupReaction", "sendGroupAccept", "sendGroupLeave",
         "sendChannelMessage", "createGroup", "joinChannel", "leaveChannel", "openChannel", "openGroupConversation", "pullChannel",
-        "allowStamp", "stampAskedAbove", "stopStampsFor", "dismissRfedNotice", "sendDistroIdentity", "stampEstimate",
+        "allowStamp", "stampAskedAbove", "stopStampsFor", "dismissRfedNotice", "sendDistroIdentity", "stampEstimate", "cancelStamp",
         "_backupSettingsChanged", "_decideHeldGroupChanges", "_forgetAtNode", "_forgetEverywhere", "_forgetHeldGroupArrivals",
         "_registerDistro", "_unregisterDistro", "_rememberLxmfKey", "_replayHeldGroupArrivals", "_requestGroupPeer", "_requestPath",
         "_syncGroupAction", "_announce", "_pullDistroMessages", "_fetchPropagatedMessages"],
@@ -11509,6 +11643,8 @@ const SessionViewBridge = {
         RnsClient._endpoint = state.endpoint ? { known: () => null } : null;
         RnsClient._iface = state.iface ?? null;
         RnsClient._stampingNow = new Map(state.stamping ?? []);
+        const stampShown = new Map(state.stampShown ?? []);
+        RnsClient.stampShown = (messageId) => stampShown.get(messageId) ?? null;
         RnsClient._stampingSends = new Map((state.stampingSends ?? []).map(([id, contactHash]) => [id, { contactHash }]));
         RnsClient._rfedPullState = new Map(state.pulls ?? []);
         RnsClient._rfedLinkState = new Map(state.rfedLinks ?? []);
@@ -12948,6 +13084,8 @@ const App = {
         // Its status, or that a stamp is being made for it (_shownStatus).
         const shown = isOwn ? (this._shownStatus?.(m) ?? m.status) : "";
         const statusIcon = isOwn ? this._statusIcon(shown) : "";
+        // §8.5: its time and Cancel, once the bubble is on the page.
+        if (shown === "stamping") this._stampControlsSoon?.();
         // A send in progress shows its transfer (0.10 + 0.90 x the Resource's
         // fraction), as iOS's bar does (4744376).
         const progress = isOwn && m.status === "sending" ? RnsClient._sendTransfers.progressOf(m.id) : null;
@@ -13867,6 +14005,82 @@ const App = {
         const stamping = (m.status === "queued" && m.waitFor === "stamp")
             || ((m.status === "queued" || m.status === "sending") && RnsClient.isStamping?.(m.id));
         return stamping ? "stamping" : m.status;
+    },
+
+    /**
+     * LXMF_BEHAVIOUR.md §8.5: under the stamping mark of each own message
+     * in the open chat, the time and Cancel. The time is the average a stamp
+     * of its cost takes on this device and, once its work has started, how
+     * long it has run (as m:ss, counting up; never a countdown). They show
+     * from the start when that average is over 5 seconds, otherwise once
+     * the work has run 5 seconds. Drawn again on the session's events (a
+     * stamp asked, its work started, its average measured, a status), never
+     * on a timer of the page's: the running time counts, and the 5 seconds
+     * pass, in style.css (.msg-stamp-ran, .msg-stamp.later), from the time
+     * the work started.
+     */
+    _syncStampControls() {
+        this._stampControlsQueued = false;
+        const list = document.getElementById("msg-list");
+        for (const row of list?.querySelectorAll(".msg-row.own[data-msg-id]") ?? []) {
+            const id = row.getAttribute("data-msg-id");
+            const stamping = Boolean(row.querySelector('.msg-status[data-msg-status="stamping"]'));
+            let controls = row.querySelector(".msg-stamp");
+            const info = stamping ? RnsClient.stampShown?.(id) : null;
+            const average = Number.isFinite(info?.estimate) ? info.estimate : null;
+            const ran = info?.started ? Math.max(0, (Date.now() - info.started) / 1000) : null;
+            if (!info || !(average > 5 || ran !== null)) {
+                controls?.remove();
+                continue;
+            }
+            if (!controls) {
+                controls = h("div", { className: "msg-stamp" },
+                    h("span", { className: "msg-stamp-time" }),
+                    h("button", { className: "msg-stamp-cancel", type: "button", onClick: (e) => {
+                        e.stopPropagation();
+                        this._cancelStamp(id, e.currentTarget);
+                    } }, "Cancel"));
+                row.querySelector(".msg-meta")?.before(controls);
+            }
+            // Shown now, or once its work has run 5 seconds: the reveal's
+            // delay is set once, as a delay changed after its animation began
+            // would move its end.
+            const later = !(average > 5);
+            if (controls.dataset.later !== String(later)) {
+                controls.dataset.later = String(later);
+                controls.classList.toggle("later", later);
+                controls.style.animationDelay = later ? `${Math.max(0, 5 - (ran ?? 0)).toFixed(3)}s` : "";
+            }
+            const said = average === null ? "Its stamp is being made." : `Its stamp takes ${stampTime(average)} on this device, on average.`;
+            const time = controls.querySelector(".msg-stamp-time");
+            if (time.textContent !== said) time.textContent = said;
+            // How long its work has run, counting from when it started.
+            let counter = controls.querySelector(".msg-stamp-ran");
+            if (ran === null) counter?.remove();
+            else if (!counter || counter.dataset.started !== String(info.started)) {
+                counter?.remove();
+                counter = h("span", { className: "msg-stamp-ran", "data-started": String(info.started) });
+                counter.style.animationDelay = `-${ran.toFixed(3)}s, -${ran.toFixed(3)}s`;
+                time.after(counter);
+            }
+        }
+    },
+
+    /** _syncStampControls once, after what is being drawn now. */
+    _stampControlsSoon() {
+        if (this._stampControlsQueued) return;
+        this._stampControlsQueued = true;
+        queueMicrotask(() => this._syncStampControls());
+    },
+
+    /** §8.5 Cancel: the session stops the work, and the message, marked not
+     *  sent, says that its stamp was cancelled. */
+    _cancelStamp(messageId, button) {
+        if (button) button.disabled = true;
+        Promise.resolve(RnsClient.cancelStamp(messageId)).catch((e) => {
+            if (button) button.disabled = false;
+            console.warn(`[retichat] The stamp of ${messageId.slice(0, 8)} could not be cancelled: ${e.message}`);
+        });
     },
 
     /** The hover text of a status mark that needs one, as attributes. */
@@ -15460,6 +15674,8 @@ const App = {
                 meta.appendChild(span);
             }
         }
+        // §8.5: the time and Cancel follow the mark.
+        this._stampControlsSoon?.();
     },
 
     /** Bring every outgoing bubble of the open chat to its record's status,
@@ -15521,13 +15737,13 @@ const App = {
                     const msgs = GroupMsgStore.get(peerHash);
                     for (const m of msgs) {
                         if (m.dir !== "out") continue;
-                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status);
+                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status, m);
                     }
                 } else if (ChannelStore.get(peerHash)) {
                     const msgs = ChannelMsgStore.get(peerHash);
                     for (const m of msgs) {
                         if (m.dir !== "out") continue;
-                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status);
+                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status, m);
                     }
                 } else {
                     const msgs = MsgStore.get(peerHash);
