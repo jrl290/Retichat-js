@@ -95,3 +95,19 @@ test("a post's stamp: LXMF's workblock over SHA-256(channel | post), 16 rounds, 
   assert.equal(made.length, 32);
   assert.ok((await stampValue(await workblock(sha256(material), 16), made)) >= 8);
 });
+
+test('a post\'s stamp made by a StampMaker hands onMaking its handle: when its work starts, and a cancel that stops it (LXMF_BEHAVIOUR.md §8.5)', async () => {
+  const { StampMaker } = await import('../lib/lxmf/stamp_maker.js');
+  const Rfed = await import('../lib/rfed.js');
+  const maker = new StampMaker({ worker: () => null });
+  const channel = Buffer.alloc(16, 1);
+  let handle = null;
+  const made = await Rfed.postStamp(channel, Buffer.from('a post'), 6, { maker, onMaking: (m) => { handle = m; } });
+  assert.equal(made.length, 32);
+  assert.ok(typeof (await handle.started) === 'number');
+  let cancelHandle = null;
+  const dear = Rfed.postStamp(channel, Buffer.from('a dear post'), 40, { maker, onMaking: (m) => { cancelHandle = m; } });
+  await cancelHandle.started;
+  assert.equal(cancelHandle.cancel('its stamp was cancelled'), true);
+  await assert.rejects(dear, { code: 'cancelled', message: 'its stamp was cancelled' });
+});

@@ -103,7 +103,9 @@ test('a message to a recipient that asks a cost goes once its stamp is made; the
   const ready = await outgoing.ready;
   assert.deepEqual(told, [8]);
   assert.equal(ready, outgoing.message);
-  assert.deepEqual(await stamped, { cost: 8, for: 'recipient' });
+  const made = await stamped;
+  assert.deepEqual({ cost: made.cost, for: made.for }, { cost: 8, for: 'recipient' });
+  assert.equal(typeof made.started, 'number', 'its work started before it was made (§8.5)');
   assert.equal(outgoing.stamping, null);
   assert.equal(outgoing.message.stamp.length, 32);
   assert.equal(outgoing.message.hashHex, message.hashHex, 'the stamp is in neither the hash nor the signature');
@@ -255,7 +257,7 @@ test("a send tells the stamps made for it: the recipient's before the message go
   dear.on('stamping', (s) => dearTold.push(`${s.for} ${s.cost}`));
   // The medium cannot settle while that stamp is made, so it is waited for as it comes.
   for (let i = 0; i < 300 && !dear.stamping; i++) await realTime(10);
-  assert.deepEqual(dear.stamping, { cost: 40, for: 'node' }, 'its upload waits for the stamp the node asks');
+  assert.deepEqual({ cost: dear.stamping?.cost, for: dear.stamping?.for }, { cost: 40, for: 'node' }, 'its upload waits for the stamp the node asks');
   assert.equal(dear.cancel('not wanted any more'), true);
   await assert.rejects(dear.delivered, { code: 'cancelled' });
   assert.equal(dear.stamping, null);
@@ -455,4 +457,51 @@ test('on a thread it shares, the search works in slices of about sliceMs and let
     const gap = turns[i] - turns[i - 1];
     assert.ok(gap >= 15, `the search had its slice between two turns (${gap.toFixed(1)} ms)`);
   }
+});
+
+test('StampMaker: `started` gives when a stamp\'s work starts, the stamp before it in line made first; one cancelled while it waits never starts (§8.5)', async () => {
+  const maker = new StampMaker({ worker: () => null });
+  const material = new Uint8Array(32).fill(5);
+  const first = maker.make(material, 8, 8);
+  const second = maker.make(material, 8, 8);
+  const third = maker.make(material, 8, 8);
+  const events = [];
+  first.done.then(() => events.push('first made'));
+  second.started.then(() => events.push('second started'));
+  const firstStarted = await first.started;
+  assert.ok(Math.abs(firstStarted - Date.now()) < 5000, 'a time, in ms since the epoch');
+  third.cancel('not wanted');
+  await assert.rejects(third.started, { code: 'cancelled' });
+  const secondStarted = await second.started;
+  assert.deepEqual(events, ['first made', 'second started'], 'the second starts once the first is made');
+  assert.ok(secondStarted >= firstStarted);
+  await second.done;
+});
+
+test("a send tells when its stamp's work starts: stamp-started after stamping, with `started` on the same object; a stamp waiting its turn starts once the one before it is made (§8.5)", async () => {
+  const { medium, a, b } = await pair();
+  await bobAsks(medium, b, 8);
+  const first = await a.client.compose({ to: b.client.address, content: 'first in line', notify: false });
+  const second = await a.client.compose({ to: b.client.address, content: 'second in line', notify: false });
+  // Sent, and listened to, in one turn: what a send tells comes after it.
+  const one = a.client.send(first, { method: 'opportunistic' });
+  const two = a.client.send(second, { method: 'opportunistic' });
+  const seen = [];
+  for (const [name, o] of [['one', one], ['two', two]]) {
+    o.on('stamping', (s) => seen.push(`${name} stamping${s.started ? ' (started)' : ''}`));
+    o.on('stamp-started', (s) => seen.push(`${name} started ${typeof s.started}`));
+    o.on('stamped', () => seen.push(`${name} stamped`));
+  }
+  await Promise.all([one.ready, two.ready]);
+  const at = (event) => {
+    const i = seen.indexOf(event);
+    assert.ok(i >= 0, `${event}, in ${JSON.stringify(seen)}`);
+    return i;
+  };
+  assert.equal(seen.length, 6, JSON.stringify(seen));
+  assert.ok(at('one stamping') < at('one started number') && at('one started number') < at('one stamped'), 'the first: asked for, started, made');
+  assert.ok(at('two stamping') < at('two started number') && at('two started number') < at('two stamped'), 'the second: asked for, started, made');
+  assert.ok(at('one stamped') < at('two started number'), "the second's work starts once the first is made");
+  await medium.advance(3);
+  assert.ok([one, two].every((o) => o.state === 'delivered'));
 });
