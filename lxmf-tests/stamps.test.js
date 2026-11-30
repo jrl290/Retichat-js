@@ -183,6 +183,32 @@ test('no highest cost: the work goes on until the send is cancelled, then it sto
   assert.equal(next.state, 'delivered');
 });
 
+test('cancelling the stamp being made starts the next one in line, which then goes (§8.4)', async () => {
+  const { medium, a, b } = await pair();
+  const got = messagesOf(b.client);
+  await bobAsks(medium, b, 40);
+  const dear = a.client.send(await a.client.compose({ to: b.client.address, content: 'too dear', notify: false }), { method: 'opportunistic' });
+  // The medium cannot settle while that stamp is made, so the new cost is waited for as it arrives.
+  await b.client.delivery.announce(msgpack.encode([null, 6, []]));
+  for (let i = 0; i < 200 && a.client.costAskedBy(b.client.address) !== 6; i++) await realTime(10);
+  assert.equal(a.client.costAskedBy(b.client.address), 6);
+  const next = a.client.send(await a.client.compose({ to: b.client.address, content: 'next in line', notify: false }), { method: 'opportunistic' });
+  assert.equal(dear.stampCost, 40, 'each takes the cost known when it was sent');
+  assert.equal(next.stampCost, 6);
+  assert.equal(next.state, 'stamping', 'waiting in line for its stamp, not sent');
+  await realTime(300);
+  assert.equal(a.client.stamps.pending, 2, 'the first is being made, the second waits behind it');
+  assert.equal(next.state, 'stamping');
+  assert.equal(dear.cancel('the user cancelled it'), true);
+  assert.equal(dear.state, 'failed');
+  await next.ready;
+  assert.equal(next.message.stamp.length, 32, 'the next stamp was made');
+  await medium.advance(3);
+  assert.equal(next.state, 'delivered');
+  assert.deepEqual(got.map((m) => new TextDecoder().decode(m.message.content)), ['next in line']);
+  assert.equal(a.client.stamps.pending, 0);
+});
+
 test('two sends of one message share its stamp; a send told stamp: null goes with none; a message with its stamp goes as it is (§8.4)', async () => {
   const { medium, a, b } = await pair();
   await bobAsks(medium, b, 6);
