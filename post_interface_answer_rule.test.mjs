@@ -15,9 +15,12 @@
  * lib/post's PostInterface over the scripted PHP node of
  * test_stage1_node.mjs, on lib/reticulum's VirtualClock: a wait is exactly
  * the delay a test injects, and time moves only between steps, once the
- * interface is waiting on the node or on a timer (its WebCrypto work runs
- * for real in between). The same rule for a request on a link is
- * lib/reticulum's (Reticulum-post js/test/behaviour.test.js).
+ * interface is waiting on the node or on a timer, and the node is not
+ * answering anything. Their WebCrypto work (the signature and its check,
+ * the token's encryption and decryption) runs for real in between, and
+ * takes longer the busier the machine is; virtual time waits for it. The
+ * same rule for a request on a link is lib/reticulum's (Reticulum-post
+ * js/test/behaviour.test.js).
  *
  * Run: node --test post_interface_answer_rule.test.mjs
  */
@@ -43,13 +46,18 @@ function setUp(t) {
 
 /**
  * Wait (for real) until the interface waits on something the test drives:
- * a request the node has not answered, a timer, or nothing at all once it
- * stopped; and nothing has moved for a few turns. Its WebCrypto work (the
- * signature, the token) runs in between.
+ * a request the node holds, a timer, or nothing at all once it stopped;
+ * the node answers nothing at the moment; and nothing has moved for a few
+ * turns. The interface's WebCrypto work (the signature, the token) runs in
+ * between, while it waits on nothing; the node's (a registration's
+ * signature check and its token's encryption) while it answers. Until
+ * then a registration still being answered counted as held, so under load
+ * the next timer, its §1 watch, fired before the answer came.
  */
 async function settle(clock, node, iface) {
-    const probe = () => `${node.requests.length}|${node.requests.filter((r) => r.settled).length}|${clock.nextDue()}|${iface?.isUp}|${iface?.stoppedReason}`;
-    const waiting = () => node.requests.some((r) => !r.settled) || clock.nextDue() !== null || iface?.stoppedReason != null;
+    const probe = () => `${node.requests.length}|${node.requests.filter((r) => r.settled).length}|${node.answering}|${clock.nextDue()}|${iface?.isUp}|${iface?.stoppedReason}`;
+    const waiting = () => node.answering === 0
+        && (node.requests.some((r) => !r.settled) || clock.nextDue() !== null || iface?.stoppedReason != null);
     let last = probe();
     for (let quiet = 0, i = 0; quiet < 5; i++) {
         if (i > 20000) throw new Error("the interface never settled");
@@ -79,7 +87,8 @@ async function pass(seconds, { clock, node, iface }, until = () => false) {
 /**
  * The PHP node: it answers every request at once, as it would, but the
  * first request to `path`, which `script(request, node)` handles (its send
- * time is `request.sentAt`, virtual seconds).
+ * time is `request.sentAt`, virtual seconds). `answering` counts the
+ * answers it is still working out (node.serve), for settle().
  */
 function nodeWith(t, clock, path, script) {
     let first = true;
@@ -94,6 +103,16 @@ function nodeWith(t, clock, path, script) {
             node.serve(request);
         },
     });
+    const serve = node.serve;
+    node.answering = 0;
+    node.serve = async (request) => {
+        node.answering++;
+        try {
+            return await serve(request);
+        } finally {
+            node.answering--;
+        }
+    };
     return node;
 }
 
