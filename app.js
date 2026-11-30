@@ -28,7 +28,7 @@ import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import {
-    LxmfClient, Field, Validity, packMessage, readMessage, validityOf, withStamp, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
+    LxmfClient, Field, Validity, packMessage, readMessage, validityOf, withStamp, StampMaker, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
     DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, transientIdOf, openLxmfData,
     readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
@@ -460,6 +460,16 @@ const EXCHANGE_BLOCKED_NOTICE = "This exchange is blocked by the page's security
 // =========================================================================
 const PFX = "retichat_";
 function sGet(k) { try { const r = localStorage.getItem(PFX+k); return r ? JSON.parse(r) : null; } catch(e) { return null; } }
+// How long a stamp takes, said plainly (the max stamp setting, James,
+// 2026-11-29): "under a second", "5 seconds", "3 minutes", "2 hours".
+function stampTime(seconds) {
+    if (!(seconds >= 1)) return "under a second";
+    const whole = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+    if (seconds < 90) return whole(Math.round(seconds), "second");
+    if (seconds < 5400) return whole(Math.round(seconds / 60), "minute");
+    if (seconds < 172800) return whole(Math.round(seconds / 3600), "hour");
+    return whole(Math.round(seconds / 86400), "day");
+}
 function sSet(k, v) { try { localStorage.setItem(PFX+k, JSON.stringify(v)); } catch(e) {} }
 // sSet that answers whether storage kept the write (false: refused, a full
 // localStorage), for stores that must say a refusal (lib/group_distro.js).
@@ -2628,6 +2638,13 @@ const RnsClient = {
     // The DMs whose stamp is being made (LXMF_BEHAVIOUR.md §8.4), by message
     // id: { contactHash, outgoing }. Deleting the conversation cancels them.
     _stampingSends: new Map(),
+    // The progress of each DM's stamp while it is made (lib/lxmf
+    // stampProgress), by message id, and who follows it (the bubble).
+    _stampProgress: new Map(),
+    _onStampProgress: [],
+    // The user's yes to a stamp above the max stamp setting, for their next
+    // send to that contact (App._askAboveMaxStamp): { contactHash, cost }.
+    _stampAllowance: null,
     // The held accepts and leaves are decided one run at a time.
     _heldDecisions: Promise.resolve(),
     // The links of their own open now (_rfedVisit), closed by disconnect().
@@ -2949,6 +2966,12 @@ const RnsClient = {
         if (!record?.lxmfHash || !/^[0-9a-f]{64}$/.test(record.lxmfHash)) throw new Error("This message cannot be reacted to: its LXMF hash is not known here.");
         if (!contact?.publicKey) throw new Error("No public key for this contact yet.");
         if (!this._initialized || this._exchangeIsDown()) throw new Error("Not connected: the reaction was not sent.");
+        // The max stamp setting: above it only with the user's yes, asked
+        // before (App._react); without one it is not sent, nor applied.
+        const stampAllowed = this._stampAllowance?.contactHash === contact.destHash ? this._stampAllowance.cost : null;
+        this._stampAllowance = null;
+        const above = this.stampAskedAbove?.(contact.destHash);
+        if (above && !(stampAllowed >= above.cost)) throw new Error(`they ask for a stamp of cost ${above.cost}, above your max stamp of ${above.max} (Settings)`);
         const sender = this.sendingIdentity();
         const to = Buffer.from(record.lxmfHash, "hex");
         const fields = new Map([[Field.REACTION, reactionField(to, emoji)]]);
@@ -2965,6 +2988,7 @@ const RnsClient = {
         const hash = message.hashHex;
         console.log(`[retichat] ${emoji ? `Reaction ${emoji}` : "Reaction taken back"} on ${record.lxmfHash.slice(0, 12)} to ${contact.destHash.slice(0, 12)} as ${sender.hash.slice(0, 12)} (${hash.slice(0, 12)})`);
         this._applyReaction(MsgStore, contact.destHash, record, sender.hash, emoji, sentTimeMs(message.timestamp));
+        if (stampAllowed) message.stampAllowed = stampAllowed;
         this._dispatchReaction(contact, message);
         if (sender.isDistro && contact.destHash !== sender.hash) {
             this._sendDistroSentCopy(contact.destHash, "", "", { hash, reaction: { to, content: emoji } }).catch(error => {
@@ -2985,7 +3009,10 @@ const RnsClient = {
      */
     _dispatchReaction(contact, message) {
         const tag = `reaction ${message.hashHex.slice(0, 12)} to ${contact.destHash.slice(0, 8)}`;
-        const outgoing = this._lxmf.send(message, { unreachable: ContactStore.propagationDelay(contact.destHash) < 5 });
+        const outgoing = this._lxmf.send(message, {
+            unreachable: ContactStore.propagationDelay(contact.destHash) < 5,
+            ...(message.stampAllowed ? { maxStampCost: message.stampAllowed } : {}),
+        });
         outgoing.once("delivered", () => console.log(`[retichat] ✅ ${tag}: delivered`));
         outgoing.once("sent", () => console.log(`[retichat] ✓ ${tag}: the propagation node took it`));
         outgoing.once("failed", (error) => console.warn(`[retichat] ✗ ${tag}: it did not go: ${error?.message ?? error}`));
@@ -3455,6 +3482,8 @@ const RnsClient = {
             filter: (asked) => PrivacyFilter.lxmfFilter(asked),
             accept: (asked) => PrivacyFilter.lxmfAccept(asked),
             displayName: OwnNames.announce,
+            // The max stamp setting (James, 2026-11-29).
+            maxStampCost: this.maxStampCost?.() ?? 20,
         });
         await lxmf.start();
         if (this._endpoint !== endpoint) return;
@@ -4120,6 +4149,10 @@ const RnsClient = {
 
         // Create the outgoing message record
         ContactStore.touch(contact.destHash);
+        // The max stamp setting: the user's yes to a stamp above it, asked
+        // before this send (App._askAboveMaxStamp), goes with this message.
+        const stampAllowed = this._stampAllowance?.contactHash === contact.destHash ? this._stampAllowance.cost : null;
+        this._stampAllowance = null;
         // Attachments are kept with the record whatever happens to it next
         // (queued, failed or sent): the bubble shows what the user sent.
         // Each one's field is the one it leaves in (setAttachmentFields).
@@ -4132,6 +4165,7 @@ const RnsClient = {
         if (!this._initialized) {
             const queued = MsgStore.add(contact.destHash, {
                 dir: "out", content, status: "queued", waitFor: "init",
+                ...(stampAllowed ? { stampAllowed } : {}),
                 srcHash: this.sendingIdentity().hash, destHash: contact.destHash,
             });
             // sSet swallows a failed write (storage full): a queued message
@@ -4154,12 +4188,15 @@ const RnsClient = {
             console.warn(`[retichat] ✗ Not sent to ${contact.destHash.slice(0,8)}: the exchange is down`);
             return withAttachments(failed);
         }
-        // LXMF_BEHAVIOUR.md §8.4: a DM whose recipient asks a stamp, and gave
-        // no ticket, is not yet sent while its stamp is made, so it never
-        // shows as sending meanwhile (_followStamp moves it on).
-        const waitsForStamp = this._lxmf?.costAskedBy?.(contact.destHash) != null && !this._lxmf.ticketFor?.(contact.destHash);
+        // LXMF_BEHAVIOUR.md §8.4: a DM whose recipient asks a stamp of work,
+        // and gave no ticket, is not yet sent while its stamp is made, so it
+        // never shows as sending meanwhile (_followStamp moves it on); one
+        // above the max stamp setting only with the user's yes.
+        const asked = this._lxmf?.costAskedBy?.(contact.destHash) ?? null;
+        const waitsForStamp = asked !== null && !this._lxmf.ticketFor?.(contact.destHash) && asked <= (stampAllowed ?? this.maxStampCost?.() ?? Infinity);
         const outMsg = withAttachments(MsgStore.add(contact.destHash, {
             dir: "out", content, ...(waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" }),
+            ...(stampAllowed ? { stampAllowed } : {}),
             srcHash: this.sendingIdentity().hash, destHash: contact.destHash,
         }));
         this._dispatchMessage(contact, outMsg).catch(error =>
@@ -4193,7 +4230,8 @@ const RnsClient = {
         // (LxmfSeen).
         const lxmfName = this._decideMessageName(signer.hash, contact.destHash);
         // Not yet sent while a stamp of work is to be made (§8.4, sendMessage).
-        const waitsForStamp = this._lxmf?.costAskedBy?.(contact.destHash) != null && !this._lxmf.ticketFor?.(contact.destHash);
+        const asked = this._lxmf?.costAskedBy?.(contact.destHash) ?? null;
+        const waitsForStamp = asked !== null && !this._lxmf.ticketFor?.(contact.destHash) && asked <= (outMsg.stampAllowed ?? this.maxStampCost?.() ?? Infinity);
         const status = waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" };
         MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName });
         if (outMsg.status !== status.status) this._onMsg.forEach(fn => fn(null, contact.destHash));
@@ -4349,16 +4387,60 @@ const RnsClient = {
         });
     },
 
-    /** The user cancels a DM still waiting for its stamp (LXMF_BEHAVIOUR.md
-     *  §8.4, where cancelling is the only way out): its work stops, it is
-     *  not sent, it shows not delivered (_followStamp), and the next stamp
-     *  in line starts (lib/lxmf StampMaker). False when it is not waiting. */
-    cancelStamp(contactHash, msgId) {
-        const waiting = this._stampingSends.get(msgId);
-        if (!waiting || waiting.contactHash !== contactHash) return false;
-        console.log(`[retichat] ✗ ${msgId.slice(0,8)} to ${contactHash.slice(0,8)}: the user cancelled it while its stamp was being made`);
-        return waiting.outgoing.cancel("you cancelled it while its stamp was being made");
+    /** The max stamp setting (James, 2026-11-29): the highest cost of a
+     *  stamp of work made for a message without asking first; 20 unless
+     *  set in Settings. */
+    maxStampCost() {
+        const saved = sGet("maxStampCost");
+        return Number.isInteger(saved) && saved >= 1 && saved <= 254 ? saved : 20;
     },
+
+    /** Sets it, a whole number from 1 to 254, for lib/lxmf too; gives what is set. */
+    setMaxStampCost(value) {
+        const cost = Number(value);
+        if (Number.isInteger(cost) && cost >= 1 && cost <= 254) {
+            sSet("maxStampCost", cost);
+            if (this._lxmf) this._lxmf.maxStampCost = cost;
+        }
+        return this.maxStampCost();
+    },
+
+    /** `{ cost, max }` when `contactHash` asks for a stamp of work above the
+     *  max stamp setting (and gave no ticket), else null: Send asks first. */
+    stampAskedAbove(contactHash) {
+        const lxmf = this._lxmf;
+        if (!lxmf) return null;
+        const cost = lxmf.costAskedBy(contactHash);
+        const max = this.maxStampCost();
+        return cost !== null && cost > max && !lxmf.ticketFor(contactHash) ? { cost, max } : null;
+    },
+
+    /** The user said yes to a stamp of `cost` for their next send to `contactHash`. */
+    allowStamp(contactHash, cost) {
+        this._stampAllowance = { contactHash, cost };
+    },
+
+    /** The average time a stamp of `cost` takes on this device, in seconds,
+     *  from this device's speed, measured once. */
+    stampEstimate(cost) {
+        const maker = this._lxmf?.stamps ?? (this._stampMeter ??= new StampMaker());
+        return maker.estimateSeconds(cost);
+    },
+
+    /** What a DM waiting for its stamp shows: `{ text, fraction }`, the
+     *  share of the work expected that is done, null until its work starts.
+     *  A stamp is found by chance, so it may come before the bar is full,
+     *  or after. */
+    stampState(msgId) {
+        const p = this._stampProgress.get(msgId);
+        if (!p) return { text: "Not sent yet: it waits its turn for the stamp the recipient asks for.", fraction: null };
+        if (p.tries >= p.expected) return { text: "Not sent yet: making the stamp the recipient asks for. It is taking longer than usual: a stamp is found by chance.", fraction: 1 };
+        const elapsed = (Date.now() - p.startedAt) / 1000;
+        const left = p.tries > 0 && elapsed > 0 ? (p.expected - p.tries) / (p.tries / elapsed) : null;
+        return { text: `Not sent yet: making the stamp the recipient asks for${left === null ? "" : `, about ${stampTime(left)} left`}.`, fraction: p.tries / p.expected };
+    },
+
+    onStampProgress(fn) { this._onStampProgress.push(fn); },
 
     /** LXMF_BEHAVIOUR.md §8.4 for a DM's send (its direct attempt, or a
      *  propagated copy with no stamp decided yet): while lib/lxmf makes its
@@ -4376,10 +4458,17 @@ const RnsClient = {
             // Not yet sent: queued for its stamp, never "sending" meanwhile.
             MsgStore.update(contactHash, messageId, { status: "queued", waitFor: "stamp", stamping: true });
             console.log(`[retichat] ⛏️ Making a stamp of cost ${outgoing.stampCost} for ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} before it goes`);
+            // Its progress, for the bubble's bar.
+            if (outgoing.stampProgress) this._stampProgress?.set(messageId, outgoing.stampProgress);
+            outgoing.on("stamp-progress", (progress) => {
+                this._stampProgress?.set(messageId, progress);
+                this._onStampProgress?.forEach(fn => fn(contactHash, messageId, progress));
+            });
             this._onMsg.forEach(fn => fn(null, contactHash));
         }
         const forget = () => {
             if (this._stampingSends.get(messageId)?.outgoing === outgoing) this._stampingSends.delete(messageId);
+            this._stampProgress?.delete(messageId);
         };
         outgoing.ready.then((message) => {
             forget();
@@ -4393,7 +4482,9 @@ const RnsClient = {
             const m = record();
             if (!m) return;
             // It never went: not delivered, saying why.
-            const why = error?.code === "cancelled" ? error.message : `the stamp it needs could not be made (${error?.message ?? error})`;
+            const why = error?.code === "cancelled" ? error.message
+                : error?.code === "stamp-cost" ? `they ask for a stamp of cost ${outgoing.stampCostAsked}, above your max stamp of ${m.stampAllowed ?? this.maxStampCost?.() ?? "?"} (Settings)`
+                : `the stamp it needs could not be made (${error?.message ?? error})`;
             const failed = waitingForStamp(m) || m.status === "sending" ? { status: "failed", waitFor: null } : {};
             MsgStore.update(contactHash, messageId, { ...failed, stamping: false, sendError: why });
             this._sendTransfers.settle(messageId);
@@ -4534,7 +4625,11 @@ const RnsClient = {
         await this._rememberLxmfKey(fromHex(contact.publicKey));
         // A direct proof that landed during that wait: nothing to upload.
         if (settled(stored())) return;
-        const outgoing = this._lxmf.send(message, { method: "propagated", ...(decided === "" ? { stamp: null } : {}) });
+        const outgoing = this._lxmf.send(message, {
+            method: "propagated",
+            ...(decided === "" ? { stamp: null } : {}),
+            ...(record.stampAllowed ? { maxStampCost: record.stampAllowed } : {}),
+        });
         if (decided === undefined) this._followStamp(outgoing, contact.destHash, outMsg.id);
         // Until it is handed on, a direct proof stops it (_dispatchMessage).
         this._propagationCopies.set(outMsg.id, outgoing);
@@ -6173,7 +6268,8 @@ const RnsClient = {
             if (onError) onError(messageId);
             throw e;
         }
-        const outgoing = this._lxmf.send(message, { method });
+        // Above the max stamp setting only with the user's yes (stampAllowed).
+        const outgoing = this._lxmf.send(message, { method, ...(record?.stampAllowed ? { maxStampCost: record.stampAllowed } : {}) });
         this._followStamp(outgoing, contactHash, messageId);
         this._followTransfer(outgoing, contactHash, messageId, "direct");
         outgoing.once("delivered", (how) => {
@@ -7342,7 +7438,10 @@ const RnsClient = {
             if (evidence.settled || !this._lxmf) return;
             const copy = this._lxmf.send(sent ?? message, { method: "propagated", ...(sent && !sent.stamp ? { stamp: null } : {}) });
             copy.once("sent", () => fulfill("propagation"));
-            copy.once("failed", (error) => console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error));
+            copy.once("failed", (error) => {
+                console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error);
+                if (error?.code === "stamp-cost") evidence.refuse?.(error);
+            });
         };
         if (ContactStore.get(memberHash)?.isDistro) {
             console.log(`[retichat] 👥 Group envelope for ${memberHash.slice(0,8)}, a distro: propagated at once`);
@@ -7357,7 +7456,16 @@ const RnsClient = {
         // nothing.
         direct.ready.then(
             (sent) => this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate(sent)), // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
-            (error) => { if (error?.code !== "cancelled") this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate()); },
+            (error) => {
+                // Above the max stamp setting: not made, so this member is not
+                // sent it, and nothing else will deliver it.
+                if (error?.code === "stamp-cost") {
+                    console.warn(`[retichat] 👥 ${memberHash.slice(0,8)} asks for a stamp above the max stamp setting: the envelope is not sent to them`);
+                    evidence.refuse?.(error);
+                    return;
+                }
+                if (error?.code !== "cancelled") this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate());
+            },
         );
         direct.once("delivered", () => fulfill("direct"));
         direct.once("failed", (error) => console.warn(`[retichat] 👥 Direct group delivery to ${memberHash.slice(0,8)} failed:`, error?.message ?? error));
@@ -12067,6 +12175,9 @@ const App = {
         // A send in progress shows its transfer (0.10 + 0.90 x the Resource's
         // fraction), as iOS's bar does (4744376).
         const progress = isOwn && m.status === "sending" ? RnsClient._sendTransfers.progressOf(m.id) : null;
+        // LXMF_BEHAVIOUR.md §8.4: a DM not yet sent while its stamp is made,
+        // with how far the work is and the time left (RnsClient.stampState).
+        const stamp = isOwn && m.status === "queued" && m.waitFor === "stamp" ? RnsClient.stampState?.(m.id) : null;
         // The text in an element of its own, whose white-space keeps its
         // line breaks (.msg-text; lib/message_text.js).
         const text = bubbleText(m.content);
@@ -12082,15 +12193,8 @@ const App = {
                     text ? h("div", { className: "msg-text" }, text) : null,
                     progress !== null ? this._buildProgressBar(progress) : null,
                     isOwn && m.status === "failed" && m.sendError ? h("div", { className: "msg-attach-note" }, `Not sent: ${m.sendError}`) : null,
-                    // LXMF_BEHAVIOUR.md §8.4: not sent yet, why, and a way out:
-                    // only cancelling stops the work.
-                    isOwn && m.status === "queued" && m.waitFor === "stamp" ? h("div", { className: "msg-attach-note" },
-                        "Not sent yet: it waits for the stamp the recipient asks for.",
-                        h("button", {
-                            className: "msg-stamp-cancel", type: "button",
-                            onClick: (e) => { e.stopPropagation(); RnsClient.cancelStamp(m.destHash, m.id); },
-                        }, "Cancel"),
-                    ) : null,
+                    stamp ? h("div", { className: "msg-attach-note msg-stamp-note" }, stamp.text) : null,
+                    stamp && stamp.fraction !== null ? this._buildStampBar(stamp.fraction) : null,
                     h("div", { className: "msg-meta" },
                         h("span", { className: "msg-time" }, fmtTime(m.timestamp)),
                         statusIcon ? h("span", { className: `msg-status ${m.status}`, "data-msg-status": m.status }, statusIcon) : null,
@@ -12226,7 +12330,16 @@ const App = {
             const record = this._storedMessage(conv, msgId);
             if (!record) throw new Error("the message is no longer here");
             if (GroupStore.isGroupChat(conv)) RnsClient.sendGroupReaction(conv, record, emoji).catch(fail);
-            else RnsClient.sendReaction(ContactStore.get(conv), record, emoji).catch(fail);
+            else {
+                // The max stamp setting: asked about first, as a message is.
+                const contact = ContactStore.get(conv);
+                const above = RnsClient.stampAskedAbove?.(conv);
+                const go = above ? this._askAboveMaxStamp(contact, above) : Promise.resolve(true);
+                go.then((yes) => {
+                    if (!yes) throw new Error(`${ContactStore.name(conv)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}`);
+                    return RnsClient.sendReaction(contact, record, emoji);
+                }).catch(fail);
+            }
         } catch (error) {
             fail(error);
         }
@@ -12362,6 +12475,31 @@ const App = {
     _buildProgressBar(progress) {
         return h("div", { className: "msg-progress", title: `${Math.round(progress * 100)}%` },
             h("span", { style: { width: `${Math.round(progress * 100)}%` } }));
+    },
+
+    /** The bar of a stamp being made: the transfer bar's look. */
+    _buildStampBar(fraction) {
+        const bar = this._buildProgressBar(fraction);
+        bar.classList.add("msg-stamp-progress");
+        return bar;
+    },
+
+    /** A DM's stamp moved on (RnsClient.onStampProgress): its note and bar
+     *  follow, in place, while it waits for its stamp. */
+    _updateStampDOM(msgId) {
+        const row = document.querySelector(`.msg-row[data-msg-id="${msgId}"]`);
+        if (!row || row.querySelector(".msg-status")?.getAttribute("data-msg-status") !== "queued") return;
+        const state = RnsClient.stampState(msgId);
+        const note = row.querySelector(".msg-stamp-note");
+        if (note) note.textContent = state.text;
+        if (state.fraction === null) return;
+        const bar = row.querySelector(".msg-stamp-progress");
+        if (bar) {
+            bar.title = `${Math.round(state.fraction * 100)}%`;
+            bar.firstChild.style.width = `${Math.round(state.fraction * 100)}%`;
+            return;
+        }
+        (note ?? row.querySelector(".msg-meta"))?.after(this._buildStampBar(state.fraction));
     },
 
     /** A transfer of an outgoing message moved (RnsClient.onSendProgress):
@@ -12759,14 +12897,44 @@ const App = {
             if (!c) return;
             const refusal = RnsClient.attachmentRefusal(c, content, attachments);
             if (refusal) { this._composerNotice(refusal); return; }
-            RnsClient.sendMessage(c, content, attachments);
-            if (attachments.length) {
-                this._pendingAttachments.delete(chatId);
-                this._renderComposerTray(chatId);
+            const sendNow = () => {
+                RnsClient.sendMessage(c, content, attachments);
+                if (attachments.length) {
+                    this._pendingAttachments.delete(chatId);
+                    this._renderComposerTray(chatId);
+                }
+                this._composerNotice("");
+                clearAndFocus();
+            };
+            // The max stamp setting: a contact who asks for a stamp above it
+            // is asked about first; declined, nothing is sent and the draft
+            // stays.
+            const above = RnsClient.stampAskedAbove?.(c.destHash);
+            if (above) {
+                this._askAboveMaxStamp(c, above).then((yes) => {
+                    if (!yes) {
+                        this._composerNotice(`Not sent: ${ContactStore.name(c.destHash)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}.`);
+                        return;
+                    }
+                    try { sendNow(); } catch (e) { alert("Send failed: " + e.message); }
+                });
+                return;
             }
-            this._composerNotice("");
-            clearAndFocus();
+            sendNow();
         } catch(e) { alert("Send failed: " + e.message); }
+    },
+
+    /** The max stamp setting (James, 2026-11-29): `contact` asks for a stamp
+     *  above it (RnsClient.stampAskedAbove gave `{ cost, max }`). Asks the
+     *  user, saying how long it takes here, whether to make it and send.
+     *  On a yes the next send to them may make it (RnsClient.allowStamp). */
+    async _askAboveMaxStamp(contact, { cost, max }) {
+        const seconds = await RnsClient.stampEstimate(cost).catch(() => null);
+        const name = ContactStore.name(contact.destHash);
+        const time = seconds === null ? "" : ` Making it takes about ${stampTime(seconds)} on this device, on average, and the message waits until it is made.`;
+        const yes = confirm(`${name} asks for a stamp of cost ${cost} with each message, above your max stamp of ${max} (Settings).${time}\n\nMake the stamp and send?`);
+        if (yes) RnsClient.allowStamp(contact.destHash, cost);
+        return yes;
     },
 
     /** Whether the start has finished: RnsClient.connect() has built the
@@ -13118,6 +13286,38 @@ const App = {
                     "Only accept messages from contacts you have explicitly added"),
             ),
         );
+
+        // ---- Message stamps (the max stamp setting, James, 2026-11-29) ----
+        // Up to it a stamp is made without asking; above it Send asks first.
+        // The estimate is this device's: its speed, measured once.
+        const estimate = h("div", { className: "field-hint", id: "cfg-max-stamp-estimate" }, "Measuring this device…");
+        const showEstimate = (cost) => {
+            RnsClient.stampEstimate(cost).then((seconds) => {
+                estimate.textContent = `A stamp of cost ${cost} takes about ${stampTime(seconds)} on this device, on average. Each step up doubles it.`;
+            }, () => { estimate.textContent = "The time a stamp takes here could not be measured."; });
+        };
+        body.appendChild(
+            h("div", { className: "settings-section compact" },
+                h("h3", {}, "Message stamps"),
+                h("div", { className: "settings-field" },
+                    h("label", { htmlFor: "cfg-max-stamp" }, "Max stamp"),
+                    h("input", { id: "cfg-max-stamp", type: "number", min: "1", max: "254", step: "1",
+                        value: String(RnsClient.maxStampCost()),
+                        onInput: (e) => {
+                            const cost = Number(e.target.value);
+                            if (Number.isInteger(cost) && cost >= 1 && cost <= 254) showEstimate(cost);
+                        },
+                        onChange: (e) => {
+                            e.target.value = String(RnsClient.setMaxStampCost(e.target.value));
+                            showEstimate(Number(e.target.value));
+                        } }),
+                    estimate,
+                    h("div", { className: "field-hint" },
+                        "Some contacts ask for a stamp: work your device does before each message to them. Up to this cost it is made without asking; above it, Send asks you first."),
+                ),
+            ),
+        );
+        showEstimate(RnsClient.maxStampCost());
 
         // ---- Appearance ----
         body.appendChild(
@@ -14616,6 +14816,12 @@ const App = {
             if (this.state.view !== "main" || this.state.activeHash !== convHash) return;
             this._checkDayTurn();
             this._updateMsgProgressDOM(msgId, progress);
+        });
+
+        // A DM's stamp moved on: its note and bar follow, in the open chat.
+        RnsClient.onStampProgress((convHash, msgId) => {
+            if (this.state.view !== "main" || this.state.activeHash !== convHash) return;
+            this._updateStampDOM(msgId);
         });
 
         // An attachment could not be saved to IndexedDB: its bubble says so.

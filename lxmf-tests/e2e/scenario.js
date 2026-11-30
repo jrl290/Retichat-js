@@ -219,6 +219,8 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   await peerAsks(40);
   const dear = await lxmf.compose({ to, content: 'too dear to stamp', notify: false });
   const dearGo = lxmf.send(dear, { method: 'opportunistic' });
+  const told = [];
+  dearGo.on('stamp-progress', (p) => told.push(p.tries));
   const longestPause = await longestPauseDuring(5000);
   const stillAtWork = dearGo.state === 'stamping';
   dearGo.cancel('the user cancelled it');
@@ -226,6 +228,19 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   const neverSent = await peer.next('message', { where: (e) => e.hash === dear.hashHex, seconds: 6 }).then(() => false, () => true);
   expect(stillAtWork && cancelled && neverSent, 'with no highest cost, a stamp of cost 40 is worked on until the send is cancelled, and the message is then not sent', `still at work after 5 s ${where}; cancelled; nothing reached the peer`);
   expect(longestPause < 250, 'the page stays responsive while a stamp is made', `the longest pause in 5 s was ${longestPause} ms`);
+  const grew = told.length >= 8 && told.every((n, i) => i === 0 || n >= told[i - 1]);
+  const rate = told.length ? Math.round(told.at(-1) / 5) : 0;
+  expect(grew, 'a stamp being made tells its progress, its tries against the 2^cost expected', `${told.length} reports in 5 s, about ${rate} tries a second ${where}`);
+  // The max stamp setting: above the highest set, no stamp is made; and the estimate of a stamp's time.
+  lxmf.maxStampCost = 20;
+  const overMax = await lxmf.compose({ to, content: 'above the highest set', notify: false });
+  const overMaxGo = lxmf.send(overMax, { method: 'opportunistic' });
+  const refusedAtOnce = await overMaxGo.ready.then(() => false, (e) => e.code === 'stamp-cost');
+  const overMaxNeverSent = await peer.next('message', { where: (e) => e.hash === overMax.hashHex, seconds: 4 }).then(() => false, () => true);
+  lxmf.maxStampCost = Infinity;
+  expect(refusedAtOnce && overMaxNeverSent && lxmf.stamps.pending === 0, 'a stamp above the highest set (20) is not made: the send is refused at once, and nothing is sent');
+  const at20 = await lxmf.stamps.estimateSeconds(20);
+  expect(at20 > 0, "this device's speed is measured, for the estimate of a stamp's time", `a stamp of cost 20 takes about ${at20.toFixed(1)} s here, on average`);
 
   // 5. Fields and a ticket, each way.
   await peer.command({ cmd: 'send', to: lxmf.addressHex, text: 'with fields and a ticket', method: 'direct', fields: 'attachment_and_image', include_ticket: true, tag: 'fields' });
