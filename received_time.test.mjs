@@ -139,7 +139,8 @@ test("a channel post pulled late is stored at the time its poster sent it", asyn
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelMsgStore: p.ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), Date,
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
-    })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null });
+    })(installMethods({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null },
+        { ...recordEnv(), ContactStore: p.ContactStore }, RECORD_METHODS));
     // channelLxmPack stamps a post with the poster's clock (its timestampMs,
     // Date.now() unless given): two days ago.
     const postedAt = Math.round(twoDaysAgo() * 1000);
@@ -159,7 +160,7 @@ test("a message pulled from the distro late, and a sibling's sent-copy, keep the
     // No key held for a sender (the endpoint lib/lxmf checks signatures with).
     const self = { ownHash: lxmfHash(device), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {},
         _distroBlobs: Promise.resolve(), _endpoint: { known: () => null } };
-    installMethods(self, { ...recordEnv(), console: quiet }, RECORD_METHODS);
+    installMethods(self, { ...recordEnv(), ContactStore: p.ContactStore, console: quiet }, RECORD_METHODS);
     install(self, {
         ...IMPORTS, DistroManager: { identity: distro, lxmfDeliveryHash: D },
         DistroSeen: build("DistroSeen", { sGet: p.storage.sGet, sSet: p.storage.sSet }), Harness,

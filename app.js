@@ -10118,6 +10118,14 @@ const RnsClient = {
                 console.log(`[distro] delivery notification from ${srcHashHex.slice(0,12)} for a ticket that is not one we are waiting on — dropped`);
                 return dropped();
             }
+            // One with LXMF's own [expires, ticket] instead is no notification
+            // of this client's (§9), and filing it would post an empty
+            // bubble: dropped, as on the direct path (_takeLxmfMessage) and
+            // as before the switch.
+            if (!content && !found.length && !unreadable && fields.has(Field.TICKET)) {
+                console.log(`[distro] delivery notification from ${srcHashHex.slice(0,12)} for a ticket that is not one we are waiting on — dropped`);
+                return dropped();
+            }
 
             console.log(`[distro] 📥 Message from ${srcHashHex.slice(0,12)}: "${content.slice(0,60)}"`);
             // Keep the sender's row and store the message. No privacy filter

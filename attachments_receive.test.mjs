@@ -334,7 +334,7 @@ test("a captionless attachment with a ticket is a message, whoever's ticket it i
     }
 });
 
-test("a ticket-only message is a delivery notification only with a ticket of ours, the only one ever looked up; LXMF's own [expires, ticket] makes a message (LXMF_BEHAVIOUR.md §9)", async () => {
+test("a ticket-only message is a delivery notification only with a ticket of ours, the only one ever looked up; one with LXMF's own [expires, ticket] is not filed either, as before the switch (SWITCH_ANSWERS.md)", async () => {
     const r = await recipient();
     const sender = await Identity.create();
     const S = lxmfHash(sender);
@@ -344,19 +344,21 @@ test("a ticket-only message is a delivery notification only with a ticket of our
     let proved = null;
     r.self._pendingTickets.set(WEB_TICKET, { contactHash: S, messageId: "m1", onProof: (id) => { proved = id; } });
 
-    // The reference's ticket on an empty message: not ours, never looked up,
-    // and no delivery notification (only the web client's own ticket makes
-    // one, §9), so a message, kept as one.
+    // The reference's ticket on an empty message: not ours, never looked up;
+    // lib/lxmf hands it over as a message (only the web client's own ticket
+    // makes a delivery notification, §9), and the app files no message with
+    // no content, no attachment and a ticket: no empty bubble (decided
+    // 2026-11-29, as before the switch).
     const reference = await lxm(sender, r.myHash, "", new Map([[0x0C, pythonTicket()]]));
     await r.packet(reference);
     assert.deepEqual(looked, [], "an [expires, ticket] is never a key of ours");
-    assert.deepEqual(r.MsgStore.get(S).map((m) => [m.lxmfHash, m.content]), [[reference.lxmfHash, ""]]);
+    assert.deepEqual(r.MsgStore.get(S), [], "not filed: no empty bubble");
 
     // Ours, waiting: it proves the message it was sent with, and is not stored.
     await r.packet(await lxm(sender, r.myHash, "", new Map([[0x0C, WEB_TICKET]])));
     assert.equal(proved, "m1");
     assert.deepEqual(looked, [WEB_TICKET]);
-    assert.deepEqual(r.MsgStore.get(S).map((m) => m.lxmfHash), [reference.lxmfHash]);
+    assert.deepEqual(r.MsgStore.get(S), [], "nothing stored for either");
 });
 
 // ── the distro path ─────────────────────────────────────────────────────────
@@ -369,7 +371,7 @@ async function distroPage({ device = null, distro = null } = {}) {
     const D = lxmfHash(distro);
     // No key held for a sender (the endpoint lib/lxmf checks signatures with).
     Object.assign(p.self, { _distroBlobs: Promise.resolve(), _endpoint: { known: () => null } });
-    installMethods(p.self, { ...recordEnv(), console: quiet }, RECORD_METHODS);
+    installMethods(p.self, { ...recordEnv(), ContactStore: p.ContactStore, console: quiet }, RECORD_METHODS);
     install(p.self, {
         ...IMPORTS, DistroManager: { identity: distro, lxmfDeliveryHash: D }, DistroSeen: p.DistroSeen, Harness: { event() {}, error() {} },
         ContactStore: p.ContactStore, MsgStore: p.MsgStore, ownLxmfDestinationHash: () => lxmfHash(device), console: quiet,
@@ -395,25 +397,27 @@ test("distro: a captionless photo with a ticket is kept (true); its LXMF hash an
     }
 });
 
-test("distro: a notification for a ticket we are not waiting on keeps nothing, so it answers false; LXMF's own [expires, ticket] is no notification", async () => {
+test("distro: a notification for a ticket we are not waiting on keeps nothing, so it answers false; one with LXMF's own [expires, ticket] is not filed either, as before the switch", async () => {
     const d = await distroPage();
     const sender = await Identity.create();
     const looked = [];
     d.self._pendingTickets.get = (k) => { looked.push(k); return undefined; };
     // The reference's ticket on an empty message: never looked up as ours,
-    // and no delivery notification (LXMF_BEHAVIOUR.md §9, as on the direct
-    // path), so a message, kept with iOS's placeholder.
+    // and, as on the direct path, not filed (decided 2026-11-29, as before
+    // the switch): nothing kept, so rfed is not told the web holds it, and
+    // not recorded as seen, so a later copy is judged again.
     const p = await lxm(sender, d.D, "", new Map([[0x0C, pythonTicket()]]));
-    assert.equal(await d.self._handleDistroBlob(null, await d.blob(p)), true, "kept, as a message");
+    assert.equal(await d.self._handleDistroBlob(null, await d.blob(p)), false, "not filed: nothing kept");
+    assert.equal(await d.self._handleDistroBlob(null, await d.blob(p)), false, "and judged again");
     assert.deepEqual(looked, [], "the reference's ticket is never looked up as ours");
-    assert.deepEqual(d.MsgStore.get(lxmfHash(sender)).map((m) => m.content), [PLACEHOLDER]);
+    assert.deepEqual(d.MsgStore.get(lxmfHash(sender)), [], "nothing stored for it");
 
     const ours = await lxm(sender, d.D, "", new Map([[0x0C, WEB_TICKET]]));
     assert.equal(await d.self._handleDistroBlob(null, await d.blob(ours)), false, "ours, but nothing waits on it: rfed is not told the web holds it");
     // Not recorded as seen: a later copy is judged again, not answered "held".
     assert.equal(await d.self._handleDistroBlob(null, await d.blob(ours)), false);
     assert.deepEqual(looked, [WEB_TICKET, WEB_TICKET]);
-    assert.equal(d.MsgStore.get(lxmfHash(sender)).length, 1, "nothing stored for it");
+    assert.equal(d.MsgStore.get(lxmfHash(sender)).length, 0, "nothing stored for it");
     let proved = null;
     d.self._pendingTickets = new Map([[WEB_TICKET, { contactHash: "x", messageId: "m9", onProof: (id) => { proved = id; } }]]);
     const again = await lxm(sender, d.D, "", new Map([[0x0C, WEB_TICKET]]));

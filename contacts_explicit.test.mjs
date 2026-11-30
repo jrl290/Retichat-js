@@ -52,7 +52,7 @@ import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { lastMessageTime, sentTimeMs } from "./lib/day_markers.js";
-import { app, build, compile, fn, install, methodBody, memoryStorage, objectLiteral } from "./test_app_source.mjs";
+import { app, build, compile, fn, install, installMethods, methodBody, memoryStorage, objectLiteral, RECORD_METHODS, recordEnv } from "./test_app_source.mjs";
 import { groupClient, lxm as packedLxm, lxmfHash, hex, GROUP_FIELDS, Identity } from "./test_group_net.mjs";
 
 const CHANNEL = "public.general";
@@ -107,7 +107,8 @@ function channelOf(p) {
         ownLxmfDestinationHash: p.own, sentTimeMs,
         ChannelSenderNamesStore: new ChannelSenderNames({ get: p.storage.sGet, set: p.storage.sSet }),
         ChannelPostNamesStore: new ChannelPostNames({ get: p.storage.sGet, set: p.storage.sSet }),
-    })({ _onMsg: [], _channelPublishes: new ChannelPublishes(), channelOnScreen: () => null });
+    })(installMethods({ _onMsg: [], _channelPublishes: new ChannelPublishes(), channelOnScreen: () => null },
+        { ...recordEnv(), ContactStore: p.ContactStore }, RECORD_METHODS));
 }
 
 // An hour ago and on, a second a message: sent before anything the user

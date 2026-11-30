@@ -57,7 +57,7 @@ import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { Context, DestinationType, PacketType } from "./lib/reticulum/index.js";
 import { decodePacket, encodePacket } from "./lib/reticulum/packet.js";
 import {
-    memoryStore, readMessage, validityOf, readDeliveryAppData, transientIdOf, isDeliveryNotification, notificationTicketOf,
+    memoryStore, readMessage, validityOf, readDeliveryAppData, transientIdOf, isDeliveryNotification, notificationTicketOf, Field,
 } from "./lib/lxmf/index.js";
 import { Medium, addClient, addNode } from "./lxmf-tests/helpers.js";
 import { addressHexOf, sha256 } from "./lib/hashes.js";
@@ -65,7 +65,7 @@ import { groupInfoOf } from "./lib/retichat_message.js";
 import * as LXMF from "./lib/message_fields.js";
 import * as DN from "./lib/display_name.js";
 import { sentTimeMs } from "./lib/day_markers.js";
-import { refuseAsPython } from "./lib/msgpack_keys.js";
+import { isRefusal, refuseAsPython } from "./lib/msgpack_keys.js";
 import { readChannelSync } from "./lib/channel_sync.js";
 import { readGroupSync, groupEntriesOf, groupEntriesOfPayload } from "./lib/group_sync.js";
 import {
@@ -239,10 +239,10 @@ async function recipient({ me = null, storage, filter = true } = {}) {
         accept: (asked) => { reads.push(asked); return s.PrivacyFilter.lxmfAccept(asked); },
     });
     self._endpoint = side.endpoint;
-    put(self, recordEnv(), RECORD_METHODS);
+    put(self, { ...recordEnv(), ContactStore: s.ContactStore }, RECORD_METHODS);
     install(self, {
         Buffer, console: quiet, RnsClient: self, ContactStore: s.ContactStore, MsgStore: s.MsgStore,
-        distroTransferKeyFromFields: LXMF.distroTransferKeyFromFields, sentTimeMs,
+        distroTransferKeyFromFields: LXMF.distroTransferKeyFromFields, sentTimeMs, Field,
     }, ["_takeLxmfMessage(lxmfMsg)"]);
     // connect(): each message lib/lxmf hands over is recorded (_recordOf)
     // and taken (_takeLxmfMessage), one after another.
@@ -2990,7 +2990,7 @@ test("distro fan-out is never filtered: a stranger's message to the distro is st
         ...recordEnv(), DistroManager: { has: true, identity: distro, lxmfDeliveryHash: D }, Buffer, Date,
         DistroSeen: { check: () => false, forget() {} }, Harness: { event() {}, error() {} },
         ContactStore, MsgStore, PrivacyFilter: trap, console: quiet, sentTimeMs, ownLxmfDestinationHash: () => lxmfHash(me),
-        readMessage, refuseAsPython, readChannelSync, readGroupSync, groupEntriesOfPayload, isDeliveryNotification, notificationTicketOf,
+        readMessage, isRefusal, refuseAsPython, readChannelSync, readGroupSync, groupEntriesOfPayload, isDeliveryNotification, notificationTicketOf,
         distroControlType: LXMF.distroControlType, distroSentCopyFromFields: LXMF.distroSentCopyFromFields, sentHashFromFields: LXMF.sentHashFromFields,
         DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"),
     }, [...RECORD_METHODS, "_handleDistroBlob(distroHash, blob)", "async _handleDistroBlobNow(distroHash, blob)"]);

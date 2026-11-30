@@ -112,19 +112,23 @@ function track(value) {
     return value;
 }
 
+/** The RnsClient of every client: the chains its received messages, Distro
+ *  blobs and held decisions are taken in, which settle waits for too. */
+const selves = new Set();
+const chainsOf = () => [...selves].flatMap((s) => [s._messageChain, s._distroBlobs, s._heldDecisions]);
+
 /** Waits until no client has anything in flight: lib/lxmf's clients and
- *  their endpoints (Medium.settle), and every promise an app method of any
- *  client returned. */
+ *  their endpoints (Medium.settle), every promise an app method of any
+ *  client returned, and every client's chains. */
 export async function settle() {
     for (let i = 0; i < 10000; i++) {
         await new Promise((r) => setImmediate(r));
         await medium.settle();
-        if (live.size > 0) {
-            await Promise.allSettled([...live]);
-            continue;
-        }
+        const chains = chainsOf();
+        await Promise.allSettled([...live, ...chains]);
+        if (live.size > 0 || chainsOf().some((c, j) => c !== chains[j])) continue;
         await new Promise((r) => setImmediate(r));
-        if (live.size === 0) return;
+        if (live.size === 0 && chainsOf().every((c, j) => c === chains[j])) return;
     }
     throw new Error("the group network did not settle");
 }
@@ -233,6 +237,7 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
     const Harness = { recordInbound() {}, event: (kind, detail) => events.push({ kind, detail }), error() {} };
     // RnsClient, as far as groups go: its methods are compiled onto it below.
     const self = { get ownHash() { return this._lxmf?.addressHex ?? null; } };
+    selves.add(self);
     const ContactStore = build("ContactStore", { ...IMPORTS, sGet, sSet, Date, PeerRatchets: { rowAdded() {} } });
     ContactStore.init();
     const GroupStore = build("GroupStore", {

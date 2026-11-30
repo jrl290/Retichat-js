@@ -282,7 +282,7 @@ async function makeReceiver(me) {
     const self = { _onMsg: [], _pendingTickets: new Map(), groups: [], transfers: [], _endpoint: side.endpoint };
     self._handleGroupMessage = (...a) => self.groups.push(a);
     self._handleDistroIdentityTransfer = (...a) => self.transfers.push(a);
-    installMethods(self, recordEnv(), RECORD_METHODS);
+    installMethods(self, { ...recordEnv(), ContactStore }, RECORD_METHODS);
     // What the app's own work leaves in flight (a key handed to the
     // endpoint without waiting), which settle() waits for.
     const live = new Set();
@@ -883,7 +883,8 @@ function makeChannelReceiver(me, log = quiet) {
         ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs, OwnNames: { channel: null },
         ...stores,
     };
-    const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null };
+    const self = installMethods({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null },
+        { ...recordEnv(), ContactStore }, RECORD_METHODS);
     const handle = compile("async _handleChannelPacket(packetData)", env)(self);
     return { handle, ContactStore, posts, ...stores };
 }

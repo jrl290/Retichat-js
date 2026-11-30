@@ -17,7 +17,8 @@ import { receivedRecord } from "./lib/retichat_message.js";
 import { distroTransferKeyFromFields } from "./lib/message_fields.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
-import { readMessage, PayloadRefused, validityOf, Validity } from "./lib/lxmf/index.js";
+import { readMessage, PayloadRefused, validityOf, Validity, Field } from "./lib/lxmf/index.js";
+import { Identity } from "./lib/reticulum/index.js";
 import { addressHexOf, sha256 } from "./lib/hashes.js";
 
 export const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
@@ -109,13 +110,13 @@ export function constValue(name, env = {}) {
  * app's record of it (_recordOf, lib/retichat_message.js receivedRecord),
  * then _takeLxmfMessage(record), both compiled over `env` (which gives
  * ContactStore, MsgStore, RnsClient, console, …; receivedRecord,
- * distroTransferKeyFromFields, sentTimeMs and Buffer are bound unless `env`
- * names them). Call the result with `self`; the handler takes the event
+ * distroTransferKeyFromFields, sentTimeMs, Buffer and lib/lxmf's Field are
+ * bound unless `env` names them). Call the result with `self`; the handler takes the event
  * (`{ message, validity, method, transientId }`, `message` a lib/lxmf
  * Message) and resolves to the record once the message is taken.
  */
 export function messageHandler(env) {
-    env = { receivedRecord, distroTransferKeyFromFields, sentTimeMs, Buffer, ...env };
+    env = { receivedRecord, distroTransferKeyFromFields, sentTimeMs, Buffer, Field, ...env };
     const recordOf = compile("_recordOf(event)", env);
     const take = compile("_takeLxmfMessage(lxmfMsg)", env);
     return (self) => async (event) => {
@@ -209,14 +210,17 @@ export function installMethods(self, env, signatures) {
  * RnsClient: _recordOf (lib/retichat_message.js receivedRecord), the record
  * of a message read off lib/lxmf's paths (a Distro blob, a `status`'s
  * element), the identity lib/lxmf holds for a source (`self._endpoint`'s
- * known keys), the check of a held accept or leave, and how a contact's key
- * reaches the endpoint (_rememberLxmfKey). Install with installMethods over
+ * known keys) and the one a source is checked under (_identityFor: that,
+ * else its contact row's key, so the environment needs ContactStore), the
+ * check of a held accept or leave, and how a contact's key reaches the
+ * endpoint (_rememberLxmfKey). Install with installMethods over
  * recordEnv().
  */
 export const RECORD_METHODS = [
     "_recordOf(event)",
     "async _recordOfRead(message, method)",
     "_knownIdentity(sourceHex)",
+    "async _identityFor(sourceHex)",
     "async _checkSigned(dest, src, signature, payload, identity = this._knownIdentity(toHex(src)))",
     "async _rememberLxmfKey(publicKey, endpoint = this._endpoint)",
 ];
@@ -246,10 +250,11 @@ export async function appImports() {
     return names;
 }
 
-/** What RECORD_METHODS import from lib/; `PeerRatchets` is the page's
- *  (none kept unless given). */
-export function recordEnv({ PeerRatchets = { load: () => null } } = {}) {
-    return { receivedRecord, validityOf, Validity, toHex, fromHex, concat, sha256, addressHexOf, PeerRatchets, console };
+/** What RECORD_METHODS import from lib/; `PeerRatchets` and `ContactStore`
+ *  are the page's (none kept, and no contact row, unless given: a test with
+ *  its own ContactStore spreads it after). */
+export function recordEnv({ PeerRatchets = { load: () => null }, ContactStore = { get: () => null } } = {}) {
+    return { receivedRecord, validityOf, Validity, Identity, toHex, fromHex, concat, sha256, addressHexOf, PeerRatchets, ContactStore, console };
 }
 
 /**

@@ -78,6 +78,8 @@ about the web client's behaviour stays.
   not stored, as before the switch ("delivery notification ... not one we
   are waiting on — not stored"). **Decision:** no empty bubble for stock
   LXMF's [expires, ticket]; a test that expects such a message filed changes.
+  The Distro path (`_handleDistroBlobNow`) drops it the same way, after its
+  own notification check, and answers false (it reads `Field.TICKET`).
 - `_handleChannelPacket`: a poster's key, kept on its row, is handed to the
   endpoint (`_rememberLxmfKey`).
 - `_markGroupPeerReady(memberHash, { fresh = true } = {})`: as it was.
