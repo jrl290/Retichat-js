@@ -13,7 +13,8 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
   (`SessionViewBridge.CALLS`), what the page reads of RnsClient is a copy the
   worker keeps current (`SessionWorker.state()`, `SessionViewBridge.apply()`),
   and the session's events reach the page's listeners as before
-  (`SESSION_EVENTS`).
+  (`SESSION_EVENTS`). The worker runs only the calls a tab forwards
+  (`SessionWorker.call`).
 - **Storage.** `lib/kv_store.js` gives localStorage's interface over
   IndexedDB (`retichat_session`, store `kv`). The worker is its only writer.
   Each tab holds a copy, kept current over its one port, in order
@@ -74,7 +75,12 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
 
 - A message still waiting for its stamp when the session ends (the browser
   closed) starts its stamp again at the next open, and is sent
-  (`_dispatchQueued`; the restart run).
+  (`_dispatchQueued`; the restart run). It goes as the same message: the
+  signer, name, time and ticket it was first packed with, so its hash is the
+  one recorded then. The Distro's sent copy, owed when it was first handed on,
+  names that hash and is not owed again. Until this was fixed it was packed
+  anew and its sent copy owed twice. An old guard (distro_sent_sync) caught
+  it.
 - With `extendedLifetime`, closing a tab, or reloading the only one, does not
   end the session in Chromium: the send goes on in the same worker.
 - A DM or Group post that was already out with no proof keeps today's
