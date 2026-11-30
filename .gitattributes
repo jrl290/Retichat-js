@@ -1,0 +1,2 @@
+# lib/session_version.js gets the commit's time and hash from git archive (LXMF_BEHAVIOUR.md §11.1).
+lib/session_version.js export-subst

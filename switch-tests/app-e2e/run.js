@@ -240,7 +240,7 @@ function serveApp(port, { peer, info, onStop }) {
     const root = served.dir;
     const name = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
     const file = path.normalize(path.join(root, name));
-    const allowed = ['index.html', 'app.js', 'style.css', 'retichat-icon.png'].map((f) => path.join(repo, f));
+    const allowed = ['index.html', 'app.js', 'session_worker.js', 'style.css', 'retichat-icon.png'].map((f) => path.join(repo, f));
     const ok = root === repo
       ? allowed.includes(file) || file.startsWith(path.join(repo, 'lib') + path.sep)
       : file.startsWith(root + path.sep) && !path.relative(root, file).split(path.sep).some((part) => part.startsWith('.'));

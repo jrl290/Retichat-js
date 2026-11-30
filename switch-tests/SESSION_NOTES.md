@@ -1,0 +1,134 @@
+# The shared session (branch web-session)
+
+LXMF_BEHAVIOUR.md §11.1: one shared worker runs the session, and every open
+tab is a window onto it. This branch builds that under today's interface: no
+Cancel on a stamp and no time shown yet (§8.5's later part).
+
+## How it is built
+
+- **One app.js, two places.** `session_worker.js` is the site's SharedWorker
+  and loads `app.js`, which runs the session there: Reticulum, the PHP node's
+  interface, LXMF, the stores, the sends and the stamps. A tab loads the same
+  `app.js` and draws. In a tab, RnsClient's actions are calls to the worker
+  (`SessionViewBridge.CALLS`), what the page reads of RnsClient is a copy the
+  worker keeps current (`SessionWorker.state()`, `SessionViewBridge.apply()`),
+  and the session's events reach the page's listeners as before
+  (`SESSION_EVENTS`).
+- **Storage.** `lib/kv_store.js` gives localStorage's interface over
+  IndexedDB (`retichat_session`, store `kv`). The worker is its only writer.
+  Each tab holds a copy, kept current over its one port, in order
+  (`lib/session_link.js`). A store method a tab calls runs in the tab at once
+  (quietly, for the page) and again in the worker (`run`), on the session's
+  own data: a tab never sends raw writes that could put its older copy over
+  newer data. `const localStorage = Session.storage` at the top of app.js
+  puts every read and write of the file on it.
+- **The move.** Once, the first time web-session opens a profile: every
+  `retichat_` key is copied from the page's localStorage into IndexedDB.
+  localStorage is never written or removed. A key already in IndexedDB is
+  never written over. The stored keys are checked first, where they are kept
+  now, and nothing is written when one does not open (§11.2,
+  `storedKeysGate`).
+- **Copy-once.** What an older client writes into localStorage after the move
+  is not copied again, and what web-session writes is only in IndexedDB. So a
+  rollback, then going forward again, needs a merge first; without one, each
+  side misses what the other received meanwhile (the profile runs show it).
+- **The worker's options.** Every tab makes it with the same URL, name and
+  options, `extendedLifetime: true` included (`lib/session_boot.js`). The
+  version is in its name (`retichat-session <version>`), not its URL.
+- **Versions.** `lib/session_version.js` is filled by `git archive`
+  (`export-subst` in `.gitattributes`): the commit time and hash. A checkout
+  served as it is says `$Format:%ct.%h$` everywhere, which is one version, so
+  that works too.
+  - A tab joins only a worker of its own version, because the name carries it.
+  - One session runs at a time (Web Lock `retichat-session`).
+  - When workers of two versions meet (BroadcastChannel `retichat-session`), the one whose version the site no longer serves stops: it writes all it had, lets its locks go and tells its tabs to reload.
+  - A worker whose code is not the version in its name runs no session and sends every tab that joins it to reload. That covers a deploy landing between a tab's load and its worker's start: without it, those tabs would reload and rejoin it for as long as it lived.
+- **No shared workers** (or one that cannot start): the tab runs the session
+  itself on the same storage, with today's one-active-tab lock and its "Use
+  here". **No IndexedDB** (a private window that refuses it): the tab runs it
+  on the page's localStorage, as before the move.
+- **Today's one-active-tab lock.** The worker holds the identity's lock
+  (`retichat:tab:<identity>`, lib/tab_lock.js) exactly as a tab of today's
+  client does. So a tab of an older client and the worker never run one
+  identity at once. Two registrations would knock each other out, as two tabs
+  did before the lock. The worker's tabs show today's pop-ups ("Retichat is
+  open in another tab", "Retichat was opened in another tab") as the worker
+  says, and their "Use here" asks the worker. A tab that opens while the
+  worker does not hold the lock makes it try again, as a new tab of today's
+  client does. The rule says nothing about older clients' tabs, so this is
+  today's behaviour, kept.
+- **Messages drawn in every tab.** When the session stores a message (one
+  sent from another tab, say), each tab draws the rows it does not show yet,
+  as a new message's event does (`_drawStoredMessages`). It uses the
+  composer's own `_syncOpenChatMessages`, which adds only missing rows.
+- **For DevTools:** `RetichatSession` in the worker (chrome://inspect/#workers)
+  holds the session's RnsClient, storage and DistroManager, as `RetichatTest`
+  does in a tab.
+
+## Sends when the session ends (§11.1)
+
+- A message still waiting for its stamp when the session ends (the browser
+  closed) starts its stamp again at the next open, and is sent
+  (`_dispatchQueued`; the restart run).
+- With `extendedLifetime`, closing a tab, or reloading the only one, does not
+  end the session in Chromium: the send goes on in the same worker.
+- A DM or Group post that was already out with no proof keeps today's
+  behaviour, and stays "sending", until James decides.
+- Channel and Group posts left in the middle of their stamp when the session
+  ends are not restarted. That is today's behaviour too.
+
+## Stamps in Chrome's shared worker
+
+Chrome lets no shared worker start a worker of its own (`Worker` is undefined
+there; Firefox allows it), so the session makes stamps on its own thread.
+Until this branch, the search yielded on a timer every 4,096 tries. Chrome
+stretches each such wait to 4 ms, which left it idle most of the time: about
+40% of a core, and a cost-24 stamp took about 2.5 times its estimate. It now
+works in slices of about 25 ms and yields through a message channel
+(lib/lxmf/stamps.js): about 100% of a core. Today's page and the worker give
+the same estimate on this Mac (0.6, 2.3 and 9 seconds for costs 20, 22 and
+24).
+
+## Runs in a real browser
+
+The browser pane in the Claude app cannot run this. Its shared workers cannot
+reach 127.0.0.1, and the tab falls back to running the session itself. The
+runs use Playwright's headless Chromium against the local rig:
+
+    node switch-tests/app-e2e/run.js           # the rig; prints the client's URL and the RFed node
+    node switch-tests/app-e2e/session/runs.mjs <url> <rfed identity> all
+    node switch-tests/app-e2e/session/restart.mjs <url> <rfed identity> 24
+    node switch-tests/app-e2e/session/uiprobe.mjs <url> <rfed identity>
+    node switch-tests/app-e2e/session/misnamed.mjs <url> <rfed identity>
+    node switch-tests/app-e2e/session/profile.mjs <url> <rfed identity> <client folder> <name>
+
+`PLAYWRIGHT_DIR` names a folder whose node_modules has Playwright (by default
+`../test-harnesses/distro-pipeline`). The profile run's client folder is a
+`git archive` of the build to upgrade from (main, web-stamps). The peer's
+stamp cost is set before any client asks for its path: see the PHP node
+finding below.
+
+- `runs.mjs`:
+  - two tabs on one session: one identity, one session, a send from one tab delivered in both;
+  - closing a tab while its stamp is being made: the send goes on, and the other tab draws its stamping mark, then delivered;
+  - reloading the only tab in the middle of a stamp: the same worker goes on;
+  - a tab of a newer version opening: the older session stops, its tab reloads onto the newer one, and one session runs, with the same identity and messages.
+- `restart.mjs`: the browser closes while a stamp is being made. At the next open the session starts again from storage, the stamp is made again, and the message is delivered once.
+- `uiprobe.mjs`: the composer in a tab. Asked first, above the max stamp setting, with the time it takes here; drawn in both tabs; delivered; the answer drawn in both.
+- `misnamed.mjs`: a worker whose code is not its named version sends the tab to reload and runs no session.
+- `profile.mjs`, from main (f550fce) and from web-stamps (8a54654):
+  - upgrade with today's tab still open: web-session waits, and "Use here" moves the session across;
+  - the same identity, contacts and messages, and localStorage byte for byte unchanged;
+  - rollback while web-session's session runs: today's client waits, and "Use here" stops web-session's session;
+  - forward again: what web-session had, and no second move.
+
+## Found on the way, outside this branch
+
+- **The rig's PHP node keeps a peer's first announce.** It answered path
+  requests for the stock peer with the announce from when it first heard of it
+  (cost 20). None of the peer's later announces, with other costs, reached it
+  in the next 11 minutes, and rnsd's log shows none going out to the
+  PostInterface. So a web client kept stamping at a cost the peer no longer
+  asked. In one run the stock peer proved such a message, so the client showed
+  it delivered, and the peer never reported it received. Today's client
+  (web-stamps 8a54654) learns the same stale cost. Not investigated further.

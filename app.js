@@ -88,36 +88,98 @@ import { bubbleText, enterSends, TOUCH_FIRST } from "./lib/message_text.js";
 import { QUICK_REACTIONS, applyReaction, reactionChips, reactionOf } from "./lib/reactions.js";
 import { exchangeUrlRefusal, exchangeRefusalFromViolation } from "./lib/connect_policy.js";
 import { openStoredKey } from "./lib/stored_keys.js";
+import { IN_SESSION_WORKER, openWorkerStorage, sessionLock, startTabSession } from "./lib/session_boot.js";
+import { SessionHost } from "./lib/session_link.js";
+import { takePorts } from "./lib/session_ports.js";
+import { SESSION_VERSION } from "./lib/session_version.js";
 import {
     applyVisibility, filterChannelChars, initialChannelValue, pasteChannelName,
     regenerateRoot, typeChannelName, validateChannelName, visibilityHint,
     channelShareText, channelShareHint,
 } from "./lib/channel_name.js";
 
-// Initialize DistroManager after Buffer polyfill is available
+// =========================================================================
+//  THE SESSION: WHERE IT RUNS, AND ITS STORAGE (LXMF_BEHAVIOUR.md §11)
+// =========================================================================
+// One shared worker for the site runs the session (session_worker.js, which
+// runs this same file); each open tab is a window onto it. A tab checks the
+// stored keys first, where they are kept now, and nothing is written when
+// one does not open (§11.2); then makes the move from localStorage, once;
+// then joins the worker and holds a copy of its storage. Without shared
+// workers the tab runs the session itself (lib/session_boot.js). The worker
+// takes the session's lock before it reads its storage, so that a worker of
+// another version that still runs has stopped, and written all it had,
+// first.
+const SESSION_VERSION_URL = new URL("lib/session_version.js", import.meta.url);
+// The worker: how its session stops for another version (set below, with
+// the session).
+let sessionStepDown = null;
+// A worker is named for the version of the tab that made it (§11.1), and
+// tabs of that version join it by that name. One whose own code is another
+// version (the site changed between the tab's load and the worker's) runs
+// no session: every tab that joins it reloads, and gets the site's current
+// version, whose worker is named for it. So no tab keeps joining a worker it
+// cannot use.
+if (IN_SESSION_WORKER && globalThis.name !== `retichat-session ${SESSION_VERSION}`) {
+    console.warn(`[session] This worker, named "${globalThis.name}", runs version ${SESSION_VERSION}: it runs no session, and every tab that joins it reloads`);
+    takePorts((port) => {
+        port.start?.();
+        port.postMessage({ reload: { reason: "version", version: SESSION_VERSION } });
+    });
+    await new Promise(() => {});
+}
+const Session = IN_SESSION_WORKER
+    ? await (async () => {
+        const lock = sessionLock({ version: SESSION_VERSION, versionUrl: SESSION_VERSION_URL, onStepDown: (served) => sessionStepDown?.(served) });
+        await lock.acquired;
+        return { mode: "worker", lock, storage: await openWorkerStorage() };
+    })()
+    : await startTabSession({
+        version: SESSION_VERSION,
+        workerUrl: new URL("session_worker.js", import.meta.url),
+        gate: storedKeysGate,
+    });
+if (Session.mode === "not-opened") {
+    console.error(`[retichat] ${Session.failed.title}: ${Session.failed.why}. Nothing was changed.`);
+    showNotOpened(Session.failed);
+    await new Promise(() => {});
+}
+// The session's storage, in place of the page's localStorage, which a shared
+// worker has none of: every read and write in this file goes to it (in a tab
+// that is a window onto the worker, to its copy, which the worker keeps
+// current). The page's own localStorage is left as the move found it.
+const localStorage = Session.storage;
+// Whether the session runs here: in the worker, or in a tab without one. A
+// tab that is a window onto the worker's session does none of its work:
+// what it does goes to the worker (SessionViewBridge, below).
+const SESSION_HERE = Session.mode !== "view";
+// In such a tab, what the stores write as they load stays in its copy: the
+// worker loads them too, and writes it there itself. Released once they are
+// loaded (SessionViewBridge.install).
+const releaseLoadWrites = Session.mode === "view" ? localStorage.quiet() : () => {};
+
+DistroManager.storage = localStorage;
 await DistroManager.init();
 
-// The keys stored here are opened before anything reads or writes the rest
-// of storage. One that does not open (lib/stored_keys.js, DistroManager
-// .init) is left exactly as it is: the page says so and why in place of the
-// app, and nothing below runs, so nothing is written (James, 2026-11-30).
-// IdMgr.load opens the identity again when the app starts (App.start).
-{
+/** §11.2: the stored identity and Distro keys, opened where they are kept
+ *  now (`storage`): `{ title, why }` for one that does not open, else null.
+ *  Writes nothing; nothing is written when one does not open. */
+async function storedKeysGate(storage) {
     let identityWhy = null;
     try {
-        const raw = localStorage.getItem("retichat_identity_private_key");
+        const raw = storage?.getItem("retichat_identity_private_key") ?? null;
         identityWhy = (await openStoredKey(raw === null ? null : JSON.parse(raw))).why ?? null;
     } catch (e) {
         identityWhy = `what is stored here cannot be read (${e?.message || e})`;
     }
-    const failed = identityWhy ? { title: "Your identity couldn't be opened", why: identityWhy }
-        : DistroManager.loadError ? { title: "Your Distro identity couldn't be opened", why: DistroManager.loadError }
-        : null;
-    if (failed) {
-        console.error(`[retichat] ${failed.title}: ${failed.why}. Nothing was changed.`);
-        showNotOpened(failed);
-        await new Promise(() => {});
+    if (identityWhy) return { title: "Your identity couldn't be opened", why: identityWhy };
+    let distroWhy = null;
+    try {
+        distroWhy = (await openStoredKey(storage?.getItem("retichat_distro_identity") ?? null)).why ?? null;
+    } catch (e) {
+        distroWhy = `what is stored here cannot be read (${e?.message || e})`;
     }
+    return distroWhy ? { title: "Your Distro identity couldn't be opened", why: distroWhy } : null;
 }
 
 // =========================================================================
@@ -1415,7 +1477,9 @@ const Harness = {
     },
 };
 Harness.ready = new Promise(resolve => { Harness._readyResolve = resolve; });
-window.Harness = Harness;
+// The harness the page tests read (in the session's worker, its records go
+// to the tabs: SessionWorker).
+if (!IN_SESSION_WORKER) window.Harness = Harness;
 
 // =========================================================================
 //  MESSAGE STORE
@@ -2753,7 +2817,8 @@ const RnsClient = {
     _rfedOpenedChannelHashes: new Set(),
     // The name of the channel whose screen is open, or null: the UI's to
     // say (App._wire sets it).
-    channelOnScreen: () => null,
+    // Whether channel `name` is open on screen (in any tab): the UI sets it.
+    channelOnScreen: (name) => false,
     // channelHash → { inFlight, morePending, gen }: gen is the rfed.link
     // generation of the last pull that completed.
     _rfedPullState: new Map(),
@@ -3405,8 +3470,11 @@ const RnsClient = {
             const reason = exchangeRefusalFromViolation(event, exchangeUrl, location.href);
             if (reason) this._exchangeIsBlocked(iface, exchangeUrl, reason, "violation");
         };
-        document.addEventListener("securitypolicyviolation", listener);
-        this._exchangeRefusalWatch = () => document.removeEventListener("securitypolicyviolation", listener);
+        // The page's document, or the session's worker itself: a refusal is
+        // told where the request was made (LXMF_BEHAVIOUR.md §11.1).
+        const target = typeof document !== "undefined" ? document : globalThis;
+        target.addEventListener("securitypolicyviolation", listener);
+        this._exchangeRefusalWatch = () => target.removeEventListener("securitypolicyviolation", listener);
     },
 
     /**
@@ -3462,8 +3530,14 @@ const RnsClient = {
         // plain text, in localStorage as rns_exchange_creds_<hash16>, and
         // took it away at each connect. lib/post keeps nothing there, so
         // what such a build left is removed here, as it was then.
+        // They were in the page's own localStorage (which a shared worker has
+        // none of: a tab that runs the session cleans it there), never moved
+        // to the session's storage, which is cleaned too.
         try {
-            for (const key of Object.keys(localStorage)) if (key.startsWith("rns_exchange_creds_")) localStorage.removeItem(key);
+            for (const store of new Set([localStorage, globalThis.localStorage])) {
+                if (!store) continue;
+                for (const key of store.keys?.() ?? Object.keys(store)) if (key.startsWith("rns_exchange_creds_")) store.removeItem(key);
+            }
         } catch (e) {}
         this.exchangeBlocked = null;
         this.exchangeStopped = null;
@@ -4506,6 +4580,19 @@ const RnsClient = {
         return maker.estimateSeconds(cost, { fresh });
     },
 
+    /** Stops the work on the stamps of the messages to `contactHash` (its
+     *  conversation deleted, LXMF_BEHAVIOUR.md §8.5): they are not sent. */
+    stopStampsFor(contactHash, why) {
+        for (const { contactHash: to, outgoing } of [...this._stampingSends.values()]) {
+            if (to === contactHash) outgoing.cancel(why);
+        }
+    },
+
+    /** The user dismissed the RFed notice (App._applyStatusDot). */
+    dismissRfedNotice() {
+        this.rfedNotice = null;
+    },
+
     /** Whether a stamp is being made for message `msgId` now, or waits its
      *  turn (LXMF_BEHAVIOUR.md §8.3, §8.4; RFed.md §4.2): its bubble shows
      *  it. */
@@ -4967,15 +5054,19 @@ const RnsClient = {
      * it fails, saying why.
      */
     _dispatchQueued() {
-        // LXMF_BEHAVIOUR.md §8.4: a DM whose stamp was still being made when
-        // the page closed never went, so it shows failed, saying why, not
-        // "sending" for a send that is not happening.
+        // LXMF_BEHAVIOUR.md §11.1: a DM whose stamp was still being made when
+        // the session stopped (its last tab closed, its page reloaded) never
+        // went. It carries on, its stamp started again, as a DM queued before
+        // initialization does (below): no message fails because its tab
+        // closed, and nothing is lost by starting the work again, as each try
+        // is a fresh draw (§8.5). A yes to a stamp above the setting stays
+        // with it (stampAllowed, §8.4).
         for (const contact of ContactStore.getAll()) {
             for (const msg of MsgStore.get(contact.destHash)) {
                 const waiting = (msg.status === "queued" && msg.waitFor === "stamp") || (msg.status === "sending" && msg.stamping);
                 if (msg.dir !== "out" || !waiting || this._stampingSends.has(msg.id)) continue;
-                MsgStore.update(contact.destHash, msg.id, { status: "failed", waitFor: null, stamping: false, sendError: "its stamp was still being made when the page closed" });
-                console.warn(`[retichat] ✗ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)} was not sent: its stamp was still being made when the page closed`);
+                MsgStore.update(contact.destHash, msg.id, { status: "queued", waitFor: "init", stamping: false });
+                console.log(`[retichat] ⛏️ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: its stamp was being made when the session stopped — it carries on, its stamp started again`);
                 this._onMsg.forEach(fn => fn(null, contact.destHash));
             }
         }
@@ -6393,6 +6484,37 @@ const RnsClient = {
     // =========================================================================
     //  GROUP PROTOCOL — handle incoming group messages + send group operations
     // =========================================================================
+
+    /** Sends this device's Distro identity to `destHash`, one of the
+     *  user's devices (App._sendDistroViaLxmf). Throws, saying why, when it
+     *  cannot go.
+     *
+     *  Deliberately signed as this DEVICE, not as the distro: the recipient
+     *  is being handed the distro key and can only judge the offer by which
+     *  of their known contacts sent it. Signing as the distro would have the
+     *  key vouch for itself. RFed SPEC §17.9: upstream's custom-field pair,
+     *  never 0x0D (FIELD_EVENT). One packet, as before (LXMF encrypts the
+     *  whole message). */
+    async sendDistroIdentity(destHash) {
+        const contact = ContactStore.get(destHash);
+        if (!contact?.publicKey) throw new Error("Contact not found or public key not yet received. Add the contact first and wait for their announce.");
+        if (!DistroManager.has) throw new Error("No distro identity to send");
+        const privateKeyHex = DistroManager.exportHex();
+        const fields = new Map([[Field.CUSTOM_TYPE, DISTRO_TRANSFER_TYPE], [Field.CUSTOM_DATA, privateKeyHex]]);
+        await this._rememberLxmfKey(fromHex(contact.publicKey));
+        const message = await packMessage({
+            source: IdMgr.id,
+            destinationHash: fromHex(destHash),
+            sourceHash: fromHex(this.ownHash),
+            timestamp: Date.now() / 1000,
+            title: "Distro Identity",
+            content: "Import this distro identity to receive messages on all your devices.",
+            fields,
+        });
+        const outgoing = this._lxmf.send(message, { method: "opportunistic" });
+        outgoing.once("failed", (e) => console.warn(`[distro] The identity sent to ${destHash.slice(0,12)} was not delivered: ${e?.message ?? e}`));
+        console.log(`[distro] Sent identity to ${destHash.slice(0,12)}...`);
+    },
 
     /** Handle incoming distro identity transfer (FIELD_CUSTOM_TYPE "rfed.distro.transfer"). */
     _handleDistroIdentityTransfer(lxmfMsg, srcHash, privateKeyHex) {
@@ -9727,7 +9849,7 @@ const RnsClient = {
             // came in while it was not open leaves it in its place (James,
             // 2026-11-03: "the Channel chat to be open and a message be sent or
             // received").
-            if (this.channelOnScreen() === ch.channelName) ChannelStore.touch(ch.channelName);
+            if (this.channelOnScreen(ch.channelName)) ChannelStore.touch(ch.channelName);
 
             this._onMsg.forEach(fn => fn({kind: "channel-receive"}, ch.channelName));
             console.log(`[retichat] 📡 Channel message on #${ch.channelName}: "${content.slice(0,60)}" from ${srcHashHex.slice(0,12)}`);
@@ -10995,6 +11117,9 @@ const RnsClient = {
 // that distro. Once now too (DistroManager.onChange runs it at once), for
 // what was left owed to a distro given up before this page
 // (_dropMembershipOwedToOtherDistros).
+// These are the session's work: in a tab that is a window onto the session
+// in the shared worker, the worker does them, and SessionViewBridge makes
+// them nothing in the tab (LXMF_BEHAVIOUR.md §11.1).
 DistroManager.onChange(() => RnsClient._dropMembershipOwedToOtherDistros());
 // GROUPS-DISTRO-DESIGN.md §6.5, §9.1: what is held for a distro given up or
 // replaced goes, and so do the known siblings of a distro no group here uses.
@@ -11007,6 +11132,490 @@ DistroManager.onChange(() => RnsClient._onDistroChangedForGroups());
 // then (_runBackupInStep).
 ChannelStore.onChange(() => RnsClient._backupInStep("this device's channels changed"));
 DistroManager.onChange(() => RnsClient._backupInStep("this device's Distro changed"));
+
+// =========================================================================
+//  THE SESSION AND ITS TABS (LXMF_BEHAVIOUR.md §11.1)
+// =========================================================================
+
+/** What the session does once its identity is loaded, before it connects:
+ *  where the session runs (App.start in a tab that runs it, SessionWorker
+ *  in the site's shared worker). */
+function sessionStartsWork() {
+    GroupStore.migrateOwnMemberHash();
+    // DISPLAY_NAMES.md §4.2 per posting identity: what this client
+    // included in its channel posts before 2026-10-03 was this device's.
+    ChannelPostNamesStore.adoptLegacy(ownLxmfDestinationHash());
+    // Once, now that the groups hold this device's delivery hash: the
+    // members of groups already held pass the privacy filter, as on the
+    // phones (ContactStore.allowHeldGroupMembers), but this device's own
+    // hashes and its distro's address, which are never a contact.
+    ContactStore.allowHeldGroupMembers(GroupStore.getAll(),
+        [ownLxmfDestinationHash(), IdMgr.hash, DistroManager.lxmfDeliveryHash].filter(Boolean));
+}
+
+/** The stores, by name: a store call a tab makes that writes runs in the
+ *  session's worker as the same call (SessionViewBridge, SessionWorker.run). */
+const SESSION_STORES = {
+    OwnNames, NameLedgerStore, ChannelPostNamesStore, ChannelSenderNamesStore, ChannelMembershipStore,
+    DistroOutboxStore, KnownSiblingsStore, HeldGroupArrivalsStore, FilteredInvitesStore, DistroLeftStore,
+    ContactStore, MsgStore, DistroSeen, PeerRatchets, GroupStore, PrivacyFilter, GroupMsgStore, ChannelStore, ChannelMsgStore,
+};
+
+/** The session's events, by the name they reach the tabs under: the
+ *  RnsClient listener list each is said to, in the worker and in a tab. */
+const SESSION_EVENTS = { msg: "_onMsg", status: "_onStatus", tick: "_onTick", sendProgress: "_onSendProgress", attachmentState: "_onAttachmentState" };
+
+// An argument a tab can be sent: an Error as its message.
+const forTabs = (value) => (value instanceof Error ? { message: value.message } : value);
+
+/**
+ * The session, in the site's shared worker (session_worker.js runs this
+ * file there; LXMF_BEHAVIOUR.md §11.1). It takes every tab's port, starts
+ * the session from storage once an identity is stored, does what the tabs
+ * ask, runs again the store calls they made, and tells them what changes:
+ * the storage, the state they draw from, the session's events, and what
+ * only a tab can show. A send or a stamp goes on whichever tab asked for it
+ * closes, while another is open.
+ */
+const SessionWorker = {
+    host: null,
+    started: false,
+    tabState: null, // what a tab of today's client would show of the identity's lock (ActiveTab._show), or null
+    _starting: null,
+    _onScreen: new Map(), // tab -> the channel open on its screen, or null
+
+    start() {
+        // The session, for DevTools (chrome://inspect/#workers), as a tab
+        // has RetichatTest.
+        globalThis.RetichatSession = { client: RnsClient, worker: this, storage: localStorage, distro: DistroManager };
+        const host = this.host = new SessionHost({
+            version: SESSION_VERSION,
+            storage: localStorage,
+            state: () => this.state(),
+            call: (path, args) => this.call(path, args),
+            run: (path, args) => this.run(path, args),
+            onPage: (event, tab) => this.page(event, tab),
+            onTabs: (count, gone) => { if (gone) this._onScreen.delete(gone); },
+            log: (level, line) => console[level]?.(`[session] ${line}`),
+        });
+        for (const [name, list] of Object.entries(SESSION_EVENTS)) RnsClient[list].push((...args) => host.event(name, args.map(forTabs)));
+        // The page tests' harness: what it records here reaches the tabs'
+        // (window.Harness there), once per call, not again for the calls it
+        // makes itself.
+        let saying = 0;
+        for (const method of ["recordInbound", "event", "error", "markReady"]) {
+            const fn = Harness[method];
+            Harness[method] = function (...args) {
+                saying++;
+                try {
+                    return fn.apply(this, args);
+                } finally {
+                    saying--;
+                    if (saying === 0) host.send({ event: "harness", args: [method, args.map(forTabs)] });
+                }
+            };
+        }
+        // What only a tab can show: its dialogs.
+        for (const name of ["_showDistroImportPrompt", "_showDistroImportError"]) RnsClient[name] = (...args) => host.ui(name, args);
+        RnsClient.channelOnScreen = (name) => [...this._onScreen.values()].includes(name);
+        // One session for the identity, also with a tab of an older client
+        // (lib/tab_lock.js): this session holds the identity's lock as a tab
+        // of today's client does, so the two never run the identity at once
+        // (each registration would knock the other's out). What such a tab
+        // shows of it (ActiveTab._show), its tabs show, and their "Use here"
+        // asks it here (Session.useHere).
+        ActiveTab._show = (kind) => { this.tabState = kind; host.stateChanged(); };
+        ActiveTab._hide = () => { if (this.tabState === null) return; this.tabState = null; host.stateChanged(); };
+        // Another version: this session stops, writes all it had, lets the
+        // lock go, and its tabs reload (sessionLock).
+        sessionStepDown = async (served) => {
+            console.log(`[session] The site now serves version ${served}: this session (${SESSION_VERSION}) stops, and its tabs reload`);
+            host.send({ reload: { reason: "version", version: served } });
+            try { await RnsClient.disconnect(); } catch (e) {}
+            await localStorage.flushed();
+            // The identity's lock before the session's: the newer session,
+            // which waits for the session's, then finds it free.
+            ActiveTab._lock?.release();
+            Session.lock.release();
+            self.close();
+        };
+        takePorts((port) => host.connect(port));
+        console.log(`[session] The session runs in the site's shared worker (version ${SESSION_VERSION})`);
+        this.startSession().catch((e) => console.error("[session] The session could not start:", e));
+    },
+
+    /** The session, from storage, once an identity is stored. Until then
+     *  the tabs show the welcome screen, which makes one and asks again
+     *  (Session.start). Unfinished sends carry on as it starts
+     *  (_dispatchQueued). */
+    startSession() {
+        if (this.started) return this._lockAgain();
+        this._starting ??= (async () => {
+            if (!(await IdMgr.load())) return;
+            if (IdMgr.loadError || DistroManager.loadError) {
+                console.error(`[session] A stored key does not open, so the session does not start: ${IdMgr.loadError ?? DistroManager.loadError}`);
+                return;
+            }
+            this.started = true;
+            sessionStartsWork();
+            this.host.stateChanged();
+            await ActiveTab.start(() => RnsClient.connect());
+        })().finally(() => { this._starting = null; });
+        return this._starting;
+    },
+
+    /** A tab opened (Session.start) while the session does not hold the
+     *  identity's lock (another tab took it, or held it): as a tab of
+     *  today's client does when it opens, it takes the lock if it is free
+     *  now, else says another tab is active. */
+    async _lockAgain() {
+        const lock = ActiveTab._lock;
+        if (!lock || lock.held || lock.waiting) return;
+        if (await lock.tryAcquire()) await ActiveTab._activate();
+        else ActiveTab._show("blocked");
+    },
+
+    /** What the tabs keep of the session's state, to draw from at once
+     *  (SessionViewBridge.apply). */
+    state() {
+        const iface = RnsClient._iface;
+        return {
+            started: this.started,
+            tabState: this.tabState ?? null,
+            tabHeld: ActiveTab.held,
+            status: RnsClient._status,
+            connType: RnsClient._connType,
+            exchangeBlocked: RnsClient.exchangeBlocked,
+            exchangeStopped: RnsClient.exchangeStopped,
+            rfedNotice: RnsClient.rfedNotice,
+            cfg: RnsClient._cfg ?? null,
+            lxmf: RnsClient._lxmf ? { addressHex: RnsClient._lxmf.addressHex } : null,
+            endpoint: Boolean(RnsClient._endpoint),
+            iface: iface ? { interfaceId: iface.interfaceId ?? null, isRegistered: Boolean(iface.isRegistered), isUp: Boolean(iface.isUp), isDown: Boolean(iface.isDown) } : null,
+            stamping: [...RnsClient._stampingNow.entries()],
+            stampingSends: [...RnsClient._stampingSends.entries()].map(([id, s]) => [id, s.contactHash]),
+            transfers: RnsClient._sendTransfers.progressAll(),
+            pulls: [...RnsClient._rfedPullState.entries()].map(([hash, p]) => [hash, { inFlight: p?.inFlight === true, morePending: p?.morePending === true }]),
+            rfedLinks: [...RnsClient._rfedLinkState.entries()],
+            rfedPending: [...RnsClient._rfedPending.keys()],
+            backup: RnsClient.backupState(),
+        };
+    },
+
+    /** A tab's call: the session method it names, on the session's own data. */
+    call(path, args) {
+        switch (path) {
+            case "Session.start": return this.startSession();
+            case "Session.reset": return this.reset();
+            case "Session.useHere": return ActiveTab.useHere();
+            case "DistroManager.generate":
+            case "DistroManager.importHex":
+            case "DistroManager.importUri":
+            case "DistroManager.forget":
+                return DistroManager[path.slice("DistroManager.".length)](...args);
+            case "RnsClient.sendMessage":
+            case "RnsClient.sendReaction": {
+                // The session's own row of the contact, not the tab's copy of it.
+                const [contact, ...rest] = args;
+                return RnsClient[path.slice("RnsClient.".length)](ContactStore.get(contact?.destHash) ?? contact, ...rest);
+            }
+            case "RnsClient.createGroup": {
+                // Its invites go on here, and say themselves how they went.
+                const { group, sending } = RnsClient.createGroup(...args);
+                sending?.catch?.((e) => console.warn("Group invite send failed:", e.message));
+                return { group };
+            }
+        }
+        const [owner, name] = path.split(".");
+        if (owner !== "RnsClient" || typeof RnsClient[name] !== "function") throw new Error(`the session has no ${path}`);
+        return RnsClient[name](...args);
+    },
+
+    /** A store call a tab made that wrote: the same call, on the session's
+     *  own data, whose changes go back to every tab. */
+    run(path, args) {
+        const [name, method] = path.split(".");
+        const store = SESSION_STORES[name];
+        if (typeof store?.[method] !== "function") throw new Error(`no store call ${path}`);
+        store[method](...args);
+    },
+
+    /** A tab's page events: the channel on its screen, or the page back
+     *  (visible, online, restored), as a page that runs the session hears
+     *  them itself (RnsClient._hookPageLifecycle). */
+    page(event, tab) {
+        if (event && typeof event === "object") {
+            if ("channelOnScreen" in event) this._onScreen.set(tab, event.channelOnScreen);
+            return;
+        }
+        if (this.started && (event === "visible" || event === "online" || event === "pageshow")) RnsClient._onPageResume(event);
+    },
+
+    /** Reset all (App._resetAll): the session stops, everything it kept is
+     *  cleared, every tab reloads, and this worker ends, so that the next
+     *  tab starts afresh. */
+    async reset() {
+        console.log("[session] Reset all: the session stops, its storage is cleared, and every tab reloads");
+        try { await RnsClient.disconnect(); } catch (e) {}
+        IdMgr.forget();
+        localStorage.clear();
+        await localStorage.flushed();
+        this.host.send({ reload: { reason: "reset" } });
+        ActiveTab._lock?.release();
+        Session.lock.release();
+        // After this call's answer has gone (the next task).
+        setTimeout(() => self.close(), 0);
+    },
+};
+
+/**
+ * A tab that is a window onto the session in the site's shared worker
+ * (LXMF_BEHAVIOUR.md §11.1). What the session does, it asks of the worker;
+ * what the session holds that the page reads as it draws, the worker keeps
+ * current here (apply); and the session's events reach the page's
+ * listeners as before. The stores read this tab's copy of the storage. A
+ * store call that writes runs here at once, for the page, and in the worker
+ * on the session's own data, whose changes come back here.
+ */
+const SessionViewBridge = {
+    // What the session does, asked of the worker: each gives a promise.
+    CALLS: ["reconnect", "sendMessage", "sendReaction", "sendGroupMessage", "sendGroupReaction", "sendGroupAccept", "sendGroupLeave",
+        "sendChannelMessage", "createGroup", "joinChannel", "leaveChannel", "openChannel", "openGroupConversation", "pullChannel",
+        "allowStamp", "stampAskedAbove", "stopStampsFor", "dismissRfedNotice", "sendDistroIdentity", "stampEstimate",
+        "_backupSettingsChanged", "_decideHeldGroupChanges", "_forgetAtNode", "_forgetEverywhere", "_forgetHeldGroupArrivals",
+        "_registerDistro", "_unregisterDistro", "_rememberLxmfKey", "_replayHeldGroupArrivals", "_requestGroupPeer", "_requestPath",
+        "_syncGroupAction", "_announce", "_pullDistroMessages", "_fetchPropagatedMessages"],
+    _originals: new Map(), // store -> its methods before they were wrapped
+    _screen: undefined,
+    _reloading: false,
+    _drawing: false,
+    _tabShown: null,
+
+    install() {
+        const view = Session.view;
+        for (const name of this.CALLS) RnsClient[name] = (...args) => view.call(`RnsClient.${name}`, args);
+        // connect() asks the worker to start its session, if it has not; the
+        // tab keeps no connection of its own.
+        RnsClient.connect = () => view.call("Session.start");
+        RnsClient.disconnect = () => Promise.resolve();
+        // The identity's lock is the session's (SessionWorker.start): its
+        // pop-up is drawn here as the session says (apply), and "Use here"
+        // asks the session to take it.
+        ActiveTab.useHere = () => view.call("Session.useHere").catch((e) => console.warn(`[session] Use here: ${e.message}`));
+        Object.defineProperty(ActiveTab, "held", { configurable: true, get: () => view.state?.tabHeld === true });
+        // What the stores' change hooks run (above RnsClient's end) is the
+        // session's work, which the worker does; here, nothing.
+        for (const name of ["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_backupInStep"]) RnsClient[name] = () => {};
+        // The setting: kept here at once, for its field, and in the session.
+        const setMax = RnsClient.setMaxStampCost;
+        RnsClient.setMaxStampCost = (value) => {
+            const kept = localStorage.quietly(() => setMax.call(RnsClient, value));
+            view.call("RnsClient.setMaxStampCost", [value]).catch((e) => console.warn(`[session] setMaxStampCost: ${e.message}`));
+            return kept;
+        };
+        // The Distro identity is made, adopted or forgotten in the session.
+        // Adopting or forgetting is done here too at once, for the page; one
+        // made there is read here once it is.
+        for (const name of ["importHex", "importUri", "forget", "generate"]) {
+            const here = DistroManager[name];
+            DistroManager[name] = async (...args) => {
+                if (name !== "generate") await localStorage.quietly(() => here.apply(DistroManager, args));
+                const result = await view.call(`DistroManager.${name}`, args);
+                if (name === "generate") {
+                    await DistroManager.init();
+                    DistroManager._notify();
+                }
+                return result;
+            };
+        }
+        this._wrapStores(view);
+        this.apply(view.state);
+        view.on("state", (state) => this.apply(state));
+        view.on("event", ({ name, args }) => this._event(name, args));
+        view.on("ui", ({ name, args }) => RnsClient[name]?.(...args));
+        view.on("kv", (changes) => this._changed(changes));
+        view.on("reload", (why) => {
+            console.log(`[session] Reloading: ${why?.reason === "version" ? `the session now runs version ${why.version}` : why?.reason ?? "asked"}`);
+            location.reload();
+        });
+        // The page's own events, for the session, which has no page.
+        window.addEventListener("online", () => view.page("online"));
+        window.addEventListener("pageshow", (event) => { if (event?.persisted) view.page("pageshow"); });
+        document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") view.page("visible"); });
+        window.addEventListener("pagehide", () => view.bye());
+        // The channel open on this tab's screen, for the session
+        // (RnsClient.channelOnScreen there).
+        for (const name of ["render", "openChat"]) {
+            const fn = App[name];
+            App[name] = function (...args) {
+                const result = fn.apply(this, args);
+                SessionViewBridge._noteScreen();
+                return result;
+            };
+        }
+        releaseLoadWrites();
+        console.log(`[session] This tab is a window onto the session in the site's shared worker (version ${SESSION_VERSION})`);
+    },
+
+    /** The session's state, kept current by the worker: onto this tab's
+     *  RnsClient, which the page reads as it draws. */
+    apply(state) {
+        if (!state) return;
+        const tabState = state.tabState ?? null;
+        if (tabState !== this._tabShown) {
+            this._tabShown = tabState;
+            if (tabState) ActiveTab._show(tabState);
+            else ActiveTab._hide();
+        }
+        RnsClient._status = state.status ?? "offline";
+        RnsClient._connType = state.connType ?? "none";
+        RnsClient.exchangeBlocked = state.exchangeBlocked ?? null;
+        RnsClient.exchangeStopped = state.exchangeStopped ?? null;
+        RnsClient.rfedNotice = state.rfedNotice ?? null;
+        RnsClient._cfg = state.cfg ?? null;
+        RnsClient._lxmf = state.lxmf ?? null; // ownHash reads its addressHex
+        // Whether there is one is read here (App._requestPathForContact);
+        // what it holds is the session's: PeerRatchets.rowAdded asks it of
+        // nothing here, and runs again in the session, where it is.
+        RnsClient._endpoint = state.endpoint ? { known: () => null } : null;
+        RnsClient._iface = state.iface ?? null;
+        RnsClient._stampingNow = new Map(state.stamping ?? []);
+        RnsClient._stampingSends = new Map((state.stampingSends ?? []).map(([id, contactHash]) => [id, { contactHash }]));
+        RnsClient._rfedPullState = new Map(state.pulls ?? []);
+        RnsClient._rfedLinkState = new Map(state.rfedLinks ?? []);
+        RnsClient._rfedPending = new Map((state.rfedPending ?? []).map((key) => [key, true]));
+        const transfers = new Map(state.transfers ?? []);
+        RnsClient._sendTransfers = { progressOf: (msgId) => transfers.get(msgId) ?? null };
+        const backup = state.backup ?? null;
+        RnsClient.backupState = () => backup;
+    },
+
+    /** One of the session's events, said to this tab's listeners. */
+    _event(name, args) {
+        if (name === "harness") {
+            const [method, harnessArgs] = args;
+            Harness[method]?.(...harnessArgs);
+            return;
+        }
+        const list = SESSION_EVENTS[name];
+        if (list) for (const fn of [...RnsClient[list]]) fn(...args);
+    },
+
+    /** The worker's storage changes, in this tab's copy: the stores that
+     *  keep what they read read it again; the message stores read the
+     *  storage each time, so a message alone needs nothing. */
+    _changed(changes) {
+        // Messages the session stored that this tab has not drawn (one sent
+        // from another tab, say): drawn as a new message's event draws them,
+        // once for the changes of a turn.
+        if (!this._drawing && changes.some(([key]) => /^retichat_(msg|gmsg|cmsg)_/.test(key))) {
+            this._drawing = true;
+            queueMicrotask(() => {
+                this._drawing = false;
+                this._drawStoredMessages();
+            });
+        }
+        if (!changes.some(([key]) => !/^retichat_(msg|gmsg|cmsg)_/.test(key))) return;
+        if (this._reloading) return;
+        this._reloading = true;
+        queueMicrotask(() => {
+            this._reloading = false;
+            this._reloadStores();
+        });
+    },
+
+    /** As RnsClient.onMessage's handler (App.start) draws a new message:
+     *  the rows not on screen yet, the statuses, the sidebar. */
+    _drawStoredMessages() {
+        if (App.state?.view !== "main") return;
+        App._checkDayTurn();
+        const appended = App._syncOpenChatMessages();
+        App._syncOpenChatStatuses();
+        App._refreshSidebar();
+        if (appended) requestAnimationFrame(() => App._scrollChatBottom());
+    },
+
+    _reloadStores() {
+        const release = localStorage.quiet();
+        try {
+            const init = (store) => (this._originals.get(store)?.init ?? store.init).call(store);
+            ContactStore._contacts.clear(); init(ContactStore);
+            GroupStore._groups.clear(); GroupStore._closed.clear(); GroupStore._held.length = 0; GroupStore._statuses.clear(); init(GroupStore);
+            ChannelStore._channels.clear(); init(ChannelStore);
+            init(PrivacyFilter);
+            init(OwnNames);
+            DistroSeen._order = []; DistroSeen._keys = new Set(); init(DistroSeen);
+            PeerRatchets._entries.clear(); PeerRatchets._unreadable = {}; PeerRatchets._frozen = false; init(PeerRatchets);
+            // The lib stores read their storage as they are made.
+            Object.assign(NameLedgerStore, new NameLedger(nameStorage));
+            Object.assign(ChannelPostNamesStore, new ChannelPostNames(nameStorage));
+            Object.assign(ChannelSenderNamesStore, new ChannelSenderNames(nameStorage));
+            Object.assign(ChannelMembershipStore, new ChannelMembership(nameStorage));
+            Object.assign(DistroOutboxStore, new DistroOutbox(nameStorage));
+            Object.assign(KnownSiblingsStore, new KnownSiblings(groupDistroStorage, { onRefused: groupDistroRefused }));
+            Object.assign(HeldGroupArrivalsStore, new HeldGroupArrivals(groupDistroStorage, { onRefused: groupDistroRefused }));
+            Object.assign(FilteredInvitesStore, new FilteredInvites(groupDistroStorage, { onRefused: groupDistroRefused }));
+            Object.assign(DistroLeftStore, new DistroLeftGroups(groupDistroStorage, { onRefused: groupDistroRefused }));
+        } finally {
+            release();
+        }
+        ContactStore._notify?.();
+        GroupStore._notify?.();
+        ChannelStore._notify?.();
+    },
+
+    /** Each store method that writes runs here at once, for the page, and
+     *  in the worker as the same call, on the session's own data: never as
+     *  raw writes, which could put this tab's older copy over the session's
+     *  newer one. A method a store method calls is not sent again. */
+    _wrapStores(view) {
+        let depth = 0;
+        const skip = new Set(["constructor", "init", "onChange", "_notify"]);
+        for (const [storeName, store] of Object.entries(SESSION_STORES)) {
+            const originals = {};
+            const proto = Object.getPrototypeOf(store);
+            const names = new Set(Object.keys(store));
+            if (proto && proto !== Object.prototype) for (const n of Object.getOwnPropertyNames(proto)) names.add(n);
+            for (const method of names) {
+                if (skip.has(method)) continue;
+                const desc = Object.getOwnPropertyDescriptor(store, method) ?? Object.getOwnPropertyDescriptor(proto, method);
+                if (!desc || typeof desc.value !== "function") continue;
+                const fn = desc.value;
+                originals[method] = fn;
+                store[method] = function (...args) {
+                    if (depth > 0) return fn.apply(this, args);
+                    depth++;
+                    const before = localStorage.writes;
+                    let result;
+                    try {
+                        result = localStorage.quietly(() => fn.apply(this, args));
+                    } finally {
+                        depth--;
+                    }
+                    if (localStorage.writes !== before) {
+                        try {
+                            view.run(`${storeName}.${method}`, args);
+                        } catch (e) {
+                            console.error(`[session] ${storeName}.${method} could not go to the session: ${e.message}`);
+                        }
+                    }
+                    return result;
+                };
+            }
+            originals.init = store.init;
+            this._originals.set(store, originals);
+        }
+    },
+
+    /** The channel open on this tab's screen, for the session, when it changes. */
+    _noteScreen() {
+        const active = App.state.activeHash;
+        const on = active && ChannelStore.get(active) ? active : null;
+        if (on === this._screen) return;
+        this._screen = on;
+        Session.view.page({ channelOnScreen: on });
+    },
+};
 
 // =========================================================================
 //  UI HELPERS
@@ -11243,7 +11852,8 @@ const ActiveTab = {
 //  APP STATE
 // =========================================================================
 const App = {
-    root: document.getElementById("app"),
+    // No page in the session's shared worker, which loads this file too.
+    root: typeof document !== "undefined" ? document.getElementById("app") : null,
     state: {
         view: "onboarding",     // "onboarding" | "main"
         activeHash: null,        // destHash of open chat
@@ -11264,7 +11874,7 @@ const App = {
         groupInfoId: null,
         showChannelInfo: false,
         channelInfoName: null,
-        isWide: window.innerWidth >= 800,
+        isWide: typeof window !== "undefined" && window.innerWidth >= 800,
     },
     _pathRequestedThisSession: new Set(),
     _savedFocus: null,  // { activeHash, cursorPos, value } for focus restoration
@@ -11301,22 +11911,19 @@ const App = {
             return;
         }
         if (!loaded) { this.state.view = "onboarding"; this.render(); return; }
-        GroupStore.migrateOwnMemberHash();
-        // DISPLAY_NAMES.md §4.2 per posting identity: what this client
-        // included in its channel posts before 2026-10-03 was this device's.
-        ChannelPostNamesStore.adoptLegacy(ownLxmfDestinationHash());
-        // Once, now that the groups hold this device's delivery hash: the
-        // members of groups already held pass the privacy filter, as on the
-        // phones (ContactStore.allowHeldGroupMembers), but this device's own
-        // hashes and its distro's address, which are never a contact.
-        ContactStore.allowHeldGroupMembers(GroupStore.getAll(),
-            [ownLxmfDestinationHash(), IdMgr.hash, DistroManager.lxmfDeliveryHash].filter(Boolean));
+        // What the session does once its identity is loaded (in the shared
+        // worker, SessionWorker does it there: LXMF_BEHAVIOUR.md §11.1).
+        if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
         this.render();
         this._wire();
         this._listenResize();
         this._listenDayTurn();
-        await ActiveTab.start(() => RnsClient.connect());
+        // In a tab that is a window onto the worker, connect() asks the worker
+        // to start its session, if it has not (SessionViewBridge): the worker
+        // registers with the exchange, under the session's lock.
+        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
     },
 
     _listenResize() {
@@ -11504,7 +12111,7 @@ const App = {
                 // (RnsClient._rfedOldVersion). Shown until dismissed.
                 banner.appendChild(document.createTextNode(`${RnsClient.rfedNotice} `));
                 banner.appendChild(h("button", { className: "conn-banner-action",
-                    onClick: () => { RnsClient.rfedNotice = null; this._applyStatusDot(); } }, "Dismiss"));
+                    onClick: () => { RnsClient.rfedNotice = null; RnsClient.dismissRfedNotice(); this._applyStatusDot(); } }, "Dismiss"));
             }
         }
     },
@@ -12468,12 +13075,18 @@ const App = {
             else {
                 // The max stamp setting: asked about first, as a message is.
                 const contact = ContactStore.get(conv);
-                const above = RnsClient.stampAskedAbove?.(conv);
-                const go = above ? this._askAboveMaxStamp(contact, above) : Promise.resolve(true);
-                go.then((yes) => {
-                    if (!yes) throw new Error(`${ContactStore.name(conv)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}`);
-                    return RnsClient.sendReaction(contact, record, emoji);
-                }).catch(fail);
+                const decide = (above) => {
+                    const go = above ? this._askAboveMaxStamp(contact, above) : Promise.resolve(true);
+                    go.then((yes) => {
+                        if (!yes) throw new Error(`${ContactStore.name(conv)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}`);
+                        return RnsClient.sendReaction(contact, record, emoji);
+                    }).catch(fail);
+                };
+                // The session knows the cost asked: at once where it runs
+                // here, a call to the shared worker from a tab (§11.1).
+                const asked = RnsClient.stampAskedAbove?.(conv);
+                if (typeof asked?.then === "function") asked.then(decide, fail);
+                else decide(asked);
             }
         } catch (error) {
             fail(error);
@@ -13019,18 +13632,24 @@ const App = {
             // The max stamp setting: a contact who asks for a stamp above it
             // is asked about first; declined, nothing is sent and the draft
             // stays.
-            const above = RnsClient.stampAskedAbove?.(c.destHash);
-            if (above) {
-                this._askAboveMaxStamp(c, above).then((yes) => {
-                    if (!yes) {
-                        this._composerNotice(`Not sent: ${ContactStore.name(c.destHash)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}.`);
-                        return;
-                    }
-                    try { sendNow(); } catch (e) { alert("Send failed: " + e.message); }
-                });
-                return;
-            }
-            sendNow();
+            const decide = (above) => {
+                if (above) {
+                    this._askAboveMaxStamp(c, above).then((yes) => {
+                        if (!yes) {
+                            this._composerNotice(`Not sent: ${ContactStore.name(c.destHash)} asks for a stamp of cost ${above.cost}, above your max stamp of ${above.max}.`);
+                            return;
+                        }
+                        try { sendNow(); } catch (e) { alert("Send failed: " + e.message); }
+                    });
+                    return;
+                }
+                sendNow();
+            };
+            // The session knows the cost asked: at once where it runs here,
+            // a call to the shared worker from a tab (LXMF_BEHAVIOUR.md §11.1).
+            const asked = RnsClient.stampAskedAbove?.(c.destHash);
+            if (typeof asked?.then === "function") asked.then(decide, (e) => alert("Send failed: " + e.message));
+            else decide(asked);
         } catch(e) { alert("Send failed: " + e.message); }
     },
 
@@ -13309,10 +13928,12 @@ const App = {
     },
 
     async _enterApp() {
+        if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
         this.render();
         this._wire();
-        await ActiveTab.start(() => RnsClient.connect());
+        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
     },
 
     // ===== MODALS =====
@@ -13835,8 +14456,22 @@ const App = {
 
     _resetAll() {
         if (confirm("Delete your identity and ALL messages? This cannot be undone.")) {
-            // The attachment bytes (IndexedDB) go with the messages.
-            const done = () => { IdMgr.forget(); localStorage.clear(); location.reload(); };
+            // The attachment bytes (IndexedDB) go with the messages. All of
+            // the client's storage goes: the session's, and the page's own
+            // localStorage, or the next start would move the profile back from
+            // it (LXMF_BEHAVIOUR.md §11.1). A session in the shared worker is
+            // stopped too, its storage cleared there, and every tab reloads.
+            const done = async () => {
+                try { globalThis.localStorage?.clear(); } catch (e) {}
+                if (!SESSION_HERE) {
+                    await Session.view.call("Session.reset").catch((e) => console.warn(`[session] reset: ${e.message}`));
+                } else {
+                    IdMgr.forget();
+                    localStorage.clear();
+                    await localStorage.flushed?.();
+                }
+                location.reload();
+            };
             // RFed.md §3.6, §7.3: each of its nodes, home and the backup, is
             // told to forget this device before its identity goes (the
             // plan's §3.6, §7). Their answers, or failures, are the event the
@@ -13906,31 +14541,10 @@ const App = {
             return;
         }
 
-        // Build the payload: private key as hex (already encrypted by LXMF layer)
-        const privateKeyHex = DistroManager.exportHex();
-
-        // Deliberately signed as this DEVICE, not as the distro: the recipient
-        // is being handed the distro key and can only judge the offer by which
-        // of their known contacts sent it. Signing as the distro would have the
-        // key vouch for itself. RFed SPEC §17.9: upstream's custom-field pair,
-        // never 0x0D (FIELD_EVENT). One packet, as before (LXMF encrypts the
-        // whole message).
-        const fields = new Map([[Field.CUSTOM_TYPE, DISTRO_TRANSFER_TYPE], [Field.CUSTOM_DATA, privateKeyHex]]);
+        // Built and sent by the session (RnsClient.sendDistroIdentity).
         try {
-            await RnsClient._rememberLxmfKey(fromHex(contact.publicKey));
-            const message = await packMessage({
-                source: IdMgr.id,
-                destinationHash: fromHex(destHash),
-                sourceHash: fromHex(RnsClient.ownHash),
-                timestamp: Date.now() / 1000,
-                title: "Distro Identity",
-                content: "Import this distro identity to receive messages on all your devices.",
-                fields,
-            });
-            const outgoing = RnsClient._lxmf.send(message, { method: "opportunistic" });
-            outgoing.once("failed", (e) => console.warn(`[distro] The identity sent to ${destHash.slice(0,12)} was not delivered: ${e?.message ?? e}`));
+            await RnsClient.sendDistroIdentity(destHash);
             alert("Distro identity sent! The recipient will be prompted to import it.");
-            console.log(`[distro] Sent identity to ${destHash.slice(0,12)}...`);
         } catch(e) {
             alert("Failed to send: " + e.message);
             console.error("[distro] Send failed:", e);
@@ -14159,9 +14773,7 @@ const App = {
         MsgStore.remove(hash);
         // LXMF_BEHAVIOUR.md §8.4: a message to them whose stamp is still
         // being made is not sent.
-        for (const { contactHash, outgoing } of [...RnsClient._stampingSends.values()]) {
-            if (contactHash === hash) outgoing.cancel("its conversation was deleted");
-        }
+        RnsClient.stopStampsFor?.(hash, "its conversation was deleted");
         // A contact goes with its conversation, allowlisting and all. A
         // conversation with someone who is not a contact keeps their hidden
         // row (the key and names a group they are in or a channel they post
@@ -14366,10 +14978,16 @@ const App = {
             if (selected.length === 0) { alert("Select at least one member."); return; }
             // As D on a device that holds D (GROUPS-DISTRO-DESIGN.md §8.5),
             // its members allowed and its invites sent (RnsClient.createGroup).
-            const { group, sending } = RnsClient.createGroup(name, selected);
-            sending.catch(e => console.warn("Group invite send failed:", e.message));
-            this.state.showNewConversation = false;
-            this.openChat(group.groupId);
+            // Made by the session (in the shared worker, a call:
+            // LXMF_BEHAVIOUR.md §11.1, which says itself how the invites went).
+            const opened = ({ group, sending }) => {
+                sending?.catch?.(e => console.warn("Group invite send failed:", e.message));
+                this.state.showNewConversation = false;
+                this.openChat(group.groupId);
+            };
+            const created = RnsClient.createGroup(name, selected);
+            if (typeof created?.then === "function") created.then(opened, (e) => alert("The group could not be made: " + e.message));
+            else opened(created);
         };
 
         top.appendChild(
@@ -14843,7 +15461,7 @@ const App = {
     _wire() {
         // The channel on screen (RnsClient.channelOnScreen): a post that
         // comes in while it is open moves it to the top of the chat list.
-        RnsClient.channelOnScreen = () => (this.state.activeHash && ChannelStore.get(this.state.activeHash) ? this.state.activeHash : null);
+        RnsClient.channelOnScreen = (name) => this.state.activeHash === name && Boolean(ChannelStore.get(name));
 
         // The announce interval came round: the date markers' day may have
         // turned with nothing else happening (an idle tab left open across
@@ -14999,11 +15617,20 @@ const App = {
     },
 };
 
-App.start();
+// The session's shared worker runs the session; a tab is a window onto it
+// (SessionViewBridge), or, where it runs the session itself, as before.
+if (IN_SESSION_WORKER) SessionWorker.start();
+else {
+    if (Session.mode === "view") SessionViewBridge.install();
+    App.start();
+}
 
 // =========================================================================
 //  E2E TEST HELPERS — run in browser console: RetichatTest.help()
 // =========================================================================
+// The session's shared worker ends this file here: what follows is the
+// page's (its test helpers).
+if (IN_SESSION_WORKER) await new Promise(() => {});
 window.RetichatTest = {
     // ---- Headless harness surface (see test-harnesses/distro-pipeline) ----
     // Everything below drives the real RnsClient; nothing touches the DOM.
