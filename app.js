@@ -461,10 +461,10 @@ const EXCHANGE_BLOCKED_NOTICE = "This exchange is blocked by the page's security
 const PFX = "retichat_";
 function sGet(k) { try { const r = localStorage.getItem(PFX+k); return r ? JSON.parse(r) : null; } catch(e) { return null; } }
 // How long a stamp takes, said plainly (the max stamp setting, James,
-// 2026-11-29): "under a second", "5 seconds", "3 minutes", "2 hours".
+// 2026-11-29): "under a second", "about 5 seconds", "about 3 minutes".
 function stampTime(seconds) {
     if (!(seconds >= 1)) return "under a second";
-    const whole = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+    const whole = (n, unit) => `about ${n} ${unit}${n === 1 ? "" : "s"}`;
     if (seconds < 90) return whole(Math.round(seconds), "second");
     if (seconds < 5400) return whole(Math.round(seconds / 60), "minute");
     if (seconds < 172800) return whole(Math.round(seconds / 3600), "hour");
@@ -4437,7 +4437,7 @@ const RnsClient = {
         if (p.tries >= p.expected) return { text: "Not sent yet: making the stamp the recipient asks for. It is taking longer than usual: a stamp is found by chance.", fraction: 1 };
         const elapsed = (Date.now() - p.startedAt) / 1000;
         const left = p.tries > 0 && elapsed > 0 ? (p.expected - p.tries) / (p.tries / elapsed) : null;
-        return { text: `Not sent yet: making the stamp the recipient asks for${left === null ? "" : `, about ${stampTime(left)} left`}.`, fraction: p.tries / p.expected };
+        return { text: `Not sent yet: making the stamp the recipient asks for${left === null ? "" : `, ${stampTime(left)} left`}.`, fraction: p.tries / p.expected };
     },
 
     onStampProgress(fn) { this._onStampProgress.push(fn); },
@@ -12931,7 +12931,7 @@ const App = {
     async _askAboveMaxStamp(contact, { cost, max }) {
         const seconds = await RnsClient.stampEstimate(cost).catch(() => null);
         const name = ContactStore.name(contact.destHash);
-        const time = seconds === null ? "" : ` Making it takes about ${stampTime(seconds)} on this device, on average, and the message waits until it is made.`;
+        const time = seconds === null ? "" : ` Making it takes ${stampTime(seconds)} on this device, on average, and the message waits until it is made.`;
         const yes = confirm(`${name} asks for a stamp of cost ${cost} with each message, above your max stamp of ${max} (Settings).${time}\n\nMake the stamp and send?`);
         if (yes) RnsClient.allowStamp(contact.destHash, cost);
         return yes;
@@ -13294,7 +13294,7 @@ const App = {
         let measured = false; // measured afresh as Settings opens, then kept
         const showEstimate = (cost) => {
             RnsClient.stampEstimate(cost, { fresh: !measured }).then((seconds) => {
-                estimate.textContent = `A stamp of cost ${cost} takes about ${stampTime(seconds)} on this device, on average. Each step up doubles it.`;
+                estimate.textContent = `A stamp of cost ${cost} takes ${stampTime(seconds)} on this device, on average. Each step up doubles it.`;
             }, () => { estimate.textContent = "The time a stamp takes here could not be measured."; });
         };
         body.appendChild(
@@ -14664,7 +14664,12 @@ const App = {
         const row = document.querySelector(`.msg-row[data-msg-id="${msgId}"]`);
         if (!row) return;
         // A send's bar goes once it is no longer sending, and a failed one
-        // says why when it knows.
+        // says why when it knows. A stamp's note and bar go once it no
+        // longer waits for its stamp (LXMF_BEHAVIOUR.md §8.4).
+        if (newStatus !== "queued") {
+            row.querySelector(".msg-stamp-note")?.remove();
+            row.querySelector(".msg-stamp-progress")?.remove();
+        }
         if (newStatus !== "sending") row.querySelector(".msg-progress")?.remove();
         if (newStatus === "failed" && record?.sendError && !row.querySelector(".msg-send-error")) {
             row.querySelector(".msg-meta")?.before(h("div", { className: "msg-attach-note msg-send-error" }, `Not sent: ${record.sendError}`));
