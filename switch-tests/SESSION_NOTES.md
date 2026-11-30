@@ -77,10 +77,10 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
   closed) starts its stamp again at the next open, and is sent
   (`_dispatchQueued`; the restart run). It goes as the same message: the
   signer, name, time and ticket it was first packed with, so its hash is the
-  one recorded then. The Distro's sent copy, owed when it was first handed on,
-  names that hash and is not owed again. Until this was fixed it was packed
-  anew and its sent copy owed twice. An old guard (distro_sent_sync) caught
-  it.
+  one recorded then (the restart run checks the peer gets that hash).
+  - Its Distro sent copy is owed once. A direct send owes it after the stamp, as always, so one cut off in its stamp had owed none yet.
+  - A copy owed before the session stopped is marked (`sentCopyOwed`) and not owed again. A DM to a distro address owes its copy before its propagated copy's stamp.
+  - The tests in distro_sent_sync run the real methods for both cases.
 - With `extendedLifetime`, closing a tab, or reloading the only one, does not
   end the session in Chromium: the send goes on in the same worker.
 - A DM or Group post that was already out with no proof keeps today's
@@ -144,6 +144,14 @@ finding below.
   error), goes to every open tab. A prompt answered in one tab stays up in
   the others; importing again from another sets the same key and registers
   again. Not yet: each tab closing it when one answers.
+
+## For the deploy
+
+- deploy.sh's boot gate serves the policy with index.html and listens for
+  the page's `securitypolicyviolation` only. The worker's violations happen
+  in the worker, so the gate would not see them. The page tests catch them
+  with a report-only copy of the policy and `report-uri`; the gate could do
+  the same. Not changed here.
 
 ## Found on the way, outside this branch
 

@@ -4378,9 +4378,11 @@ const RnsClient = {
         // §11.1: a DM carried on after the session stopped in the middle of
         // its stamp (_dispatchQueued) goes as the same message it was first
         // handed on as: its signer, name, time and ticket, so its hash is the
-        // one recorded then, which the Distro's sent copy owed then names (it
-        // is not owed again). Its signer gone (a distro removed meanwhile),
-        // it is a new message from the current sender.
+        // one recorded then. Its Distro sent copy is owed once: after the
+        // stamp, as always, unless it was owed before the session stopped
+        // (sentCopyOwed: a DM to a distro address owes it before its
+        // propagated copy's stamp). Its signer gone (a distro removed
+        // meanwhile), it is a new message from the current sender.
         const resumed = outMsg.resumed === true && typeof outMsg.lxmfTimestamp === "number" && outMsg.lxmfTicket && outMsg.lxmfHash
             ? this._signerFor(outMsg.srcHash) : null;
         // Signed as whoever sends it now, which a record queued before
@@ -4468,11 +4470,14 @@ const RnsClient = {
         // now: the direct attempt packed M above, and a message with none
         // is packed here first as its propagated copy will be (_sentHashFor).
         const sender = this.sendingIdentity();
-        if (sender.isDistro && contact.destHash !== sender.hash && !resumed) {
-            this._sentHashFor(contact, outMsg).then((hash) => this._sendDistroSentCopy(contact.destHash, "", content, { hash })).catch(error => {
-                console.warn(`[distro] ⚠️ Sent-copy to the distro for ${contact.destHash.slice(0,8)} failed:`, error.message);
-                Harness.error("distro-sent-copy", error);
-            });
+        if (sender.isDistro && contact.destHash !== sender.hash && !(resumed && outMsg.sentCopyOwed)) {
+            this._sentHashFor(contact, outMsg)
+                .then((hash) => this._sendDistroSentCopy(contact.destHash, "", content, { hash }))
+                .then(() => MsgStore.update(contact.destHash, outMsg.id, { sentCopyOwed: true }))
+                .catch(error => {
+                    console.warn(`[distro] ⚠️ Sent-copy to the distro for ${contact.destHash.slice(0,8)} failed:`, error.message);
+                    Harness.error("distro-sent-copy", error);
+                });
         }
 
         // After the propagation delay with no direct proof, the copy goes to
