@@ -626,6 +626,8 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
     };
     const self = {
         _onMsg: [], _pendingTickets: new Map(), _pendingTimeouts: new Map(),
+        // The propagated copies still to go, by message (RnsClient._propagationCopies).
+        _propagationCopies: new Map(),
         _sendTransfers: new SendTransfers(), _onSendProgress: [],
         _cfg: { propagationNodeHash: "b".repeat(32) },
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),

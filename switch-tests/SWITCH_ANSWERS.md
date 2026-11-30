@@ -57,6 +57,31 @@ about the web client's behaviour stays.
   `doImport` are async and await `DistroManager`.
 - `PeerRatchets.encryptedTo` is gone.
 
+## After group C's findings (commit after 436e8bf)
+
+- `_identityFor(sourceHex)` (new, async): the identity the endpoint holds
+  for that address, else the contact row's key when it gives the address,
+  else null. `_recordOfRead` and `_decideHeldGroupChangesNow` use it, so a
+  Group member's key kept by `_rememberGroupMemberKeys` counts at once.
+- The accept and leave case of `_handleGroupMessage`: when a change of the
+  same member for the same group is held, `_decideHeldGroupChanges()` runs
+  first and this change is taken after it (`.then(take)`); the creator's
+  status answer goes from there. Otherwise as before.
+- `PrivacyFilter.lxmfFilter`: the look hands `acceptsSource` only
+  `{ groupId, groupAction }` (no GROUP_SENDER); `acceptsSource` logs a line
+  when it drops.
+- `_onDeliveryNotification`: a message that carries a reaction (0x40,
+  `readReaction`) is taken as a received message (`_recordOfRead`, then
+  `_takeLxmfMessage`, in `_messageChain`), not as a notification.
+- `_takeLxmfMessage`: a message with no content, no attachment and a ticket
+  field (any form; lib/lxmf hands over as a notification only its own) is
+  not stored, as before the switch ("delivery notification ... not one we
+  are waiting on — not stored"). **Decision:** no empty bubble for stock
+  LXMF's [expires, ticket]; a test that expects such a message filed changes.
+- `_handleChannelPacket`: a poster's key, kept on its row, is handed to the
+  endpoint (`_rememberLxmfKey`).
+- `_markGroupPeerReady(memberHash, { fresh = true } = {})`: as it was.
+
 ## Libraries
 
 - lib/lxmf `OutgoingMessage.cancel(why)`: stops a send not yet handed to the

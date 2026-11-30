@@ -49,6 +49,7 @@
  */
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 import * as msgpack from "./lib/reticulum/msgpack.js";
@@ -986,8 +987,18 @@ test("a distro sent copy reaching this device's own address is dropped before th
     assert.equal(r.ContactStore.get(F).messageName, "Fran");
 });
 
+/** The Retichat-field vectors: this repository's copy of LXMF-rust's
+ *  tests/retichat_field_vectors.json. The original is only compared with it,
+ *  byte for byte, when this tree has it; it is never read for its vectors. */
+const FIELD_VECTORS = new URL("./retichat_field_vectors.json", import.meta.url);
+const FIELD_VECTORS_ORIGINAL = new URL("../LXMF-rust/tests/retichat_field_vectors.json", import.meta.url);
+
+test("the Retichat-field vectors here are LXMF-rust's own: retichat_field_vectors.json is a byte-for-byte copy of LXMF-rust tests/retichat_field_vectors.json", { skip: existsSync(FIELD_VECTORS_ORIGINAL) ? false : "../LXMF-rust/tests/retichat_field_vectors.json is not in this tree: the copy is checked by its own bytes alone" }, () => {
+    assert.ok(readFileSync(FIELD_VECTORS).equals(readFileSync(FIELD_VECTORS_ORIGINAL)), "the copy is stale: copy LXMF-rust tests/retichat_field_vectors.json again");
+});
+
 test("the privacy filter's look into a stranger's fields (lib/lxmf peekFields, as lxmfFilter reads it) reads the group id and action as the full parse does: every Retichat-field vector", async () => {
-    const fieldVectors = JSON.parse(await readFile(new URL("../LXMF-rust/tests/retichat_field_vectors.json", import.meta.url), "utf8"));
+    const fieldVectors = JSON.parse(await readFile(FIELD_VECTORS, "utf8"));
     // [timestamp, title, content, fields], the fields as the vector's bytes.
     const payload = (fieldsHex, content = Buffer.from("hello")) => Buffer.concat([Buffer.from([0x94]),
         msgpack.encode(msgpack.float64(1700000000.5)), msgpack.encode(Buffer.from("t")), msgpack.encode(content), Buffer.from(fieldsHex, "hex")]);

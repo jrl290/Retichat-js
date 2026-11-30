@@ -36,7 +36,7 @@ import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha25
 import { messageRecord, receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
 import {
     attachmentsFromFields, carriesAttachment, setAttachmentFields, outgoingImage, mimeForName, isImageAttachment,
-    distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField,
+    distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField, readReaction,
     DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
 } from "./lib/message_fields.js";
 import { channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
@@ -2199,6 +2199,7 @@ const PrivacyFilter = {
         if (this.knows(src)) return true;
         const group = peekGroup ? peekGroup() : null;
         const accepted = !!group?.groupId && this.groupAccepts(group, src);
+        if (!accepted) console.log(`[retichat] 🔒 Privacy filter: a ${path} message from ${src.slice(0,12)}, not a contact${group?.groupId ? ", and no group message the group rule lets in" : ""}, dropped unread`);
         Harness.event(accepted ? "privacy-group-stranger" : "privacy-drop", { src: src.slice(0, 12), path, at: "source" });
         return accepted;
     },
@@ -2212,7 +2213,10 @@ const PrivacyFilter = {
         let group = null;
         const kept = this.acceptsSource(source, method, () => {
             const fields = peekFields();
-            group = fields ? groupInfoOf(fields) : null;
+            const info = fields ? groupInfoOf(fields) : null;
+            // The look takes the group id and action, nothing else: the rest
+            // (GROUP_SENDER among it) is step 2's, on the message read.
+            group = info ? { groupId: info.groupId, groupAction: info.groupAction } : null;
             return group;
         });
         if (!kept) return false;
@@ -3596,7 +3600,14 @@ const RnsClient = {
             // lib/lxmf recognises one (a ticket, no content, no attachment)
             // and hands it to _onDeliveryNotification instead of here, once
             // the privacy filter, the proof and the seen hashes have handled
-            // it as any message (LXMF_BEHAVIOUR.md §9).
+            // it as any message (LXMF_BEHAVIOUR.md §9). One with LXMF's own
+            // [expires, ticket] instead is no notification of this client's
+            // (§9), and storing it would post an empty bubble: not stored,
+            // as before the switch.
+            if (!content && !(lxmfMsg.attachments?.length) && lxmfMsg.fields?.has(Field.TICKET)) {
+                console.log(`[retichat] delivery notification from ${srcHash.slice(0,12)} for a ticket that is not one we are waiting on — not stored`);
+                return;
+            }
 
             // The privacy filter has let this DM through (PrivacyFilter): its
             // sender is allowlisted, or the filter is off. A DM never makes
@@ -3643,6 +3654,17 @@ const RnsClient = {
      * message.
      */
     _onDeliveryNotification({ message }) {
+        // A reaction carries no content, so one that carries a ticket has
+        // the three marks of a notification (LXMF_BEHAVIOUR.md §9): it is
+        // a reaction all the same (REACTIONS-DESIGN.md §3), taken as a
+        // received message is, in its turn.
+        if (readReaction(message.payload) !== null) {
+            this._messageChain = this._messageChain
+                .then(() => this._recordOfRead(message, "direct"))
+                .then((record) => this._takeLxmfMessage(record))
+                .catch((e) => console.error(`[retichat] A received reaction could not be taken: ${e?.stack ?? e}`));
+            return;
+        }
         const srcHash = toHex(message.sourceHash);
         const ticket = notificationTicketOf(message.fields);
         const pending = ticket ? this._pendingTickets.get(ticket) : null;
@@ -3675,9 +3697,30 @@ const RnsClient = {
      *  the key held for its source, as lib/lxmf checks the messages it
      *  receives, and for an accept or a leave the key it carries. */
     async _recordOfRead(message, method) {
-        const known = this._knownIdentity(toHex(message.sourceHash));
+        const known = await this._identityFor(toHex(message.sourceHash));
         const validity = known ? await validityOf(message, known) : Validity.SOURCE_UNKNOWN;
         return this._recordOf({ message, validity, method });
+    },
+
+    /**
+     * The identity a source's signatures are checked with off lib/lxmf's own
+     * paths: the key the endpoint holds for that lxmf.delivery address, else
+     * the one its contact row holds when that key gives the address (a
+     * Group member's, kept from an invite, an accept or a leave the moment
+     * it came, _rememberGroupMemberKeys, while the endpoint takes it in), or
+     * null.
+     */
+    async _identityFor(sourceHex) {
+        const known = this._knownIdentity(sourceHex);
+        if (known) return known;
+        const key = ContactStore.get(sourceHex)?.publicKey;
+        if (typeof key !== "string" || !/^[0-9a-f]{128}$/i.test(key)) return null;
+        if (addressHexOf(fromHex(key), "lxmf.delivery") !== sourceHex) return null;
+        try {
+            return await Identity.fromPublicKey(fromHex(key));
+        } catch {
+            return null;
+        }
     },
 
     /** The identity lib/lxmf checks a source's signatures with: the key the
@@ -6409,15 +6452,27 @@ const RnsClient = {
                 // it counts until the switch, as the phones count it, and
                 // from then on is held until the key is here, then checked
                 // (_takeGroupStatusChange, _holdGroupStatusChange).
-                const counted = this._takeGroupStatusChange(lxmfMsg, groupId, srcHash, groupAction, lxmfMsg);
-                // The creator answers every accept that counted and carries
-                // its sender's own key with one status (RFed-spec Group.md):
-                // never one that carries none, so a client from before this
-                // change is not sent an action it does not know. Once per
-                // accept received, and never again.
-                // Never to a self address (a known sibling's accept, §9.2).
-                if (counted && groupAction === "accept" && lxmfMsg.senderKey && !fromSibling) {
-                    this.sendGroupStatus(groupId, srcHash).catch(e => console.warn("Group status send failed:", e.message));
+                const take = () => {
+                    const counted = this._takeGroupStatusChange(lxmfMsg, groupId, srcHash, groupAction, lxmfMsg);
+                    // The creator answers every accept that counted and carries
+                    // its sender's own key with one status (RFed-spec Group.md):
+                    // never one that carries none, so a client from before this
+                    // change is not sent an action it does not know. Once per
+                    // accept received, and never again.
+                    // Never to a self address (a known sibling's accept, §9.2).
+                    if (counted && groupAction === "accept" && lxmfMsg.senderKey && !fromSibling) {
+                        this.sendGroupStatus(groupId, srcHash).catch(e => console.warn("Group status send failed:", e.message));
+                    }
+                };
+                // An accept or leave of this member's held for its key is
+                // decided first (the key is here now, by this message or
+                // before it), so they count in the order they came: a held
+                // accept, then this leave. The decision checks signatures, so
+                // this one waits for it.
+                if (GroupStore.heldChanges().some(e => e.src === srcHash && e.groupId === groupId)) {
+                    this._decideHeldGroupChanges().then(take);
+                } else {
+                    take();
                 }
                 break;
             }
@@ -6694,7 +6749,8 @@ const RnsClient = {
 
     async _decideHeldGroupChangesNow() {
         for (const entry of GroupStore.heldChanges()) {
-            const check = await this._checkSigned(fromHex(entry.dest), fromHex(entry.src), fromHex(entry.signature), Uint8Array.from(Buffer.from(entry.payload, "base64")));
+            const identity = await this._identityFor(entry.src);
+            const check = await this._checkSigned(fromHex(entry.dest), fromHex(entry.src), fromHex(entry.signature), Uint8Array.from(Buffer.from(entry.payload, "base64")), identity);
             if (check === "unknown") continue;
             if (!GroupStore.heldChanges().includes(entry)) continue; // decided meanwhile
             GroupStore.release(entry);
@@ -9294,6 +9350,8 @@ const RnsClient = {
                 if (contact && !contact.publicKey) {
                     contact.publicKey = Buffer.from(senderPubKey).toString("hex");
                     ContactStore._save();
+                    // Its signatures are checked with it from now on.
+                    this._rememberLxmfKey(Uint8Array.from(senderPubKey)).catch(() => {});
                 }
             }
 
