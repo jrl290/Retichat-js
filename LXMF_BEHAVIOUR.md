@@ -22,6 +22,7 @@ section numbers (R§3.2 and so on).
 **The web client is an LXMF client.** It sends and receives messages for its
 own `lxmf.delivery` address. It keeps a propagation node, the RFed node, to
 hold messages for it while it is away. It is never a propagation node itself.
+All its tabs in one browser share one session (§11).
 
 **What it uses:**
 - the message format;
@@ -704,6 +705,11 @@ it stamps at 16. At 0 any 32 bytes will do, and it sends 32 zero bytes.
 Stock LXMF clients stamp at the full announced cost. Pinned by
 `propagation_stamp_cost.test.mjs`.
 
+**Our rule** (James, 2026-11-30): while the node's stamp is made, the
+message shows the stamping mark, with Cancel and the time, as §8.5 says. The
+setting of §8.4 does not cover the node's stamp: it is made whatever its
+cost, and nobody is asked.
+
 *Vector: `message_propagated`* (cost 8, its stamp and the stamp's value).
 
 ### 8.4 Making a stamp for a recipient
@@ -743,41 +749,77 @@ whatever the cost, and only cancelling the message stops the work.
   send, with the waits of §6.3, starts then. Stamps that take work are made
   one at a time, in the order the messages were sent; a ticket stamp is made
   at once. So a long stamp holds up every later message whose stamp takes
-  work, and each shows as not yet sent while it waits.
+  work, and each shows the stamping mark while it waits (§8.5).
 - **The setting.** A setting gives the highest cost the web client makes a
   stamp for without asking. It starts at 20. The setting shows the average
   time a stamp of that cost takes on this device: about 2^cost tries, at the
   rate this device makes them, measured on it. The setting is for message
-  stamps only: a propagation stamp (§8.3) is made as that section says,
-  whatever the setting, and nobody is asked.
+  stamps only: the stamps the RFed node asks (§8.3, §8.5) are made whatever
+  the setting, and nobody is asked.
 - **Above the setting.** The user is asked before such a stamp is made: the
   web client says that the recipient asks a stamp above the setting, and how
   long one takes on this device on average. If they agree, that message's
   stamp is made as above. If not, nothing is sent.
 - **Nobody to ask.** A send with nobody there to ask, such as a Group
-  envelope or a queued direct message sent once the page is ready, gets no
-  stamp above the setting: the message is not sent, and says why.
-- **While it is made.** The message shows as not yet sent, with a bar of the
-  tries made against the average, and the time the rest of the average takes
-  at this device's rate. Past the average, it says so. Each try is as likely
-  to be good as the one before, so the bar shows the work done, not how near
-  the stamp is: more than a third of stamps (e^−1, 37%) take longer than the
-  average, one in seven more than twice it, and one in a hundred more than
-  4.6 times it.
-- **What stops it.** There is no Cancel. Deleting a conversation stops the
-  work on its messages' stamps, and they are not sent.
+  envelope, gets no stamp above the setting: the message is not sent, and
+  says why. A yes stays with its message until the message is sent, also
+  when its stamp starts again in a new session (§11.1).
 - **No tickets given.** The web client asks no stamp of anyone, and field
   `0c` of its messages carries its delivery-notification ticket (§9), so it
   gives no LXMF tickets.
 
-The question, the bar and the setting are the application's. The LXMF code
-offers what they need: the cost, and whether a ticket stamps the message,
-before any work starts; the tries made, as the work goes; and a way to stop
-the work.
+The question and the setting are the application's. The LXMF code offers
+what they need: the cost, and whether a ticket stamps the message, before
+any work starts, and the rate at which this device makes tries.
 
 *Vectors: `message_stamped` (a stamp of cost 8), `message_ticket_stamped` (a
 ticket stamp, with no cost asked), `message_stamped_goes_direct` (270 bytes
 of content, which the stamp takes past the opportunistic limit).*
+
+### 8.5 While a stamp is made
+
+**Our rule** (James, 2026-11-30): a message that waits for a stamp shows that
+it does, and a long stamp can be cancelled. This holds for every stamp the
+web client makes that takes work:
+
+- a recipient's (§8.4);
+- the propagation node's (§8.3), for a message that goes through the node, a
+  message to a Distro Address among them;
+- a channel post's, which the RFed node asks (`RFed.md` §4.2).
+
+A ticket stamp, and a stamp at cost 0, take no work, so nothing waits for
+them.
+
+- **The mark.** From when a message or a post starts to wait for its stamp
+  until the stamp is made, waiting its turn included, it shows a distinct
+  stamping mark in place of its other marks. Its usual marks follow. There
+  is no bar.
+- **Cancel, and the time.** With the mark come a Cancel button and the time:
+  the average time a stamp of its cost takes on this device, as the setting
+  measures it (§8.4), and, once its work has started, how long it has run.
+  They show from the start when that average is over 5 seconds, and
+  otherwise once the work has run 5 seconds. There is no countdown. Each try
+  is as likely to be good as the one before, so however long a stamp has
+  run, the work still to come is on average the whole average again: more
+  than a third of stamps (e^−1, 37%) take longer than the average, and one
+  in a hundred more than 4.6 times it.
+- **When it is cancelled.** Cancel stops the work, and nothing that waited
+  for the stamp is sent. The message or post stays where it is, marked not
+  sent, and says that its stamp was cancelled, as a message with nobody to
+  ask does (§8.4). For a Group post, Cancel stops every stamp still to be
+  made for it, and the members they were for are not sent it.
+- **Deleting.** Deleting a conversation stops the work on its messages'
+  stamps, and they are not sent.
+- **Distro Sync.** Distro Sync's stamp, a propagation stamp over the marked
+  message (`RFed.md` §5.5), is made as the node's other stamps are, whatever
+  the setting, and nobody is asked. But no message on screen waits for it:
+  it carries, for the Distro's other devices, the copy of a message already
+  sent or a membership message, and the message itself goes its own way. So
+  nothing shows its mark, and it has no Cancel.
+
+The mark, Cancel and the time are the application's. The LXMF code offers
+what they need: for each stamp that takes work, when it starts to be waited
+for, when its work starts, and when it is made; and a way to stop the work.
 
 ## 9. Fields
 
@@ -858,9 +900,69 @@ the web client takes each for).*
 | the propagation node's stamp cost and flexibility (§4.2) | across reloads, replaced by each announce of the node |
 | the stamp cost each recipient asks (§8.4) | across reloads, 45 days after the announce that told it |
 | the highest cost stamped without asking (§8.4) | across reloads, until the user changes it |
-| the identity, its ratchets, and others' ratchets | as R§11 says |
+| a message still being sent, with the user's yes to a stamp above the setting (§8.4) | until its send ends, across reloads (§11.1) |
+| the identity, its ratchets, and others' ratchets | as R§11 says; a key that fails to load is never erased or replaced (§11.2) |
 
-## 11. The vectors
+## 11. The session in the browser
+
+### 11.1 One session per browser
+
+**Our rule** (James, 2026-11-30): the tabs of one browser share one session.
+
+- **One worker.** One shared worker for the site runs the session: the
+  Reticulum stack (R), the session with the PHP node (Reticulum-post
+  `spec/POST.md`), LXMF, the sends and the stamps. Each open tab is a window
+  onto that session, so a new tab takes nothing from another, and nobody is
+  asked to move the session. Another browser or device with the same
+  identity still takes it over, as `spec/POST.md` §9 says.
+- **A tab that closes.** A send or a stamp goes on when its tab closes, as
+  long as another tab of the site is open. When the last tab closes, the
+  browser stops the worker. Where the browser offers more time, the web
+  client asks for it: Chrome on the desktop keeps a shared worker made with
+  its `extendedLifetime` option for up to 30 seconds after the last tab
+  closes, so a reload of the only tab keeps the worker.
+- **The next open.** Once the worker has stopped, the next tab to open
+  starts the session again from storage. Unfinished sends carry on, and a
+  stamp that was being made starts its work again. Nothing is lost by
+  starting it again, because each try is a fresh draw (§8.5). No message
+  fails because its tab closed or its page was reloaded.
+- **In the background.** Chrome on Android, which has shared workers since
+  version 148, may stop the worker when the browser goes to the background.
+  The session then starts again from storage when a tab comes back.
+- **No shared workers.** A browser without shared workers runs the session
+  in its one tab. A second tab then says that the web client is open in
+  another tab, and offers to use it there instead, which stops the first.
+  The tab that takes over carries on the unfinished sends from storage.
+- **Versions.** A tab talks only to a worker of its own version. When a tab
+  of a newer version opens, the older worker stops, and its tabs are told to
+  reload. Its unfinished sends carry on in the new worker, from storage. A
+  tab older than the worker that runs is told to reload too.
+
+What is kept across a stop is §10's. A shared worker cannot use the page's
+`localStorage`, only IndexedDB, so whatever the session reads and writes is
+kept where the worker reaches it.
+
+### 11.2 Starting, and keys that will not load
+
+**Our rule** (James, 2026-11-30):
+
+- **The curves first.** At startup, before anything reads or writes
+  storage, the web client checks that the browser's WebCrypto has Ed25519
+  and X25519 (R§2.2). If either is missing, a plain page takes the app's
+  place. It says that the browser is too old, that the identity and the
+  messages stay on this device, and to open the page in an up-to-date
+  browser. Nothing is written.
+- **Moving the identity.** That page has a "Show my private key" button,
+  the same as the app's own export, with the same warning, so that the
+  identity can be moved to another device. It reads the key only when
+  pressed, and writes nothing.
+- **A key that will not load.** A stored key that fails to load is never
+  erased or replaced: the identity's own, a Distro's, or the ratchets (R§4.3
+  says the same of the ratchets). When an identity's key fails, the web
+  client says that the identity could not be opened, and why, and offers
+  nothing that would write over it: no new identity, and no import.
+
+## 12. The vectors
 
 `vectors/lxmf_vectors.json` is made by `vectors/make_lxmf_vectors.py` from
 stock LXMF 1.1.1 and RNS 1.5.2. All byte strings are hex, and each vector's
