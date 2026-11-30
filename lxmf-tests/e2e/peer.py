@@ -122,6 +122,17 @@ def main():
             if what == "announce":
                 router.announce(me.hash)
                 say("announced")
+            elif what == "stamp_cost":
+                # LXMF_BEHAVIOUR.md §8.4: the peer asks a stamp of this cost in
+                # its announce, and drops a message without a good one.
+                cost = cmd.get("cost")
+                router.set_inbound_stamp_cost(me.hash, cost)
+                if cost:
+                    router.enforce_stamps()
+                else:
+                    router.ignore_stamps()
+                router.announce(me.hash)
+                say("stamp_cost", cost=cost)
             elif what == "set_node":
                 router.set_outbound_propagation_node(bytes.fromhex(cmd["destination"]))
                 say("node_set")

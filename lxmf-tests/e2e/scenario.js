@@ -10,13 +10,35 @@
 import { Endpoint, Identity, bytes } from '../../lib/reticulum/index.js';
 import { sha256 } from '../../lib/reticulum/crypto.js';
 import { PostInterface } from '../../lib/post/post_interface.js';
-import { LxmfClient, deliveryAppData, memoryStore } from '../../lib/lxmf/index.js';
+import { LxmfClient, deliveryAppData, memoryStore, withStamp } from '../../lib/lxmf/index.js';
+import { MESSAGE_STAMP_ROUNDS, stampValue, ticketStamp, workblock } from '../../lib/lxmf/stamps.js';
 import { Field } from '../../lib/lxmf/fields.js';
 
 const STEP_SECONDS = 60; // a bound that turns a step that never ends into a failure, never a pass
 const hex = bytes.toHex;
 const utf8 = bytes.utf8;
 const text = (b) => new TextDecoder().decode(b);
+
+// The longest the page went without running a task over `ms`, measured with
+// MessageChannel tasks, which a hidden tab does not slow as it slows timers.
+async function longestPauseDuring(ms) {
+  const channel = new MessageChannel();
+  let longest = 0;
+  let last = performance.now();
+  const end = last + ms;
+  await new Promise((resolve) => {
+    channel.port1.onmessage = () => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+      if (now >= end) return resolve();
+      channel.port2.postMessage(null);
+    };
+    channel.port2.postMessage(null);
+  });
+  channel.port1.close();
+  return Math.round(longest);
+}
 
 function within(promise, what, seconds = STEP_SECONDS) {
   let timer;
@@ -163,7 +185,49 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   const refusals = lines.filter((l) => /was refused/.test(l.message));
   expect(hex(await sha256(longGot.message.content)) === hex(await sha256(utf8(long))) && refusals.length === 0, 'a long compressible message from stock LXMF reaches the browser uncompressed', `${long.length} bytes, no compressed Resource refused`);
 
-  // 4. Fields and a ticket, each way.
+  // 4. Stamps (§8.4), while the web client holds no ticket from the peer:
+  // the peer asks a cost in its announce, and enforces it.
+  const peerAsks = async (cost) => {
+    const told = next(lxmf, 'peer', (p) => p.hashHex === peerAddress && (p.stampCost ?? null) === cost);
+    await peer.command({ cmd: 'stamp_cost', cost });
+    await peer.next('stamp_cost');
+    await within(told, `the peer's announce asking ${cost === null ? 'no stamp' : `a stamp of cost ${cost}`}`);
+  };
+  await peerAsks(8);
+  expect(lxmf.costAskedBy(to) === 8, "the stock peer's announce asks a stamp of cost 8, and the web client takes it");
+  // A message whose stamp is short of the cost goes first: stock proves it, then drops it.
+  const short = await lxmf.compose({ to, content: 'a stamp short of the cost', notify: false });
+  const shortBlock = await workblock(short.hash, MESSAGE_STAMP_ROUNDS);
+  let poor = new Uint8Array(32);
+  while ((await stampValue(shortBlock, poor)) >= 8) poor = crypto.getRandomValues(new Uint8Array(32));
+  await within(lxmf.send(withStamp(short, poor), { method: 'opportunistic' }).delivered, 'the proof of the message with a short stamp');
+  // Then one with the stamp the web client makes.
+  const stamped = await lxmf.compose({ to, content: 'stamped at the cost stock asks', notify: false });
+  const stampStarted = Date.now();
+  const stampedGo = lxmf.send(stamped, { method: 'opportunistic' });
+  const worked = stampedGo.state === 'stamping';
+  await within(stampedGo.ready, 'the stamp of cost 8');
+  const madeIn = Date.now() - stampStarted;
+  const where = lxmf.stamps._worker ? 'in a Web Worker' : 'on the page';
+  const worth = await stampValue(await workblock(stamped.hash, MESSAGE_STAMP_ROUNDS), stampedGo.message.stamp);
+  await within(stampedGo.delivered, 'the proof of the stamped message');
+  const taken = await peer.next('message', { where: (e) => e.hash === stamped.hashHex });
+  expect(worked && worth >= 8 && Boolean(taken), 'a message stamped at the cost stock asks is taken by stock, which enforces it', `a stamp worth ${worth}, made in ${madeIn} ms ${where}`);
+  const shortDropped = await peer.next('message', { where: (e) => e.hash === short.hashHex, seconds: 8 }).then(() => false, () => true);
+  expect(shortDropped, 'stock drops a message whose stamp is short of its cost, after proving it');
+  // No highest cost: at 40 the work goes on until the send is cancelled, and the page stays responsive meanwhile.
+  await peerAsks(40);
+  const dear = await lxmf.compose({ to, content: 'too dear to stamp', notify: false });
+  const dearGo = lxmf.send(dear, { method: 'opportunistic' });
+  const longestPause = await longestPauseDuring(5000);
+  const stillAtWork = dearGo.state === 'stamping';
+  dearGo.cancel('the user cancelled it');
+  const cancelled = dearGo.state === 'failed' && dearGo.error.code === 'cancelled' && lxmf.stamps.pending === 0;
+  const neverSent = await peer.next('message', { where: (e) => e.hash === dear.hashHex, seconds: 6 }).then(() => false, () => true);
+  expect(stillAtWork && cancelled && neverSent, 'with no highest cost, a stamp of cost 40 is worked on until the send is cancelled, and the message is then not sent', `still at work after 5 s ${where}; cancelled; nothing reached the peer`);
+  expect(longestPause < 250, 'the page stays responsive while a stamp is made', `the longest pause in 5 s was ${longestPause} ms`);
+
+  // 5. Fields and a ticket, each way.
   await peer.command({ cmd: 'send', to: lxmf.addressHex, text: 'with fields and a ticket', method: 'direct', fields: 'attachment_and_image', include_ticket: true, tag: 'fields' });
   const withFields = await browserGets((x) => text(x.message.content) === 'with fields and a ticket', "the stock peer's message with fields");
   const attachments = withFields.message.fields.get(Field.FILE_ATTACHMENTS);
@@ -171,13 +235,26 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   expect(attachments && attachments[0][0] === 'peer-notes.txt' && text(attachments[0][1]) === 'attachment from the stock peer' && image && image[0] === 'webp', 'fields from stock LXMF: an attachment and an image');
   const ticket = lxmf.ticketFor(to);
   expect(ticket !== null && ticket.ticket.length === 16 && ticket.expires > Date.now() / 1000, "the stock peer's ticket is remembered", ticket ? `expires in ${Math.round((ticket.expires - Date.now() / 1000) / 86400)} days` : 'none');
+  // §8.4: the peer's ticket replaces the stamp, at its cost of 40, with no work.
+  const ticketed = await lxmf.compose({ to, content: "stamped with the peer's ticket", notify: false });
+  const ticketedGo = lxmf.send(ticketed, { method: 'opportunistic' });
+  const noWork = ticketedGo.state !== 'stamping';
+  await within(ticketedGo.ready, 'the ticket stamp');
+  const isTicketStamp = Boolean(ticket) && hex(ticketedGo.message.stamp) === hex(await ticketStamp(ticket.ticket, ticketed.hash));
+  await within(ticketedGo.delivered, 'the proof of the message stamped with the ticket');
+  const ticketTaken = await peer.next('message', { where: (e) => e.hash === ticketed.hashHex });
+  expect(noWork && isTicketStamp && Boolean(ticketTaken), "the stock peer's ticket replaces the stamp: at its cost of 40, with no work, stock takes the message");
   const mine = await lxmf.compose({ to, content: 'with an attachment', fields: new Map([[Field.FILE_ATTACHMENTS, [['browser.txt', utf8('from the browser')]]]]) });
   await within(lxmf.send(mine, { method: 'direct' }).delivered, 'the proof of the message with fields');
   const theirs = await peer.next('message', { where: (e) => e.hash === mine.hashHex });
   const peerFields = theirs.fields;
   expect(peerFields['5'] && peerFields['5'][0][0] === 'browser.txt' && typeof peerFields['12'] === 'string', 'fields to stock LXMF: an attachment, and the delivery-notification ticket', JSON.stringify(peerFields).slice(0, 80));
 
-  // 5. Through the propagation node: an upload, and a download in the web client's /get form.
+  // A nil in the next announce: the peer asks no stamp any more.
+  await peerAsks(null);
+  expect(lxmf.costAskedBy(to) === null, "a nil in the peer's next announce replaces its cost");
+
+  // 6. Through the propagation node: an upload, and a download in the web client's /get form.
   const up1 = await lxmf.compose({ to, content: 'through the node, from the browser', notify: false });
   const uploaded = lxmf.send(up1, { method: 'propagated' });
   await within(new Promise((resolve, reject) => {
