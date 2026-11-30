@@ -246,6 +246,11 @@ test("the distro path (lib/lxmf readMessage) and the msgpack UTF-8 guard keep a 
     // A packing with that payload (destination | source | signature | payload).
     const message = await readMessage(concat(new Uint8Array(96), payload));
     assert.equal(messageRecord({ message }).content.toString(), TEXT, "as app.js _handleDistroBlob reads it (readMessage, then the record)");
+    // A content written as a msgpack str is read as the text it holds
+    // (LXMF_BEHAVIOUR.md §5.4 as of 73bc69d), its line breaks kept.
+    const fromStr = await readMessage(concat(new Uint8Array(96), asStr));
+    assert.ok(fromStr, "a str content is a message");
+    assert.equal(messageRecord({ message: fromStr }).content.toString(), "ünï\ncödé\r\n", "a str content, as the distro path reads it");
 });
 
 test("a channel post's line breaks survive channelLxmPack and channelLxmUnpack", async () => {

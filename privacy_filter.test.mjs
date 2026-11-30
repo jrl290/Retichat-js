@@ -893,14 +893,23 @@ test("a stranger's packet let in as a group message but not parseable is not pro
     const [member, stranger, friend] = await identities(3);
     const G = r.GroupStore.create("G", [lxmfHash(member)]).groupId;
     r.ContactStore.allow(lxmfHash(friend));
-    // A packing that is no message (its timestamp is no number, so lib/lxmf's
-    // read gives none) while its fields map is one a look reads.
+    // A packing lib/lxmf cannot take as a message while its fields map is one
+    // the look reads: its payload is refused whole (§2: the map in its
+    // element 0 repeats a key), which §7.4 step 1 treats as a payload that is
+    // no message: proved only when the filter kept it for its source. (Under
+    // §5.4 as of 73bc69d no payload is both read by the look and no message:
+    // the look, like the read, needs an array of four whose fields are a map.)
+    const repeatsAKey = Buffer.from([0x82, 0xa1, 0x61, 0x01, 0xa1, 0x61, 0x02]); // {"a": 1, "a": 2}
     const unreadable = (from, fields = new Map()) => Buffer.concat([Buffer.from(r.client.address), Buffer.from(lxmfHash(from), "hex"), Buffer.alloc(64),
-        Buffer.from(msgpack.encode(["not a time", new Uint8Array(0), Buffer.from("x"), fields]))]);
+        Buffer.from([0x94]), repeatsAKey, Buffer.from(msgpack.encode(new Uint8Array(0))), Buffer.from(msgpack.encode(Buffer.from("x"))),
+        Buffer.from(msgpack.encode(fields))]);
 
+    const asked = r.asks.length;
     r.packet(unreadable(stranger, new Map([[GROUP_FIELDS.GROUP_ID, G]])));
     r.packet(unreadable(friend));
     await settle();
+    assert.deepEqual(r.asks.slice(asked).map((a) => a.verdict), ["group", "source"],
+        "(fixture) the look lets the stranger's in as a group message, the friend's for its source");
     assert.equal(r.proofs.length, 1, "only the friend's (LXMF delivery_packet proves before it parses)");
     const { a, wire } = await deliveryLink(r);
     await a.send(unreadable(stranger, new Map([[GROUP_FIELDS.GROUP_ID, G]])));

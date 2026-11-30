@@ -28,7 +28,7 @@ import { encode, float64, Ext } from "./lib/reticulum/msgpack.js";
 import { concat } from "./lib/reticulum/bytes.js";
 import { addressOf, sha256 } from "./lib/hashes.js";
 import {
-    Field, LxmfClient, packMessage, readMessage, validityOf, isDeliveryNotification, notificationTicketOf, PayloadRefused,
+    Field, LxmfClient, packMessage, readMessage, validityOf, isDeliveryNotification, notificationTicketOf,
 } from "./lib/lxmf/index.js";
 import {
     attachmentsFromFields, carriesAttachment, isImageAttachment, mimeForName, IMAGE_EXTENSIONS,
@@ -212,20 +212,30 @@ test("a field of an ext type the client has no reader for costs nothing: the mes
     assert.ok(m.hash.equals(sha256(concat(p.subarray(0, 32), p.subarray(96)))), "the hash of the bytes as sent");
 });
 
-test("a payload whose text cannot be read is still no message, and msgpack that is not msgpack refuses it whole", async () => {
+test("a text that is neither bin nor str reads as empty in a message; a payload that is not msgpack, or whose fields are neither a map nor nil, is no message", async () => {
+    // LXMF_BEHAVIOUR.md §5.4 (2026-11-29): the payloads stock LXMF takes.
     const from = await Identity.create(), to = await Identity.create();
-    // Element 2 (the content) is an ext: no byte string, so no message (LXMF_BEHAVIOUR.md §5.4).
-    const p = await packedWithRawFields(from, to, "", Buffer.alloc(0));
-    const bad = concat(p.subarray(0, 96), Uint8Array.of(0x94, 0xcb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0x00, 0xd4, 0x01, 0x00, 0x80));
-    assert.equal(await readMessage(bad), null);
-    await assert.rejects(readMessage(concat(p.subarray(0, 96), Uint8Array.of(0xc1))), PayloadRefused);
-    // Fields that are not msgpack at all, or cut short, refuse the payload
-    // whole, its text with it (LXMF_BEHAVIOUR.md §5.4; switch-tests/
-    // SWITCH_ANSWERS.md, decision 3). Until the switch the text was kept.
+    const header = (await packedWithRawFields(from, to, "", Buffer.alloc(0))).subarray(0, 96);
+    // Element 2 (the content) is an ext: it reads as empty, and the payload
+    // is a message, its fields read (until then: no message).
+    const extContent = await readMessage(concat(header, Uint8Array.of(0x94, 0xcb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0x00, 0xd4, 0x01, 0x00, 0x81, 0x01, 0x02)));
+    assert.ok(extContent, "a message");
+    assert.equal(extContent.content.length, 0, "its content reads as empty");
+    assert.deepEqual([...extContent.fields], [[1, 2]], "its fields as sent");
+    // Bytes that are not msgpack at all are no message, the whole payload
+    // or its fields: a 0xc1, or a value that ends early. Refused whole is
+    // §2's alone (until then these were refused whole: SWITCH_ANSWERS.md,
+    // decision 3, and the text went with them either way).
+    assert.equal(await readMessage(concat(header, Uint8Array.of(0xc1))), null, "a 0xc1 for the payload");
     const text = Uint8Array.of(0x94, 0xcb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0x00, 0xc4, 0x02, 0x68, 0x69);
-    assert.ok((await readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0x80)))).content.length === 2, "control: with an empty map it is a message");
-    await assert.rejects(readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0xc1))), PayloadRefused, "a 0xc1 for the fields");
-    await assert.rejects(readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0x81, 0x05))), PayloadRefused, "a fields map cut short");
+    assert.equal((await readMessage(concat(header, text, Uint8Array.of(0x80)))).content.length, 2, "control: with an empty map it is a message");
+    assert.equal(await readMessage(concat(header, text, Uint8Array.of(0xc1))), null, "a 0xc1 for the fields");
+    assert.equal(await readMessage(concat(header, text, Uint8Array.of(0x81, 0x05))), null, "a fields map cut short");
+    // Nil fields are no fields; fields of any other type make no message.
+    const nilFields = await readMessage(concat(header, text, Uint8Array.of(0xc0)));
+    assert.equal(nilFields.content.length, 2, "nil: a message");
+    assert.equal(nilFields.fields.size, 0, "with no fields");
+    assert.equal(await readMessage(concat(header, text, Uint8Array.of(0x05))), null, "an int for the fields");
 });
 
 // ── field keys as the phones read them (RFed SPEC §17.14) ──────────────────
