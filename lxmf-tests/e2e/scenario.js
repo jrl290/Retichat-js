@@ -233,8 +233,6 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   await peerAsks(40);
   const dear = await lxmf.compose({ to, content: 'too dear to stamp', notify: false });
   const dearGo = lxmf.send(dear, { method: 'opportunistic' });
-  const told = [];
-  dearGo.on('stamp-progress', (p) => told.push(p.tries));
   const longestPause = await longestPauseDuring(5000);
   const stillAtWork = dearGo.state === 'stamping';
   dearGo.cancel('the user cancelled it');
@@ -242,9 +240,6 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   const neverSent = await peer.next('message', { where: (e) => e.hash === dear.hashHex, seconds: 6 }).then(() => false, () => true);
   expect(stillAtWork && cancelled && neverSent, 'with no highest cost, a stamp of cost 40 is worked on until the send is cancelled, and the message is then not sent', `still at work after 5 s ${where}; cancelled; nothing reached the peer`);
   expect(longestPause < 250, 'the page stays responsive while a stamp is made', `the longest pause in 5 s was ${longestPause} ms`);
-  const grew = told.length >= 8 && told.every((n, i) => i === 0 || n >= told[i - 1]);
-  const rate = told.length ? Math.round(told.at(-1) / 5) : 0;
-  expect(grew, 'a stamp being made tells its progress, its tries against the 2^cost expected', `${told.length} reports in 5 s, about ${rate} tries a second ${where}`);
   // The max stamp setting: above the highest set, no stamp is made; and the estimate of a stamp's time.
   lxmf.maxStampCost = 20;
   const overMax = await lxmf.compose({ to, content: 'above the highest set', notify: false });
@@ -286,11 +281,17 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   // 6. Through the propagation node: an upload, and a download in the web client's /get form.
   const up1 = await lxmf.compose({ to, content: 'through the node, from the browser', notify: false });
   const uploaded = lxmf.send(up1, { method: 'propagated' });
+  // §8.3: the node's stamp is made as message stamps are, and the send tells it.
+  const nodeStamp = [];
+  for (const event of ['stamping', 'stamped']) uploaded.on(event, (s) => nodeStamp.push(`${event} ${s.for} ${s.cost}`));
   await within(new Promise((resolve, reject) => {
     uploaded.once('sent', resolve);
     uploaded.once('failed', reject);
   }), 'the upload to the node');
-  pass('an upload to the stock lxmd, stamped at its cost less its flexibility', `transient id ${hex(uploaded.transientId).slice(0, 12)}…`);
+  const nodeCost = Math.max(0, costs.stampCost - costs.flexibility);
+  const nodeWhere = lxmf.nodeStamps._worker ? 'in a Web Worker' : 'on the page';
+  const toldNodeStamp = nodeCost === 0 ? nodeStamp.length === 0 : nodeStamp.join() === `stamping node ${nodeCost},stamped node ${nodeCost}`;
+  expect(toldNodeStamp, 'an upload to the stock lxmd, stamped at its cost less its flexibility, the send telling the stamp while it is made', `${nodeStamp.join(', ') || 'none'} ${nodeWhere}; transient id ${hex(uploaded.transientId).slice(0, 12)}…`);
   await peer.command({ cmd: 'set_node', destination: nodeAddress });
   await peer.next('node_set');
   await peer.command({ cmd: 'sync' });

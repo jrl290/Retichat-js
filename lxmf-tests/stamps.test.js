@@ -4,8 +4,9 @@
 // Making a stamp for a recipient (LXMF_BEHAVIOUR.md §8.4): the cost from the
 // recipient's announces, a ticket first, the work one stamp at a time in the
 // order the messages were sent, the send waiting for its stamp, the method
-// chosen with the stamp counted, no highest cost, and the Web Worker the work
-// runs in.
+// chosen with the stamp counted, the highest cost the application sets, and
+// the Web Worker the work runs in; and the propagation node's stamp (§8.3),
+// made the same way. A send tells the stamps made for it.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +17,7 @@ import { STAMP_COST_SECONDS, memoryStore } from '../lib/lxmf/client.js';
 import { Field } from '../lib/lxmf/fields.js';
 import { MAX_OPPORTUNISTIC_CONTENT } from '../lib/lxmf/message.js';
 import { StampMaker } from '../lib/lxmf/stamp_maker.js';
-import { MESSAGE_STAMP_ROUNDS, findStamp, stampValue, ticketStamp, workblock } from '../lib/lxmf/stamps.js';
+import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, findStamp, stampValue, ticketStamp, workblock } from '../lib/lxmf/stamps.js';
 import { Medium, addClient, addNode, introduce } from './helpers.js';
 
 const hex = bytes.toHex;
@@ -95,14 +96,16 @@ test('a message to a recipient that asks a cost goes once its stamp is made; the
   assert.ok(message.contentSize <= MAX_OPPORTUNISTIC_CONTENT && message.representation === 'opportunistic', 'without a stamp it would go opportunistically');
   const outgoing = a.client.send(message, { method: 'opportunistic' });
   assert.equal(outgoing.state, 'stamping', 'not sent until its stamp is ready');
-  assert.equal(outgoing.stampCost, 8);
+  assert.deepEqual(outgoing.stamping, { cost: 8, for: 'recipient' });
   const told = [];
   outgoing.on('stamping', ({ cost }) => told.push(cost));
   const stamped = new Promise((resolve) => outgoing.once('stamped', resolve));
   const ready = await outgoing.ready;
   assert.deepEqual(told, [8]);
   assert.equal(ready, outgoing.message);
-  assert.equal((await stamped).stamp.length, 32);
+  assert.deepEqual(await stamped, { cost: 8, for: 'recipient' });
+  assert.equal(outgoing.stamping, null);
+  assert.equal(outgoing.message.stamp.length, 32);
   assert.equal(outgoing.message.hashHex, message.hashHex, 'the stamp is in neither the hash nor the signature');
   assert.equal(hex(outgoing.message.signature), hex(message.signature));
   assert.equal(outgoing.message.contentSize, message.contentSize + 34, 'a 32-byte stamp adds 34 bytes');
@@ -212,24 +215,54 @@ test('a stamp of work above the highest cost is not made: the send fails at once
   assert.equal(withTicket.state, 'delivered');
 });
 
-test('a stamp of work tells its progress: when its work starts, then its tries against the 2^cost expected; the next one waits its turn (the indicator)', async () => {
-  const { medium, a, b } = await pair();
-  await bobAsks(medium, b, 19);
-  const [m1, m2] = [await a.client.compose({ to: b.client.address, content: 'first', notify: false }), await a.client.compose({ to: b.client.address, content: 'second', notify: false })];
-  const first = a.client.send(m1, { method: 'opportunistic' });
-  const second = a.client.send(m2, { method: 'opportunistic' });
-  assert.deepEqual([first.stampProgress?.tries, first.stampProgress?.expected, first.stampProgress?.cost], [0, 2 ** 19, 19], 'its work started');
-  assert.equal(second.stampProgress, null, 'the second waits its turn');
-  const reports = [];
-  first.on('stamp-progress', (p) => reports.push(p.tries));
-  const secondStarted = new Promise((resolve) => second.once('stamp-progress', resolve));
-  await first.ready;
-  assert.equal(first.stampProgress, null, 'done');
-  assert.ok(reports.every((n, i) => i === 0 || n >= reports[i - 1]), 'the tries only grow');
-  assert.equal((await secondStarted).tries, 0, "the second's work starts once the first's is done");
-  await second.ready;
+test("a send tells the stamps made for it: the recipient's before the message goes, then the propagation node's before its upload, made the same way in a line of their own; cancelling the upload stops that work (§8.3, §8.4)", async () => {
+  const medium = new Medium();
+  const asked = [];
+  const nodeStamps = new StampMaker({ worker: () => null });
+  const make = nodeStamps.make.bind(nodeStamps);
+  nodeStamps.make = (material, cost, rounds) => {
+    asked.push([cost, rounds]);
+    return make(material, cost, rounds);
+  };
+  const a = await addClient(medium, 'alice', { nodeStamps });
+  const b = await addClient(medium, 'bob');
+  const node = await addNode(medium, { stampCost: 9, flexibility: 2 });
+  await introduce(a, b);
+  for (const side of [a, b]) {
+    await side.client.setPropagationNode(node.dest.hash);
+    await side.endpoint.remember({ publicKey: node.identity.publicKey, name: 'lxmf.propagation' });
+  }
+  await node.announce();
+  await medium.settle();
+  await bobAsks(medium, b, 6);
+  const outgoing = a.client.send(await a.client.compose({ to: b.client.address, content: 'through the node', notify: false }), { method: 'propagated' });
+  const told = [];
+  for (const event of ['stamping', 'stamped']) outgoing.on(event, (s) => told.push(`${event} ${s.for} ${s.cost}`));
+  await medium.advance(10);
+  assert.equal(outgoing.state, 'sent');
+  assert.deepEqual(told, ['stamping recipient 6', 'stamped recipient 6', 'stamping node 7', 'stamped node 7'], "the node's at its cost less its flexibility, once the message has its own");
+  assert.equal(outgoing.stamping, null);
+  assert.deepEqual(asked, [[7, PROPAGATION_STAMP_ROUNDS]], "the node's stamp is made in its own line, over 1,000 rounds");
+  assert.equal(node.uploads.length, 1);
+  // A stamp the node asks that takes long: cancelling the upload stops its work, and nothing goes.
+  node.stampCost = 40;
+  node.flexibility = 0;
+  await node.announce();
+  await medium.settle();
+  await bobAsks(medium, b, null);
+  const dear = a.client.send(await a.client.compose({ to: b.client.address, content: 'the node asks too much', notify: false }), { method: 'propagated' });
+  const dearTold = [];
+  dear.on('stamping', (s) => dearTold.push(`${s.for} ${s.cost}`));
+  // The medium cannot settle while that stamp is made, so it is waited for as it comes.
+  for (let i = 0; i < 300 && !dear.stamping; i++) await realTime(10);
+  assert.deepEqual(dear.stamping, { cost: 40, for: 'node' }, 'its upload waits for the stamp the node asks');
+  assert.equal(dear.cancel('not wanted any more'), true);
+  await assert.rejects(dear.delivered, { code: 'cancelled' });
+  assert.equal(dear.stamping, null);
+  assert.equal(nodeStamps.pending, 0, 'its work stopped');
+  assert.deepEqual(dearTold, ['node 40']);
   await medium.advance(3);
-  assert.ok(first.state === 'delivered' && second.state === 'delivered');
+  assert.equal(node.uploads.length, 1, 'nothing was uploaded');
 });
 
 test('the speed of stamps here is measured once, and gives the average time for a cost (the estimate)', async () => {
@@ -259,8 +292,8 @@ test('cancelling the stamp being made starts the next one in line, which then go
   for (let i = 0; i < 200 && a.client.costAskedBy(b.client.address) !== 6; i++) await realTime(10);
   assert.equal(a.client.costAskedBy(b.client.address), 6);
   const next = a.client.send(await a.client.compose({ to: b.client.address, content: 'next in line', notify: false }), { method: 'opportunistic' });
-  assert.equal(dear.stampCost, 40, 'each takes the cost known when it was sent');
-  assert.equal(next.stampCost, 6);
+  assert.equal(dear.stamping?.cost, 40, 'each takes the cost known when it was sent');
+  assert.equal(next.stamping?.cost, 6);
   assert.equal(next.state, 'stamping', 'waiting in line for its stamp, not sent');
   await realTime(300);
   assert.equal(a.client.stamps.pending, 2, 'the first is being made, the second waits behind it');
