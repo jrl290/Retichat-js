@@ -750,21 +750,20 @@ whatever the cost, and only cancelling the message stops the work.
   rate this device makes them, measured on it. The setting is for message
   stamps only: a propagation stamp (§8.3) is made as that section says,
   whatever the setting, and nobody is asked.
-- **Above the setting.** On Send, the web client says that the recipient
-  asks a stamp above the setting, and how long one takes on this device on
-  average. The user chooses whether it is made. If they agree, the work
-  starts as above. If not, nothing is sent.
-- **Nobody to ask.** The user is asked only at Send. A send with nobody
-  there to ask, such as a queued direct message the web client sends after
-  the page starts, or a Group envelope, gets no stamp above the setting: the
-  message is not sent, and says why.
+- **Above the setting.** The user is asked before such a stamp is made: the
+  web client says that the recipient asks a stamp above the setting, and how
+  long one takes on this device on average. If they agree, that message's
+  stamp is made as above. If not, nothing is sent.
+- **Nobody to ask.** A send with nobody there to ask, such as a Group
+  envelope or a queued direct message sent once the page is ready, gets no
+  stamp above the setting: the message is not sent, and says why.
 - **While it is made.** The message shows as not yet sent, with a bar of the
   tries made against the average, and the time the rest of the average takes
-  at this device's rate. Past the average, it says the stamp is taking longer
-  than the average. Each try is as likely to be good as the one before, so
-  the bar shows the work done, not how near the stamp is: more than a third
-  of stamps (e^−1, 37%) take longer than the average, one in seven more than
-  twice it, and one in a hundred more than 4.6 times it.
+  at this device's rate. Past the average, it says so. Each try is as likely
+  to be good as the one before, so the bar shows the work done, not how near
+  the stamp is: more than a third of stamps (e^−1, 37%) take longer than the
+  average, one in seven more than twice it, and one in a hundred more than
+  4.6 times it.
 - **What stops it.** There is no Cancel. Deleting a conversation stops the
   work on its messages' stamps, and they are not sent.
 - **No tickets given.** The web client asks no stamp of anyone, and field
