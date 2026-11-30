@@ -33,6 +33,23 @@ async function peerGot(text, from = 0) {
 }
 const eventCount = async () => (await events(base)).length;
 const opened = [];
+const stampingIn = (t) => t.page.evaluate(() => window.RetichatTest.client._stampingNow?.size ?? 0);
+// A stamp's time is random (about 2^cost tries, any of which may be the one):
+// one is sometimes done in under a second. A send that must be caught in the
+// middle of its stamp is sent again, as a new message, when its stamp was
+// done before it could be caught (at most four times).
+async function sendCaughtStamping(sender, watcher, label) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const text = `${label} (${attempt})`;
+    const from = await eventCount();
+    say(`${sender.name} sends (a stamp of ${COST}): ${text}:`, await sender.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, text]));
+    await until(async () => (await stampingIn(watcher)) > 0 || (await peerGot(text, from)), { timeout: 20000, what: `the stamp for "${text}"` });
+    if ((await stampingIn(watcher)) > 0 && !(await peerGot(text, from))) return { text, from };
+    say(`its stamp was done before it could be caught: sent again`);
+    await until(async () => (await mine(watcher, text))[0]?.status === DONE, { timeout: 60000, what: `"${text}" delivered` });
+  }
+  throw new Error(`no send of "${label}" was caught in the middle of its stamp`);
+}
 const workerLines = (t) => t.logs.filter((l) => l.includes('[worker]') || l.includes('[session]'));
 
 await serve(base, null); // this checkout
@@ -99,16 +116,15 @@ try {
   const estimate = await A.page.evaluate(async (c) => window.RetichatTest.client.stampEstimate(c), COST);
   say(`a stamp of ${COST}: about ${Math.round(estimate * 10) / 10} s here`);
   from = await eventCount();
-  const t3 = 'closed mid-send: from tab A';
   // B has the conversation open: what it draws is checked as well.
   await B.page.evaluate((p) => window.RetichatTest.app.openChat(p), peer);
   const markIn = (t, text) => t.page.evaluate((text) => {
     const row = [...document.querySelectorAll('.msg-row[data-msg-id]')].reverse().find((el) => el.textContent.includes(text));
     return row?.querySelector('.msg-status')?.getAttribute('data-msg-status') ?? null;
   }, text);
-  say(`A sends (a stamp of ${COST}):`, await A.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, t3]));
-  await until(async () => (await B.page.evaluate(() => window.RetichatTest.client._stampingNow?.size ?? 0)) > 0, { timeout: 15000, what: 'the stamping mark, in B' });
-  check(!(await peerGot(t3, from)), 'B shows the stamp A started being made (the peer does not have it yet)');
+  let t3;
+  ({ text: t3, from } = await sendCaughtStamping(A, B, 'closed mid-send: from tab A'));
+  check(true, 'B shows the stamp A started being made (the peer does not have it yet)');
   await until(async () => (await markIn(B, t3)) === 'stamping', { timeout: 5000, what: "the stamping mark in B's open chat" }).catch(() => null);
   check((await markIn(B, t3)) === 'stamping', "B's open chat draws the stamping mark on it");
   await A.page.close();
@@ -123,11 +139,9 @@ try {
   if (only === 'close') throw 'done';
 
   // ---- Reloading the only tab --------------------------------------------
-  from = await eventCount();
-  const t4 = 'reloaded mid-send: from tab B';
-  say(`B sends (a stamp of ${COST}):`, await B.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, t4]));
-  await until(async () => (await B.page.evaluate(() => window.RetichatTest.client._stampingNow?.size ?? 0)) > 0, { timeout: 20000, what: 'the stamp to start in B' });
-  check(!(await peerGot(t4, from)), 'the stamp is being made when B reloads');
+  let t4;
+  ({ text: t4, from } = await sendCaughtStamping(B, B, 'reloaded mid-send: from tab B'));
+  check(true, 'the stamp is being made when B reloads');
   const before = B.logs.length;
   await B.page.reload();
   say('B reloaded');

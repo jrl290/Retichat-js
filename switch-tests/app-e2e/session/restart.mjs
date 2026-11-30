@@ -38,12 +38,22 @@ try {
   await A.page.evaluate(() => window.RetichatTest.client.setMaxStampCost(30));
   await A.page.evaluate((p) => window.RetichatTest.addPeer(p), peer);
   await until(() => A.page.evaluate((p) => window.RetichatTest.contacts().some((r) => r.destHash.startsWith(p.slice(0, 12)) && r.hasPublicKey), peer), { timeout: 30000, what: "the peer's key" });
-  const from = (await events(base)).length;
-  const text = 'restarted: the browser closed while its stamp was made';
-  say('sends:', await A.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, text]));
-  await until(async () => (await A.page.evaluate(() => window.RetichatTest.client._stampingNow?.size ?? 0)) > 0, { timeout: 20000, what: 'the stamp to start' });
-  await wait(1500);
-  check(!(await peerGot(text, from)), 'its stamp is being made when the browser closes');
+  // A stamp's time is random: one done before the browser could close is
+  // sent again, as a new message (at most four times).
+  const stampingNow = () => A.page.evaluate(() => window.RetichatTest.client._stampingNow?.size ?? 0);
+  let from;
+  let text;
+  for (let attempt = 1; ; attempt++) {
+    from = (await events(base)).length;
+    text = `restarted: the browser closed while its stamp was made (${attempt})`;
+    say('sends:', await A.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, text]));
+    await until(async () => (await stampingNow()) > 0 || (await peerGot(text, from)), { timeout: 20000, what: 'the stamp to start' });
+    if ((await stampingNow()) > 0 && !(await peerGot(text, from))) break;
+    if (attempt === 4) throw new Error('no send was caught in the middle of its stamp');
+    say('its stamp was done before the browser could close: sent again');
+    await until(async () => (await mine(A, text))[0]?.status === 'proved', { timeout: 60000, what: `"${text}" delivered` });
+  }
+  check(true, 'its stamp is being made when the browser closes');
   const before = await mine(A, text);
   say('before the close:', JSON.stringify(before));
   await context.close();
