@@ -61,6 +61,11 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
   sent from another tab, say), each tab draws the rows it does not show yet,
   as a new message's event does (`_drawStoredMessages`). It uses the
   composer's own `_syncOpenChatMessages`, which adds only missing rows.
+- **The page's Content-Security-Policy, in the worker too.** A worker takes
+  its policy from its own script's headers, not the page's. .htaccess sets
+  the same policy on lib/session_worker.js as on index.html, so the worker,
+  which makes all of the client's connections, stays behind the same wall,
+  and a saved exchange the policy blocks is said as before.
 - **For DevTools:** `RetichatSession` in the worker (chrome://inspect/#workers)
   holds the session's RnsClient, storage and DistroManager, as `RetichatTest`
   does in a tab.
@@ -120,6 +125,7 @@ finding below.
 - `restart.mjs`: the browser closes while a stamp is being made. At the next open the session starts again from storage, the stamp is made again, and the message is delivered once.
 - `uiprobe.mjs`: the composer in a tab. Asked first, above the max stamp setting, with the time it takes here; drawn in both tabs; delivered; the answer drawn in both.
 - `misnamed.mjs`: a worker whose code is not its named version sends the tab to reload and runs no session.
+- `csp.mjs` (no rig): the client served with .htaccess's Content-Security-Policy on index.html and lib/session_worker.js, its config.json naming an exchange the policy does not allow. The browser refuses the worker, and the page says so under the status dot, as today. With the policy on index.html alone, the worker connects anywhere: the header on the worker's script is what keeps the policy's wall (.htaccess).
 - `profile.mjs`, from main (f550fce) and from web-stamps (8a54654):
   - upgrade with today's tab still open: web-session waits, and "Use here" moves the session across;
   - the same identity, contacts and messages, and localStorage byte for byte unchanged;

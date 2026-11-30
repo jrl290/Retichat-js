@@ -111,6 +111,11 @@ import {
 // another version that still runs has stopped, and written all it had,
 // first.
 const SESSION_VERSION_URL = new URL("lib/session_version.js", import.meta.url);
+// The site's config.json, beside app.js, wherever this runs: in the session's
+// shared worker (lib/session_worker.js) a bare "./config.json" would be
+// lib/config.json, which is not there, and loadConfig would use the defaults
+// (retichat.com).
+const CONFIG_URL = new URL("config.json", import.meta.url);
 // The worker: how its session stops for another version (set below, with
 // the session).
 let sessionStepDown = null;
@@ -435,10 +440,7 @@ async function loadConfig() {
     const cfg = { ...DEFAULT_CONFIG };
     let configDisplayName = null;
     try {
-        // Beside app.js, wherever this runs: in the session's shared worker
-        // (lib/session_worker.js) a bare "./config.json" is lib/config.json,
-        // which is not there, and the defaults (retichat.com) would be used.
-        const resp = await fetch(new URL("config.json", import.meta.url));
+        const resp = await fetch(CONFIG_URL);
         if (resp.ok) {
             const json = await resp.json();
             if (json.exchangeUrl) cfg.exchangeUrl = json.exchangeUrl;

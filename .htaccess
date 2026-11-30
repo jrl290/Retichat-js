@@ -75,9 +75,12 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 # this page (AttachmentUrls types every object URL as an image, audio or video,
 # or a download: 8757c37). A blob document opened in a tab inherits the policy
 # of the page that made it, so a script-typed attachment that got past that
-# would still be refused here. Set on the app's document only (<Files>): the
-# retichat.com docroot is shared with the PHP exchange (/reticulum) and other
-# content, which this policy must not touch.
+# would still be refused here. Set on the app's document, and on the script
+# of the session's shared worker (lib/session_worker.js), which makes all of
+# the client's connections and takes its policy from its own script's
+# headers (LXMF_BEHAVIOUR.md §11.1), and on nothing else: the retichat.com
+# docroot is shared with the PHP exchange (/reticulum) and other content,
+# which this policy must not touch.
 #
 #   default-src 'self'      anything not named below: this origin only
 #   script-src              this origin, the importmap's one CDN (esm.sh), and
@@ -110,9 +113,9 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 # securitypolicyviolation, so a page that does not boot under it is never
 # deployed. verify-deploy.sh does not yet check that the header is live.
 <IfModule mod_headers.c>
-  <Files "index.html">
+  <FilesMatch "^(index\.html|session_worker\.js)$">
     Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-Q1V/U1pbqB3yAXDMWmJF+96Zg+ED2gANG75QBsnH7nk=' https://esm.sh; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://retichat.com/reticulum/ https://selectivesubconscious.com/reticulum/ https://esm.sh; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-  </Files>
+  </FilesMatch>
 </IfModule>
 
 # ES modules must be served with a JavaScript MIME type or the browser refuses
