@@ -24,7 +24,7 @@ const hex = (s) => Buffer.from(s, 'utf8').toString('hex');
 let fails = 0;
 const check = (ok, what) => { say(ok ? 'PASS' : 'FAIL', what); if (!ok) fails++; };
 const statusOf = (t) => t.page.evaluate(() => window.RetichatTest?.client?.status ?? null);
-const mine = (t, text) => t.page.evaluate(([p, text]) => (window.RetichatTest.messages(p) || []).filter((m) => m.content === text).map((m) => ({ status: m.status, id: m.id })), [peer, text]);
+const mine = (t, text) => t.page.evaluate(([p, text]) => (window.RetichatTest.messages(p) || []).filter((m) => m.content === text).map((m) => ({ status: m.status, id: m.id, hash: m.lxmfHash ?? null })), [peer, text]);
 const peerGot = async (text, from) => (await events(base)).slice(from).some((e) => e.event === 'message' && e.content?.startsWith(hex(text)));
 const tabs = [];
 try {
@@ -69,6 +69,10 @@ try {
   check(A.logs.some((l) => l.includes('The session runs in the site')), 'a new shared worker started the session again');
   await until(() => peerGot(text, from), { timeout: 120000, what: 'the peer to get the message' });
   check(true, 'the message whose stamp was cut off was stamped again and sent');
+  // The same message as before the browser closed (its hash), so the
+  // Distro's sent copy owed then names what the peer got.
+  const got = (await events(base)).slice(from).find((e) => e.event === 'message' && e.content?.startsWith(hex(text)));
+  check(Boolean(before[0]?.hash) && got?.hash === before[0].hash, `the same message as first handed on (${before[0]?.hash?.slice(0, 12)}, got ${got?.hash?.slice(0, 12)})`);
   await until(async () => (await mine(A, text))[0]?.status === 'proved', { timeout: 60000, what: 'it delivered' });
   check((await mine(A, text)).length === 1, 'shown delivered, once');
   await context.close();

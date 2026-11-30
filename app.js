@@ -4376,9 +4376,17 @@ const RnsClient = {
      */
     async _dispatchMessage(contact, outMsg) {
         const content = outMsg.content;
+        // §11.1: a DM carried on after the session stopped in the middle of
+        // its stamp (_dispatchQueued) goes as the same message it was first
+        // handed on as: its signer, name, time and ticket, so its hash is the
+        // one recorded then, which the Distro's sent copy owed then names (it
+        // is not owed again). Its signer gone (a distro removed meanwhile),
+        // it is a new message from the current sender.
+        const resumed = outMsg.resumed === true && typeof outMsg.lxmfTimestamp === "number" && outMsg.lxmfTicket && outMsg.lxmfHash
+            ? this._signerFor(outMsg.srcHash) : null;
         // Signed as whoever sends it now, which a record queued before
         // connect() could not know.
-        const signer = this.sendingIdentity();
+        const signer = resumed ?? this.sendingIdentity();
         // DISPLAY_NAMES.md §4.1: whether this message carries the Message
         // Display Name (0xD1) is decided here, once, for the source it is
         // signed as, and kept on the record. The direct send (_sendPacket)
@@ -4386,12 +4394,12 @@ const RnsClient = {
         // there, so they carry identical bytes and one message hash — the
         // copy of a message the recipient already has is still a duplicate
         // (LxmfSeen).
-        const lxmfName = this._decideMessageName(signer.hash, contact.destHash);
+        const lxmfName = resumed ? outMsg.lxmfName : this._decideMessageName(signer.hash, contact.destHash);
         // Not yet sent while a stamp of work is to be made (§8.4, sendMessage).
         const asked = this._lxmf?.costAskedBy?.(contact.destHash) ?? null;
         const waitsForStamp = asked !== null && !this._lxmf.ticketFor?.(contact.destHash) && asked <= (outMsg.stampAllowed ?? this.maxStampCost?.() ?? Infinity);
         const status = waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" };
-        MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName });
+        MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName, resumed: undefined });
         if (outMsg.status !== status.status) this._onMsg.forEach(fn => fn(null, contact.destHash));
 
         // The propagated copy goes once: at once when the direct attempt
@@ -4439,7 +4447,8 @@ const RnsClient = {
                     propagate();
                     const nothingLeft = this._sendTransfers.legFailed(msgId, "direct");
                     if (copyWentEarlier && nothingLeft) this._failSending(contact.destHash, msgId);
-                }
+                },
+                resumed ? { sender: signer, timestamp: outMsg.lxmfTimestamp, ticket: outMsg.lxmfTicket, hash: outMsg.lxmfHash } : null
             );
             this._sendTransfers.openLeg(outMsg.id, "direct");
             directDispatched = true;
@@ -4460,7 +4469,7 @@ const RnsClient = {
         // now: the direct attempt packed M above, and a message with none
         // is packed here first as its propagated copy will be (_sentHashFor).
         const sender = this.sendingIdentity();
-        if (sender.isDistro && contact.destHash !== sender.hash) {
+        if (sender.isDistro && contact.destHash !== sender.hash && !resumed) {
             this._sentHashFor(contact, outMsg).then((hash) => this._sendDistroSentCopy(contact.destHash, "", content, { hash })).catch(error => {
                 console.warn(`[distro] ⚠️ Sent-copy to the distro for ${contact.destHash.slice(0,8)} failed:`, error.message);
                 Harness.error("distro-sent-copy", error);
@@ -5065,12 +5074,14 @@ const RnsClient = {
         // initialization does (below): no message fails because its tab
         // closed, and nothing is lost by starting the work again, as each try
         // is a fresh draw (§8.5). A yes to a stamp above the setting stays
-        // with it (stampAllowed, §8.4).
+        // with it (stampAllowed, §8.4). It goes as the same message
+        // (_dispatchMessage, resumed): the Distro's sent copy, owed when it
+        // was first handed on, already names it.
         for (const contact of ContactStore.getAll()) {
             for (const msg of MsgStore.get(contact.destHash)) {
                 const waiting = (msg.status === "queued" && msg.waitFor === "stamp") || (msg.status === "sending" && msg.stamping);
                 if (msg.dir !== "out" || !waiting || this._stampingSends.has(msg.id)) continue;
-                MsgStore.update(contact.destHash, msg.id, { status: "queued", waitFor: "init", stamping: false });
+                MsgStore.update(contact.destHash, msg.id, { status: "queued", waitFor: "init", stamping: false, resumed: true });
                 console.log(`[retichat] ⛏️ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: its stamp was being made when the session stopped — it carries on, its stamp started again`);
                 this._onMsg.forEach(fn => fn(null, contact.destHash));
             }
@@ -6404,11 +6415,14 @@ const RnsClient = {
     },
 
     /** Core packet send: packs, sends, tracks proof, calls back. */
-    async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError) {
-        const ticket = newNotificationTicket();
+    async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError, same = null) {
+        // `same`: the message as it was first packed (a DM carried on,
+        // _dispatchMessage): its signer, time and ticket, and the hash they
+        // made.
+        const ticket = same?.ticket ?? newNotificationTicket();
         // Sign and address as the distro when one is loaded, so the recipient's
         // reply reaches every device rather than just this one.
-        const sender = this.sendingIdentity();
+        const sender = same?.sender ?? this.sendingIdentity();
         // DISPLAY_NAMES.md §4.1: the 0xD1 decided once for this message and
         // kept on its record (_dispatchMessage). None on a record without a
         // decision.
@@ -6420,8 +6434,11 @@ const RnsClient = {
             // the bytes this tab holds now (the send put them there;
             // _dispatchQueued warms a queued one's).
             message = await this._packDM(contactHash, sender, {
-                content, timestamp: Date.now() / 1000, ticket, name: record?.lxmfName, attachments: this._attachmentFieldNow(record),
+                content, timestamp: same?.timestamp ?? Date.now() / 1000, ticket, name: record?.lxmfName, attachments: this._attachmentFieldNow(record),
             });
+            if (same && message.hashHex !== same.hash) {
+                console.warn(`[retichat] ⚠️ ${messageId.slice(0,8)} to ${contactHash.slice(0,8)}, carried on, packed as a different message (${message.hashHex.slice(0,12)}, was ${same.hash.slice(0,12)}): the Distro's sent copy names the earlier one`);
+            }
         } catch (e) {
             MsgStore.update(contactHash, messageId, { sendError: e.message });
             if (onError) onError(messageId);
