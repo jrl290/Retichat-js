@@ -4464,6 +4464,8 @@ const RnsClient = {
         }
         if (settled(stored())) return;
         await this._rememberLxmfKey(fromHex(contact.publicKey));
+        // A direct proof that landed during that wait: nothing to upload.
+        if (settled(stored())) return;
         const outgoing = this._lxmf.send(message, { method: "propagated" });
         // Until it is handed on, a direct proof stops it (_dispatchMessage).
         this._propagationCopies.set(outMsg.id, outgoing);

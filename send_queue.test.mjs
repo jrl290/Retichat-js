@@ -151,6 +151,8 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], metho
         _pendingPacketHashes: new Map(),
         // The transfers a send waits on (lib/send_progress.js), on no clock.
         _sendTransfers: new SendTransfers(),
+        // The propagated copies being made ready, which a direct proof cancels.
+        _propagationCopies: new Map(),
         _onSendProgress: [],
         // Display names (DISPLAY_NAMES.md §4.1) are pinned in display_names_wiring.test.mjs.
         _decideMessageName: () => ABSENT,
@@ -309,26 +311,53 @@ test("a registration from an interface disconnect() stopped does not initialize 
 // ── C: the propagated copy is parked, never dropped ─────────────────────────
 
 /**
+ * lib/lxmf's OutgoingMessage as app.js meets it: done once it failed or was
+ * delivered, and heard no more; `uploading` once its upload was handed to
+ * the link; cancel(why) stops a send not yet handed on, which fails
+ * "cancelled", and does nothing to one uploading or done
+ * (OutgoingMessage.cancel).
+ */
+function outgoingStandIn() {
+    const outgoing = new Emitter();
+    outgoing.uploading = false;
+    outgoing.done = false;
+    const emit = outgoing.emit.bind(outgoing);
+    outgoing.emit = (event, ...args) => {
+        if (outgoing.done) return;
+        if (event === "failed") outgoing.error = args[0];
+        if (event === "failed" || event === "delivered") outgoing.done = true;
+        emit(event, ...args);
+    };
+    outgoing.cancel = (why) => {
+        if (outgoing.done || outgoing.uploading) return false;
+        outgoing.emit("failed", new ReticulumError("cancelled", why));
+        return true;
+    };
+    return outgoing;
+}
+
+/**
  * lib/lxmf's client as app.js sends with it: every message it is given, and
  * how. `node` is what its sends find at the propagation node: "unreachable"
  * (each fails before its upload began, as when no link to the node can be
- * made), "takes" (each is uploaded and taken), or "manual" (the test answers
- * each outgoing message itself).
+ * made), "takes" (each is uploaded and taken, unless it was cancelled
+ * first), or "manual" (the test answers each outgoing message itself).
+ * `uploads` are the copies handed to it, `uploaded` those whose upload went.
  */
 function lxmfStandIn(node = "unreachable") {
     const sent = [];
     const client = {
         node,
         send(message, { method }) {
-            const outgoing = new Emitter();
-            outgoing.uploading = false;
+            const outgoing = outgoingStandIn();
             sent.push({ message, method, outgoing });
             if (client.node === "unreachable") queueMicrotask(() => outgoing.emit("failed", new ReticulumError("unknown-destination", "no key is known for the propagation node")));
-            else if (client.node === "takes") queueMicrotask(() => { outgoing.uploading = true; outgoing.emit("sent"); });
+            else if (client.node === "takes") queueMicrotask(() => { if (outgoing.done) return; outgoing.uploading = true; outgoing.emit("sent"); });
             return outgoing;
         },
     };
-    return { client, sent, uploads: () => sent.filter((s) => s.method === "propagated") };
+    const uploads = () => sent.filter((s) => s.method === "propagated");
+    return { client, sent, uploads, uploaded: () => uploads().filter((s) => s.outgoing.uploading) };
 }
 
 const PROPAGATION_METHODS = [
@@ -508,28 +537,56 @@ test("a propagation proof never downgrades a direct proof", async () => {
     const c = makePropagationClient({ node: "manual", contacts: [alice] });
     const m = sendingRecord(c, alice, "both ways");
     await c.self._propagateMessage(alice, m);
-    c.MsgStore.updateStatus(alice.destHash, m.id, "proved"); // the direct proof wins the race
     const [{ outgoing }] = c.uploads();
-    outgoing.uploading = true;
+    outgoing.uploading = true; // handed on: a direct proof cannot stop it now
+    c.MsgStore.updateStatus(alice.destHash, m.id, "proved"); // the direct proof wins the race
     outgoing.emit("sent");
     await afterLinkEvents();
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "proved");
 });
 
+/** `c`'s real _dispatchMessage over a direct attempt that only `prove()` answers. */
+async function dispatchedDirect(c, contact, content) {
+    c.self._dispatchMessage = dispatcher(c);
+    const direct = {};
+    c.self._sendPacket = async (hash, key, body, id, onProof) => { direct.prove = () => onProof(id); };
+    const m = sendingRecord(c, contact, content);
+    await c.self._dispatchMessage(contact, m);
+    return { m, direct };
+}
+
 test("a direct proof that lands while the copy is made stops the upload", async () => {
-    // Until the switch the check came after the propagation link was up,
-    // the long wait; now lib/lxmf brings its own link up after the hand-over
-    // (see "For the switch session"). Here the proof lands in the last wait
-    // before the hand-over.
+    // Until the switch the record was checked again once the propagation
+    // link was up, the long wait. Now lib/lxmf brings its own link up after
+    // the hand-over, and the direct proof cancels the copy there (the next
+    // test). Here the proof lands in the app's own last wait before the
+    // hand-over (see "For the switch session").
     const alice = contactFor(peer);
     const c = makePropagationClient({ node: "takes", contacts: [alice] });
-    const m = sendingRecord(c, alice, "proved meanwhile");
+    const { m, direct } = await dispatchedDirect(c, alice, "proved meanwhile");
     // The proof lands while the copy's key is handed to the endpoint, the last step before it goes.
-    c.self._rememberLxmfKey = async () => { c.MsgStore.updateStatus(alice.destHash, m.id, "proved"); };
-    await c.self._propagateMessage(alice, m);
+    c.self._rememberLxmfKey = async () => { direct.prove(); };
+    await c.self._propagateMessage(alice, m); // the copy goes, as the fallback sends it
     await afterLinkEvents();
-    assert.equal(c.uploads().length, 0, "no upload of a delivered message");
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "proved");
+    assert.equal(c.lxmf.uploaded().length, 0, "no upload of a delivered message");
+});
+
+test("a direct proof that lands while lib/lxmf makes the copy ready cancels it before it goes", async () => {
+    const alice = contactFor(peer);
+    const c = makePropagationClient({ node: "manual", contacts: [alice] });
+    const { m, direct } = await dispatchedDirect(c, alice, "proved while its copy is made ready");
+    await c.self._propagateMessage(alice, m); // the copy goes, as the fallback sends it
+    const [{ outgoing }] = c.uploads();
+    assert.equal(c.self._propagationCopies.get(m.id), outgoing, "kept while lib/lxmf makes it ready");
+    direct.prove();
+    await afterLinkEvents();
+    assert.equal(outgoing.error?.code, "cancelled", "stopped before it was handed to the link");
+    assert.equal(c.lxmf.uploaded().length, 0, "no upload of a delivered message");
+    assert.equal(c.self._propagationCopies.has(m.id), false, "forgotten once it failed");
+    const [stored] = c.MsgStore.get(alice.destHash);
+    assert.equal(stored.status, "proved", "the cancelled copy fails nothing");
+    assert.notEqual(stored.waitFor, "propagation", "and parks nothing for a flush");
 });
 
 function parkedRecords(c, contact, texts) {

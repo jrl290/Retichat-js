@@ -478,10 +478,11 @@ function compile(signature, env) {
 /**
  * The real RnsClient.connect() up to the exchange interface: `held` is
  * ActiveTab.held, and `takenOverWhileLoading` drops it while the config
- * loads. lib/lxmf's client's constructor ends the run once the endpoint has
- * its interface (which registers only when connect() ends, iface.start()).
+ * loads; `storage` is the page's localStorage. lib/lxmf's client's
+ * constructor ends the run once the endpoint has its interface (which
+ * registers only when connect() ends, iface.start()).
  */
-async function runConnect({ held, takenOverWhileLoading = false }) {
+async function runConnect({ held, takenOverWhileLoading = false, storage = undefined }) {
     const made = [];
     let configLoads = 0;
     const STOP = new Error("the interface exists (the test stops here)");
@@ -508,6 +509,7 @@ async function runConnect({ held, takenOverWhileLoading = false }) {
         Rfed: { propagationAddress: () => "c".repeat(32) },
         addressHexOf: () => "",
         fromHex: (hex) => hex,
+        localStorage: storage,
     };
     const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => null,
         _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {} };
@@ -540,4 +542,30 @@ test("no tab registers with the exchange before it holds the lock", async () => 
     assert.match(extractMethod("async _enterApp()"), /await ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\);/);
     assert.equal((app.match(/ActiveTab\.start\(\(\) => RnsClient\.connect\(\)\)/g) ?? []).length, 2);
     assert.doesNotMatch(app, /await RnsClient\.connect\(/, "every connect goes through ActiveTab");
+});
+
+/** A browser's localStorage holding `items`: its keys are what Object.keys gives. */
+function browserStorage(items) {
+    const storage = {};
+    Object.defineProperties(storage, {
+        getItem: { value: (key) => (Object.hasOwn(storage, key) ? storage[key] : null) },
+        setItem: { value: (key, value) => { storage[key] = String(value); } },
+        removeItem: { value: (key) => { delete storage[key]; } },
+    });
+    return Object.assign(storage, items);
+}
+
+test("connect() takes away the session a build before 2026-10-14 kept in localStorage, and nothing else", async () => {
+    // Those builds kept the exchange session, its token in plain text, as
+    // rns_exchange_creds_<hash16>, and took it away at each connect. lib/post
+    // keeps nothing there (post_interface_signed.test.mjs), so app.js does.
+    const storage = browserStorage({
+        rns_exchange_creds_0123456789abcdef: JSON.stringify({ token: "a".repeat(64), interval: 2000 }),
+        rns_exchange_creds_fedcba9876543210: "{}",
+        retichat_contacts_v2: "[]",
+        retichat_groups_v1: "[]",
+    });
+    const run = await runConnect({ held: true, storage });
+    assert.equal(run.outcome, run.STOP, "as far as its interface");
+    assert.deepEqual(Object.keys(storage).sort(), ["retichat_contacts_v2", "retichat_groups_v1"]);
 });

@@ -338,6 +338,7 @@ async function makeDmClient(iface) {
         ownHash: lxmfHash(me), _iface: iface, _lxmf: lxmf, _initialized: true, _onMsg: [], _onSendProgress: [],
         _decideMessageName: () => ABSENT, _recordNameDelivered() {},
         _pendingTimeouts: new Map(), _pendingTickets: new Map(), _sendTransfers: new SendTransfers(),
+        _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
         _cfg: { propagationNodeHash: "b".repeat(32) },
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
         _rememberLxmfKey: async () => {},

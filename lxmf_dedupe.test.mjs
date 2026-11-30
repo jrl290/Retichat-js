@@ -39,7 +39,7 @@ import {
     Field, KEPT, DELIVERY_LIMIT_BYTES, packMessage, readMessage, newNotificationTicket, notificationTicketOf, lxmfData, transientIdOf, reactionField,
 } from "./lib/lxmf/index.js";
 import { addressHexOf } from "./lib/hashes.js";
-import { setAttachmentFields } from "./lib/message_fields.js";
+import { readReaction, setAttachmentFields } from "./lib/message_fields.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import { applyGroupFields } from "./lib/retichat_field.js";
 import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
@@ -87,6 +87,7 @@ function makeSender({ storage, me }) {
         _onMsg: [],
         _pendingTickets: new Map(),
         _sendTransfers: new SendTransfers(),
+        _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
         _cfg: { propagationNodeHash: "b".repeat(32) },
         _lxmf: client,
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
@@ -193,7 +194,7 @@ test("a delivery notification for the propagated copy proves the record: it carr
 
     // The peer got the copy and answers with its ticket and no content; the
     // notification lib/lxmf recognised is matched to the pending direct attempt.
-    install(s.self, { MsgStore: s.MsgStore, notificationTicketOf, toHex, console: quiet }, ["_onDeliveryNotification({ message })"]);
+    install(s.self, { MsgStore: s.MsgStore, notificationTicketOf, readReaction, toHex, console: quiet }, ["_onDeliveryNotification({ message })"]);
     const notification = await packMessage({ source: peer, destinationHash: fromHex(lxmfHash(me)), sourceHash: fromHex(contact.destHash),
         timestamp: Date.now() / 1000, fields: new Map([[Field.TICKET, ticket]]) });
     s.self._onDeliveryNotification({ message: notification });

@@ -219,6 +219,13 @@ test("a payload whose text cannot be read is still no message, and msgpack that 
     const bad = concat(p.subarray(0, 96), Uint8Array.of(0x94, 0xcb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0x00, 0xd4, 0x01, 0x00, 0x80));
     assert.equal(await readMessage(bad), null);
     await assert.rejects(readMessage(concat(p.subarray(0, 96), Uint8Array.of(0xc1))), PayloadRefused);
+    // Fields that are not msgpack at all, or cut short, refuse the payload
+    // whole, its text with it (LXMF_BEHAVIOUR.md §5.4; switch-tests/
+    // SWITCH_ANSWERS.md, decision 3). Until the switch the text was kept.
+    const text = Uint8Array.of(0x94, 0xcb, 0, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0x00, 0xc4, 0x02, 0x68, 0x69);
+    assert.ok((await readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0x80)))).content.length === 2, "control: with an empty map it is a message");
+    await assert.rejects(readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0xc1))), PayloadRefused, "a 0xc1 for the fields");
+    await assert.rejects(readMessage(concat(p.subarray(0, 96), text, Uint8Array.of(0x81, 0x05))), PayloadRefused, "a fields map cut short");
 });
 
 // ── field keys as the phones read them (RFed SPEC §17.14) ──────────────────

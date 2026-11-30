@@ -35,7 +35,7 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { Medium, addClient, introduce } from "./lxmf-tests/helpers.js";
-import { Identity } from "./lib/reticulum/index.js";
+import { Identity, ReticulumError } from "./lib/reticulum/index.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { decode, encode } from "./lib/reticulum/msgpack.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
@@ -131,6 +131,9 @@ test("the propagation node's announced limits are read from its announce ([3] pe
  * lib/lxmf's client as app.js sends with it: every message it is given, how,
  * and its outgoing message, which the test answers. With `auto`, a direct
  * send stays unanswered and a propagated one is taken by the node at once.
+ * Its outgoing message is done once it failed or was delivered, and heard no
+ * more; cancel(why) stops one not yet handed to the link, which fails
+ * "cancelled" and is never uploaded (lib/lxmf OutgoingMessage.cancel).
  */
 function lxmfStandIn({ auto = true } = {}) {
     const sent = [];
@@ -139,11 +142,23 @@ function lxmfStandIn({ auto = true } = {}) {
         send(message, { method }) {
             const outgoing = new Emitter();
             outgoing.uploading = false;
+            outgoing.done = false;
+            const emit = outgoing.emit.bind(outgoing);
+            outgoing.emit = (event, ...args) => {
+                if (outgoing.done) return;
+                if (event === "failed" || event === "delivered") outgoing.done = true;
+                emit(event, ...args);
+            };
+            outgoing.cancel = (why) => {
+                if (outgoing.done || outgoing.uploading) return false;
+                outgoing.emit("failed", new ReticulumError("cancelled", why));
+                return true;
+            };
             const entry = { message, method, outgoing };
             entry.prove = () => outgoing.emit("delivered", "proof");
             entry.fail = (error = new Error("the delivery link closed")) => outgoing.emit("failed", error);
-            entry.uploaded = () => { outgoing.uploading = true; outgoing.emit("sent"); };
-            entry.uploadFailed = (error) => { outgoing.uploading = true; outgoing.emit("failed", error); };
+            entry.uploaded = () => { if (outgoing.done) return; outgoing.uploading = true; outgoing.emit("sent"); };
+            entry.uploadFailed = (error) => { if (outgoing.done) return; outgoing.uploading = true; outgoing.emit("failed", error); };
             sent.push(entry);
             if (auto && method === "propagated") queueMicrotask(entry.uploaded);
             return outgoing;
@@ -178,6 +193,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         _initialized: initialized, _onMsg: [], _onSendProgress: [], _onAttachmentState: [],
         _pendingTickets: new Map(), _pendingTimeouts: new Map(),
         _sendTransfers: new SendTransfers(),
+        _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
         _cfg: { propagationNodeHash: "b".repeat(32), propagationLimits: perSyncKb === null ? null : { perTransferKb: 256, perSyncKb } },
         _lxmf: lxmf.client,
         _exchangeIsDown: () => false,
@@ -627,7 +643,7 @@ function dispatcher() {
     };
     const transfers = new SendTransfers({ now: clock.now });
     const self = {
-        _onMsg: [], _pendingTimeouts: new Map(), _sendTransfers: transfers,
+        _onMsg: [], _pendingTimeouts: new Map(), _sendTransfers: transfers, _propagationCopies: new Map(),
         _decideMessageName: () => null, _recordNameDelivered() {},
         sendingIdentity: () => ({ hash: "a".repeat(32), isDistro: false }),
     };

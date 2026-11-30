@@ -117,7 +117,7 @@ async function network() {
                 return true;
             },
             _handleChannelPacket: () => assert.fail("no /channel/delivery here"),
-        }, { Rfed, DistroManager, Harness, Buffer, console: log }, ["_onRfedLinkPush(link, path, data)"]);
+        }, { Rfed, DistroManager, Harness, Buffer, console: log }, ["_onRfedLinkPush(link, path, data)", "_servePushes(link)"]);
         return {
             me, storage, side, logs, emitted, distroBlobs, address: side.client.address,
             /** rfed pushes `blob` as `/lxmf/delivery bin`: the page's answer. */
@@ -126,6 +126,8 @@ async function network() {
             pushNow: (blob) => Promise.resolve(self._onRfedLinkPush(null, "/lxmf/delivery", blob)),
             /** rfed sends `data` on `path` (a push's form or not): the page's answer. */
             send: (path, data) => run(Promise.resolve(self._onRfedLinkPush(null, path, data))),
+            /** The page serves the pushes on its rfed.link `link` (_servePushes). */
+            serve: (link) => self._servePushes(link),
             fetch: () => run(side.client.fetch()),
         };
     }
@@ -284,7 +286,7 @@ test("a distro push still goes to the distro's handler, untouched; a push for ne
     assert.deepEqual(plain.distroBlobs, []);
 });
 
-test("a push not in the standard's form is answered invalid and handed to no one; so is a path no push has", async () => {
+test("a push not in the standard's form is answered invalid and handed to no one", async () => {
     const net = await network();
     const distro = await Identity.create();
     const p = await net.page({ distro });
@@ -292,15 +294,45 @@ test("a push not in the standard's form is answered invalid and handed to no one
     for (const data of ["a str, not a bin", Buffer.alloc(16, 7), [Buffer.alloc(32, 7)], null]) {
         assert.deepEqual(await p.send("/lxmf/delivery", data), INVALID, `/lxmf/delivery ${JSON.stringify(data)}`);
     }
+    assert.deepEqual(p.distroBlobs, []);
+    assert.deepEqual(p.emitted, []);
+    assert.equal(p.logs.filter((l) => l.includes("not in the standard's form — answered invalid")).length, 4, "each said");
+});
+
+test("a path no push has is not served on rfed.link: the node's request gets no answer, and nothing is handed on", async () => {
+    // A link answers only the paths it serves, and RFed.md §3.4 counts no
+    // answer within Reticulum's own request timeout as not delivered
+    // (switch-tests/SWITCH_ANSWERS.md, decision 1; until then: [false, "invalid"]).
+    const net = await network();
+    const distro = await Identity.create();
+    const p = await net.page({ distro });
+    // The device's rfed.link: the page opens it and serves the pushes on it, the node pushes on it.
+    const rfed = net.medium.add("rfed");
+    const rfedDest = await rfed.endpoint.addDestination(await Identity.create(), "rfed.link", { acceptLinks: true });
+    let nodeEnd = null;
+    rfedDest.on("link", (link) => (nodeEnd = link));
+    await p.side.endpoint.remember({ publicKey: rfedDest.identity.publicKey, name: "rfed.link" });
+    const link = p.side.endpoint.openLink(rfedDest.hash);
+    await net.medium.advance(1);
+    p.serve(link);
+    await net.medium.advance(1);
     // The pushes of the old protocol, and a path that is no push at all.
     const blob = await net.held(p, "on an old path");
     for (const path of ["/delivery", "/notify", "/propagation/stream/open"]) {
-        assert.deepEqual(await p.send(path, blob), INVALID, path);
+        const request = nodeEnd.request(path, blob);
+        const outcome = request.response.then(() => "answered", (e) => e.code);
+        await net.medium.advance(30);
+        assert.equal(await outcome, "timeout", `${path}: no answer`);
     }
     assert.deepEqual(p.distroBlobs, []);
     assert.deepEqual(p.emitted, []);
-    assert.equal(p.logs.filter((l) => l.includes("not in the standard's form — answered invalid")).length, 7, "each said");
+    assert.ok(!p.logs.some((l) => /rfed\.link push \/(delivery|notify|propagation)/.test(l)), "the page never heard them");
     assert.equal(p.side.client.held.has(toHex(await transientIdOf(blob))), false, "nothing was taken");
+    // The same link serves the push's own path.
+    const push = nodeEnd.request("/lxmf/delivery", blob);
+    await net.medium.advance(5);
+    assert.deepEqual((await push.response).data, HELD);
+    assert.deepEqual(p.emitted, ["on an old path"]);
 });
 
 test("nothing binds rfed.link for the pushes: version 3 has no stream to open, and the page asks for none", () => {
