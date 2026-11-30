@@ -7305,13 +7305,12 @@ const RnsClient = {
             this._groupFallbacks.prove(deliveryKey);
             console.log(`[retichat] 👥 Group delivery fulfilled for ${memberHash.slice(0,8)} via ${method}`);
         };
-        let direct = null;
-        const propagate = () => {
+        // `sent`: the direct message as it went (LXMF_BEHAVIOUR.md §8.4: the
+        // copy carries its stamp, or none when it went with none); null when
+        // there is none to follow, and lib/lxmf stamps the copy itself.
+        const propagate = (sent = null) => {
             if (evidence.settled || !this._lxmf) return;
-            // The same message as the direct one, its stamp too
-            // (LXMF_BEHAVIOUR.md §8.4), or none when that went with none.
-            const same = direct ? direct.message : message;
-            const copy = this._lxmf.send(same, { method: "propagated", ...(direct && !same.stamp ? { stamp: null } : {}) });
+            const copy = this._lxmf.send(sent ?? message, { method: "propagated", ...(sent && !sent.stamp ? { stamp: null } : {}) });
             copy.once("sent", () => fulfill("propagation"));
             copy.once("failed", (error) => console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error));
         };
@@ -7320,10 +7319,16 @@ const RnsClient = {
             propagate();
             return evidence.promise;
         }
-        direct = this._lxmf.send(message, { method: "direct" });
+        const direct = this._lxmf.send(message, { method: "direct" });
         // LXMF_BEHAVIOUR.md §8.4: the fallback's wait starts once the
-        // envelope's stamp, if it takes one, is made.
-        direct.ready.then(() => this._groupFallbacks.schedule(deliveryKey, 5_000, propagate), () => {}); // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
+        // envelope's stamp, if it takes one, is made. A stamp that could not
+        // be made leaves the copy to make its own, as the fallback always
+        // went whatever became of the direct send; a cancelled one sends
+        // nothing.
+        direct.ready.then(
+            (sent) => this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate(sent)), // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
+            (error) => { if (error?.code !== "cancelled") this._groupFallbacks.schedule(deliveryKey, 5_000, () => propagate()); },
+        );
         direct.once("delivered", () => fulfill("direct"));
         direct.once("failed", (error) => console.warn(`[retichat] 👥 Direct group delivery to ${memberHash.slice(0,8)} failed:`, error?.message ?? error));
         return evidence.promise;
