@@ -564,6 +564,136 @@
     }
    ]
   },
+  "field_keys": {
+   "pins": "9 which keys are field numbers",
+   "how": "Each message has one field, under a key written byte by byte, and is given to LXMF's own delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what LXMF found: the field numbers among 0, 1, 5, 6, 7 and 12 that its fields answer to, and whether it remembered the ticket. 'web_client_fields' is the field numbers the web client reads by LXMF_BEHAVIOUR.md 9.",
+   "cases": [
+    {
+     "what": "the ticket under 0c",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6281c3a7a71830084c0e87896050c37387172b1f108e43cf56882dd37464b8728b42baf4bf23421defa28409f7beffbe5473ba26aa431c00e083f402f4af0a9dd0194cb41daac4f14900000c400c40548656c6c6f810c92ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "22c78621e3690b1037e47ee3ad4959b4a997b62cba99ad088b9da7a463814e38",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": [
+      12
+     ]
+    },
+    {
+     "what": "the ticket under cc 0c, a uint 8",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628c509473414b4423e211dd661128fa4c7db9272c43b3a250d448ae63054ae90f3c3f6ef7c65a6e7ab047703fad69977342a3845cfd6747a7888f650c6f641480f94cb41daac4f14900000c400c40548656c6c6f81cc0c92ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "15c97cb5eac238fd730330a601f6768bb02afcb34330ced5e0328d585d9884de",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": [
+      12
+     ]
+    },
+    {
+     "what": "the ticket under a uint 64",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628219f4188dea934c9264f7d54aeeb4826c252f6710a1d306b4447953ba9c2421808de2154b0d5be996e60d4875905a0103949edb926fc71b488d31058c473b90794cb41daac4f14900000c400c40548656c6c6f81cf000000000000000c92ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "7583c3f973578ecae5c313b82ebbaf2fb6920d80089f6d28dba5a866b59a5b51",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": [
+      12
+     ]
+    },
+    {
+     "what": "the ticket under an int 64",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628e4e5243dc3596d3c7bc8fd4beea1f9a494857c985eac9541d15c9c25d8fc669df08a999539cda787a6a35dfdfa3fe40f5f6669fee6852642aa0f6028feb8810894cb41daac4f14900000c400c40548656c6c6f81d3000000000000000c92ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "641cbdf9bb203988f363711b225b69bcd67037e31848cf6e7759b60414a3ce8f",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": [
+      12
+     ]
+    },
+    {
+     "what": "the ticket under the float 64 12.0",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62807f3a23e35b2836b23005eafe5c6539327328818fbe96eeed790eedf75078a1df5e0b6f727604d456f3b9fe158b278934e7bb01552c3c91fd2c6c5346dae9e0b94cb41daac4f14900000c400c40548656c6c6f81cb402800000000000092ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "0a4dbe1f542fa4706fe78a5c27ac11a04675f5e4bc0fcb413e5208eb4ef36b4a",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": []
+    },
+    {
+     "what": "the ticket under the float 32 12.0",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628fcf71b6699d26113769e34cd2738d5f0efdaeab900f55da23df1054bb21390ceac9f9bccde149cc538d0db20d6e395a086c42e6c765ab7c937b011ff16af5f0f94cb41daac4f14900000c400c40548656c6c6f81ca4140000092ce6ab28dd2c410b18dd974139dc5b28a3e57a363081392",
+     "hash": "4fe61bffdafea55060e4ebf28dbdac6f276b45d848055e7d093bd6c346012345",
+     "stock": {
+      "finds": [
+       12
+      ],
+      "remembers_the_ticket": true
+     },
+     "web_client_fields": []
+    },
+    {
+     "what": "an image under the float 64 6.0",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628b27e43649377ca3342602520a5c0a02970e71fbaaebec4293d16bc76a188c1a9965612f3652aa79c0d76786e10b2d5d4779c1862f01cbcb3aac2ab693e90060694cb41daac4f14900000c400c40548656c6c6f81cb401800000000000092a477656270c418180ac7f0b0bed18811596b53376c56564c22e199a1a0c062",
+     "hash": "8fb5c55e5cc2d2a0648717ae0fb262347049e3e84a6c36e13c37afb0c5eb0333",
+     "stock": {
+      "finds": [
+       6
+      ],
+      "remembers_the_ticket": false
+     },
+     "web_client_fields": []
+    },
+    {
+     "what": "an image under the float 64 6.5",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf628273de55676fe69c25f94dd55ca55f7e610ddbd0dad938c39b07669b9426cad7f2e72e4f7e36a9723e8392667fce536593fae2e36a4727915b155f4daa2bc030e94cb41daac4f14900000c400c40548656c6c6f81cb401a00000000000092a477656270c418180ac7f0b0bed18811596b53376c56564c22e199a1a0c062",
+     "hash": "93a9af41a0308a79c3437c8856acc621d1401fbdb83fbc3fb96b35f3b3509c73",
+     "stock": {
+      "finds": [],
+      "remembers_the_ticket": false
+     },
+     "web_client_fields": []
+    },
+    {
+     "what": "a value under true",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf6284997d9f84f167b11781d6f1b0c746f2fe8939d92b271affa3390979d16fe9e6133a88ba01496343cf68cafa5c1fdcb617fe9a8be971262cc9e0ee41199cda10794cb41daac4f14900000c400c40548656c6c6f81c3c40178",
+     "hash": "a270106c0b1b0eba72c3a418691ca7c4866df724d1ae50e5c5f047571e3cdee0",
+     "stock": {
+      "finds": [
+       1
+      ],
+      "remembers_the_ticket": false
+     },
+     "web_client_fields": []
+    },
+    {
+     "what": "an image under the str 6",
+     "packed": "687027e9041d7f4bcf46d4e25379caa4f80fa94c09563a58d9aa0b722c7cf62835ffd08aab0a87690c15f028d17d41c71b8b18edbef15699d12dd7a40d5e80588325032f1a05b1e54a314433030fa7cabe3a33124fa66fa4ce69f932de7c9d0394cb41daac4f14900000c400c40548656c6c6f81a13692a477656270c418180ac7f0b0bed18811596b53376c56564c22e199a1a0c062",
+     "hash": "8f4c200a6b704de80fd2c99f26dadfe8075870299d0e6d721c7663e86298dbd7",
+     "stock": {
+      "finds": [],
+      "remembers_the_ticket": false
+     },
+     "web_client_fields": []
+    }
+   ]
+  },
   "message_stamped": {
    "pins": "8.1 message stamps; 5.2 the hash leaves the stamp out",
    "from": "identity_alice",

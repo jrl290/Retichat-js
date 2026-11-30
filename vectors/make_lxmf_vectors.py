@@ -416,6 +416,50 @@ def build(work):
                 "'not a message'."),
         "cases": cases}
 
+    # 9: fields under keys written other than as a small integer, and what
+    # stock LXMF finds under each. Written byte by byte, since LXMF writes only
+    # small integer keys, and given to LXMF's own delivery code.
+    remembered = []
+    router.remember_ticket = lambda source_hash, entry: remembered.append(entry)
+    router.save_available_tickets = lambda: None
+    held_ticket = [int(t) + 86400, fixed("field-keys/ticket", 16)]
+    image = ["webp", fixed("image", 24)]
+    cases = []
+    for i, (what, key, value, web_fields) in enumerate((
+            ("the ticket under 0c", b"\x0c", held_ticket, [12]),
+            ("the ticket under cc 0c, a uint 8", b"\xcc\x0c", held_ticket, [12]),
+            ("the ticket under a uint 64", b"\xcf" + struct.pack(">Q", 12), held_ticket, [12]),
+            ("the ticket under an int 64", b"\xd3" + struct.pack(">q", 12), held_ticket, [12]),
+            ("the ticket under the float 64 12.0", b"\xcb" + struct.pack(">d", 12.0), held_ticket, []),
+            ("the ticket under the float 32 12.0", b"\xca" + struct.pack(">f", 12.0), held_ticket, []),
+            ("an image under the float 64 6.0", b"\xcb" + struct.pack(">d", 6.0), image, []),
+            ("an image under the float 64 6.5", b"\xcb" + struct.pack(">d", 6.5), image, []),
+            ("a value under true", b"\xc3", b"x", []),
+            ("an image under the str 6", p("6"), image, []))):
+        payload = b"\x94" + p(t) + p(b"") + p(b"Hello") + b"\x81" + key + p(value)
+        with I.step(f"field-keys/{i}", now=t):
+            hashed = bob_out.hash + alice_in.hash + payload
+            message_hash = RNS.Identity.full_hash(hashed)
+            packed = hashed[:32] + alice.sign(hashed + message_hash) + payload
+            handed.clear()
+            remembered.clear()
+            assert LXMF.LXMRouter.lxmf_delivery(router, packed, destination_type=RNS.Destination.SINGLE,
+                                                method=LXMessage.DIRECT), f"{what}: LXMF does not take it"
+        got, = handed
+        assert got.signature_validated and got.hash == message_hash, f"{what}: LXMF does not take it as sent"
+        cases.append({"what": what, "packed": h(packed), "hash": h(message_hash),
+                      "stock": {"finds": [n for n in (0, 1, 5, 6, 7, 12) if n in got.fields],
+                                "remembers_the_ticket": bool(remembered)},
+                      "web_client_fields": web_fields})
+    v["field_keys"] = {
+        "pins": "9 which keys are field numbers",
+        "how": ("Each message has one field, under a key written byte by byte, and is given to LXMF's own "
+                "delivery code (LXMRouter.lxmf_delivery, with a stand-in for the router). 'stock' is what "
+                "LXMF found: the field numbers among 0, 1, 5, 6, 7 and 12 that its fields answer to, and "
+                "whether it remembered the ticket. 'web_client_fields' is the field numbers the web client "
+                "reads by LXMF_BEHAVIOUR.md 9."),
+        "cases": cases}
+
     m = message("stamped", "A stamped message", T0 + 70, stamp_cost=STAMP_COST)
     workblock = LXStamper.stamp_workblock(m.message_id)
     assert LXStamper.stamp_valid(m.stamp, STAMP_COST, workblock)
@@ -821,6 +865,14 @@ def web_client_payload(payload):
     return {"time": t, "title": text(title), "content": text(content), "fields": len(fields)}
 
 
+def web_client_field_numbers(payload):
+    """The field numbers LXMF_BEHAVIOUR.md §9 says the web client reads in a
+    payload's fields: its integer keys, of any width. A float key, even an
+    integral one, is none, and so is any other key."""
+    pairs = msgpack.unpackb(elements(payload)[3], raw=False, object_pairs_hook=list)
+    return sorted(k for k, _ in pairs if type(k) is int)
+
+
 def web_client_kind(payload):
     """What LXMF_BEHAVIOUR.md §9 says the web client takes a message for: a
     reaction, a delivery notification, or a message."""
@@ -1005,6 +1057,14 @@ def check(v):
     assert c[1]["stock"]["keeps"][2] == "str" and c[1]["stock"]["content_as_string"] == {"gives": None}, \
         "5.4 stock keeps a str content as it came"
     assert c[6]["stock"]["fields"] == "map", "5.4 stock takes nil fields as none"
+
+    fk = v["field_keys"]["cases"]
+    for e in fk:
+        assert web_client_field_numbers(as_received(e)) == e["web_client_fields"], f"9 {e['what']}"
+    assert all(e["stock"] == {"finds": [12], "remembers_the_ticket": True} for e in fk[:6]), \
+        "9 stock reads the ticket under any key equal to 12, a float's too"
+    assert [e["stock"]["finds"] for e in fk[6:]] == [[6], [], [1], []], \
+        "9 stock finds a field by Python's equality: 6.0 is 6, 6.5 none, true 1, a str none"
 
     e = v["message_propagated"]
     lxmf_data, stamp = bytes.fromhex(e["lxmf_data"]), bytes.fromhex(e["propagation_stamp"])
