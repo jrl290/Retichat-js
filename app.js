@@ -28,7 +28,7 @@ import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import {
-    LxmfClient, Field, Validity, packMessage, readMessage, validityOf, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
+    LxmfClient, Field, Validity, packMessage, readMessage, validityOf, withStamp, PayloadRefused, readDeliveryAppData, deliveryAppData, distroAppData,
     DISTRO_MARK, isDeliveryNotification, notificationTicketOf, newNotificationTicket, transientIdOf, openLxmfData,
     readPropagationAppData, DELIVERY_LIMIT_BYTES, propagationStamp,
 } from "./lib/lxmf/index.js";
@@ -2625,6 +2625,9 @@ const RnsClient = {
     // The propagated copies being made ready, by message id: a direct proof
     // cancels its copy (_propagateMessage).
     _propagationCopies: new Map(),
+    // The DMs whose stamp is being made (LXMF_BEHAVIOUR.md §8.4), by message
+    // id: { contactHash, outgoing }. Deleting the conversation cancels them.
+    _stampingSends: new Map(),
     // The held accepts and leaves are decided one run at a time.
     _heldDecisions: Promise.resolve(),
     // The links of their own open now (_rfedVisit), closed by disconnect().
@@ -4321,7 +4324,8 @@ const RnsClient = {
      * 0xD1) and its `attachments` ([[name, bytes], ...]; setAttachmentFields),
      * in that order. The direct message and its propagated copy are both
      * built here from the record, so they are the same bytes, with the same
-     * hash, and a recipient that gets both keeps one (§6.3).
+     * hash, and a recipient that gets both keeps one (§6.3); the copy then
+     * takes the direct message's stamp (_propagateMessage, §8.4).
      */
     async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null }) {
         const fields = new Map([[Field.TICKET, ticket]]);
@@ -4335,6 +4339,39 @@ const RnsClient = {
             title: "",
             content: String(content ?? ""),
             fields,
+        });
+    },
+
+    /** LXMF_BEHAVIOUR.md §8.4 for a DM's send (its direct attempt, or a
+     *  propagated copy with no stamp decided yet): while lib/lxmf makes its
+     *  stamp, the record says so (`stamping`), and the stamp it goes with is
+     *  kept on it (`lxmfStamp`, hex, or "" for none), so every copy of it
+     *  carries that same stamp, a copy parked across a reload too. A stamp
+     *  that was cancelled leaves the message not sent, and the record says
+     *  why. */
+    _followStamp(outgoing, contactHash, messageId) {
+        const stamping = outgoing.state === "stamping";
+        if (stamping) {
+            this._stampingSends.set(messageId, { contactHash, outgoing });
+            MsgStore.update(contactHash, messageId, { stamping: true });
+            console.log(`[retichat] ⛏️ Making a stamp of cost ${outgoing.stampCost} for ${messageId.slice(0,8)} to ${contactHash.slice(0,8)} before it goes`);
+            this._onMsg.forEach(fn => fn(null, contactHash));
+        }
+        const forget = () => {
+            if (this._stampingSends.get(messageId)?.outgoing === outgoing) this._stampingSends.delete(messageId);
+        };
+        const held = () => MsgStore.get(contactHash).some(m => m.id === messageId);
+        outgoing.ready.then((message) => {
+            forget();
+            if (!held()) return;
+            MsgStore.update(contactHash, messageId, { stamping: false, lxmfStamp: message.stamp ? toHex(message.stamp) : "" });
+            if (stamping) this._onMsg.forEach(fn => fn(null, contactHash));
+        }, (error) => {
+            forget();
+            if (!held()) return;
+            const why = error?.code === "cancelled" ? `its stamp was cancelled (${error.message})` : `the stamp it needs could not be made (${error?.message ?? error})`;
+            MsgStore.update(contactHash, messageId, { stamping: false, sendError: why });
+            this._onMsg.forEach(fn => fn(null, contactHash));
         });
     },
 
@@ -4431,10 +4468,16 @@ const RnsClient = {
         // _sendPacket, so the bytes are the same. A copy that is a new
         // message (the signer changed) gets its own decision, which is never
         // recorded: a propagated copy is never confirmed (§4.1).
-        const message = await this._packDM(contact.destHash, sender, {
+        // Its stamp (LXMF_BEHAVIOUR.md §8.4): the one the direct message went
+        // with, or none when it went with none. A copy of a message no
+        // direct attempt sent (to a distro address) gets its own from
+        // lib/lxmf as it goes.
+        const decided = sameMessage && typeof record.lxmfStamp === "string" ? record.lxmfStamp : undefined;
+        const packed = await this._packDM(contact.destHash, sender, {
             content: outMsg.content, timestamp, ticket, attachments,
             name: sameMessage ? record.lxmfName : this._decideMessageName(sender.hash, contact.destHash),
         });
+        const message = decided ? withStamp(packed, fromHex(decided)) : packed;
         // A message no direct attempt packed (to a distro address) is named
         // by this copy's hash from now on (REACTIONS-DESIGN.md §2); one the
         // direct attempt packed keeps the hash it went with.
@@ -4446,8 +4489,15 @@ const RnsClient = {
         // destination hash, encrypted, then a 32-byte stamp). Not uploaded:
         // a direct attempt still open decides; with none, the message has
         // failed, now, with why.
+        // A stamp lib/lxmf has still to put on it counts too (§8.4: a ticket
+        // stamp adds 18 bytes, a stamp of work 34).
         const perSyncKb = record.attachments?.length ? this._propagationLimits()?.perSyncKb : undefined;
-        const uploadSize = message.packed.length + LXMF_PROPAGATION_FORM_OVERHEAD;
+        const stampToCome = () => {
+            if (decided !== undefined) return 0;
+            const destination = fromHex(contact.destHash);
+            return this._lxmf.ticketFor(destination) ? 18 : this._lxmf.costAskedBy(destination) ? 34 : 0;
+        };
+        const uploadSize = perSyncKb === undefined ? 0 : message.packed.length + stampToCome() + LXMF_PROPAGATION_FORM_OVERHEAD;
         if (perSyncKb !== undefined && uploadSize > perSyncKb * 1000) {
             const why = `the propagated copy is ${formatSize(uploadSize)}, over the ${formatSize(perSyncKb * 1000)} the propagation node takes`;
             console.warn(`[retichat] ✗ ${outMsg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: ${why} — not uploaded`);
@@ -4458,7 +4508,8 @@ const RnsClient = {
         await this._rememberLxmfKey(fromHex(contact.publicKey));
         // A direct proof that landed during that wait: nothing to upload.
         if (settled(stored())) return;
-        const outgoing = this._lxmf.send(message, { method: "propagated" });
+        const outgoing = this._lxmf.send(message, { method: "propagated", ...(decided === "" ? { stamp: null } : {}) });
+        if (decided === undefined) this._followStamp(outgoing, contact.destHash, outMsg.id);
         // Until it is handed on, a direct proof stops it (_dispatchMessage).
         this._propagationCopies.set(outMsg.id, outgoing);
         const forgetCopy = () => { if (this._propagationCopies.get(outMsg.id) === outgoing) this._propagationCopies.delete(outMsg.id); };
@@ -4552,6 +4603,13 @@ const RnsClient = {
         clearTimeout(this._pendingTimeouts.get(msgId));
         const timeoutId = setTimeout(() => {
             this._pendingTimeouts.delete(msgId);
+            // LXMF_BEHAVIOUR.md §8.4: a send whose stamp is still being made
+            // has not gone; its ceiling starts again once it does.
+            const stamping = this._stampingSends.get(msgId);
+            if (stamping) {
+                stamping.outgoing.ready.then(() => this._armSendCeiling(contactHash, msgId), () => {});
+                return;
+            }
             if (this._sendTransfers.inFlight(msgId)) {
                 console.log(`[retichat] ⏳ ${msgId.slice(0,8)} to ${contactHash.slice(0,8)} is still transferring at the send ceiling — its transfer decides`);
                 this._sendTransfers.deferCeiling(msgId, (ok, leg, error) => {
@@ -4691,6 +4749,17 @@ const RnsClient = {
      * it fails, saying why.
      */
     _dispatchQueued() {
+        // LXMF_BEHAVIOUR.md §8.4: a DM whose stamp was still being made when
+        // the page closed never went, so it shows failed, saying why, not
+        // "sending" for a send that is not happening.
+        for (const contact of ContactStore.getAll()) {
+            for (const msg of MsgStore.get(contact.destHash)) {
+                if (msg.dir !== "out" || msg.status !== "sending" || !msg.stamping || this._stampingSends.has(msg.id)) continue;
+                MsgStore.update(contact.destHash, msg.id, { status: "failed", stamping: false, sendError: "its stamp was still being made when the page closed" });
+                console.warn(`[retichat] ✗ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)} was not sent: its stamp was still being made when the page closed`);
+                this._onMsg.forEach(fn => fn(null, contact.destHash));
+            }
+        }
         const queued = [];
         const isQueued = (m) => m?.dir === "out" && m.status === "queued" && m.waitFor === "init";
         for (const contact of ContactStore.getAll()) {
@@ -6075,6 +6144,7 @@ const RnsClient = {
             throw e;
         }
         const outgoing = this._lxmf.send(message, { method });
+        this._followStamp(outgoing, contactHash, messageId);
         this._followTransfer(outgoing, contactHash, messageId, "direct");
         outgoing.once("delivered", (how) => {
             // A delivery notification is _onDeliveryNotification's; a proof
@@ -6089,6 +6159,14 @@ const RnsClient = {
             console.warn(`[retichat] ⚠️ Direct ${method} message to ${contactHash.slice(0,8)} failed:`, error?.message ?? error);
             if (onError) onError(messageId);
         });
+        // LXMF_BEHAVIOUR.md §8.4: the message goes once its stamp is made,
+        // and its waits (the propagated copy's, the 30 s ceiling) start
+        // then, so _dispatchMessage goes on only from here. A stamp that was
+        // cancelled has failed the message above (onError): it never went.
+        await outgoing.ready;
+        if (method === "opportunistic" && outgoing.message.representation !== "opportunistic") {
+            console.log(`[retichat] ✉️ Its stamp takes the message to ${contactHash.slice(0,8)} past the opportunistic limit: it goes directly (${outgoing.message.packed.length} B)`);
+        }
     },
 
     // =========================================================================
@@ -7227,9 +7305,13 @@ const RnsClient = {
             this._groupFallbacks.prove(deliveryKey);
             console.log(`[retichat] 👥 Group delivery fulfilled for ${memberHash.slice(0,8)} via ${method}`);
         };
+        let direct = null;
         const propagate = () => {
             if (evidence.settled || !this._lxmf) return;
-            const copy = this._lxmf.send(message, { method: "propagated" });
+            // The same message as the direct one, its stamp too
+            // (LXMF_BEHAVIOUR.md §8.4), or none when that went with none.
+            const same = direct ? direct.message : message;
+            const copy = this._lxmf.send(same, { method: "propagated", ...(direct && !same.stamp ? { stamp: null } : {}) });
             copy.once("sent", () => fulfill("propagation"));
             copy.once("failed", (error) => console.warn(`[retichat] 👥 Group propagation fallback failed for ${memberHash.slice(0,8)}:`, error?.message ?? error));
         };
@@ -7238,8 +7320,10 @@ const RnsClient = {
             propagate();
             return evidence.promise;
         }
-        this._groupFallbacks.schedule(deliveryKey, 5_000, propagate); // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
-        const direct = this._lxmf.send(message, { method: "direct" });
+        direct = this._lxmf.send(message, { method: "direct" });
+        // LXMF_BEHAVIOUR.md §8.4: the fallback's wait starts once the
+        // envelope's stamp, if it takes one, is made.
+        direct.ready.then(() => this._groupFallbacks.schedule(deliveryKey, 5_000, propagate), () => {}); // AppLinks Timer P parity — see DESIGN_PRINCIPLES.md §1
         direct.once("delivered", () => fulfill("direct"));
         direct.once("failed", (error) => console.warn(`[retichat] 👥 Direct group delivery to ${memberHash.slice(0,8)} failed:`, error?.message ?? error));
         return evidence.promise;
@@ -11963,6 +12047,8 @@ const App = {
                     text ? h("div", { className: "msg-text" }, text) : null,
                     progress !== null ? this._buildProgressBar(progress) : null,
                     isOwn && m.status === "failed" && m.sendError ? h("div", { className: "msg-attach-note" }, `Not sent: ${m.sendError}`) : null,
+                    // LXMF_BEHAVIOUR.md §8.4: it has not gone yet, and why.
+                    isOwn && m.status === "sending" && m.stamping ? h("div", { className: "msg-attach-note" }, "Making the stamp the recipient asks for, before it goes") : null,
                     h("div", { className: "msg-meta" },
                         h("span", { className: "msg-time" }, fmtTime(m.timestamp)),
                         statusIcon ? h("span", { className: `msg-status ${m.status}`, "data-msg-status": m.status }, statusIcon) : null,
@@ -13700,6 +13786,11 @@ const App = {
         if (!confirm(`Delete conversation with "${name}" and all messages? This cannot be undone.`)) return;
         const hash = c.destHash;
         MsgStore.remove(hash);
+        // LXMF_BEHAVIOUR.md §8.4: a message to them whose stamp is still
+        // being made is not sent.
+        for (const { contactHash, outgoing } of [...RnsClient._stampingSends.values()]) {
+            if (contactHash === hash) outgoing.cancel("its conversation was deleted");
+        }
         // A contact goes with its conversation, allowlisting and all. A
         // conversation with someone who is not a contact keeps their hidden
         // row (the key and names a group they are in or a channel they post
