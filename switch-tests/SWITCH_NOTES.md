@@ -21,11 +21,18 @@ beyond our own five files there, nor the tests at the root.
    stock LXMF.
 3. **RFed**: the RFed link, pushes, notify, backup, Channels.
 4. **Distros and Groups.**
-5. **Removal**: `lib/rns`, `lib/shims` and their libraries in the import
-   map (the map now holds only `buffer`); the old root tests ported or
-   dropped by fresh-context sessions under the same read rules
-   (`OLD_TESTS_BRIEF.md`, `OLD_TESTS.md`); then a run on the private test
-   network.
+5. **Removal** (done): `lib/rns`, `lib/shims` and their libraries in the
+   import map (the map now holds only `buffer`); the old root tests ported
+   or dropped by fresh-context sessions under the same read rules
+   (`OLD_TESTS_BRIEF.md`, `OLD_TESTS.md`: 26 dropped, 74 ported, every
+   finding fixed or decided, `SWITCH_ANSWERS.md`). Our five files had moved
+   out first (`lib/msgpack_raw.js`, `lib/group_fallback.js`,
+   `lib/msgpack_keys.js`, `lib/rfed_channel.js`, and `lib/post/` in place of
+   `post_interface.js`), and our message-field helpers into
+   `lib/message_fields.js`; then `lib/rns` with its LICENSE and `lib/shims`
+   went in one commit. README's notices say what outside code remains
+   (`buffer` and its two dependencies). The run on the private test network
+   comes later, on James's word.
 
 Browser runs so far (the real app in Chromium, against a local PHP node,
 stock `rnsd` with PostInterface, a stock LXMF peer and `lxmd`): direct
