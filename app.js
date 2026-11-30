@@ -36,7 +36,7 @@ import { addressHexOf, addressOf, destinationHash, identityHash, nameHash, sha25
 import { messageRecord, receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
 import {
     attachmentsFromFields, carriesAttachment, setAttachmentFields, outgoingImage, mimeForName, isImageAttachment,
-    distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField, readReaction,
+    distroSentCopyFromFields, distroControlType, distroTransferKeyFromFields, sentHashFromFields, reactionField,
     DISTRO_TRANSFER_TYPE, DISTRO_SENT_TYPE, FIELD_FILE_ATTACHMENTS, FIELD_IMAGE,
 } from "./lib/message_fields.js";
 import { channelHash, channelLxmPack, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
@@ -3654,17 +3654,9 @@ const RnsClient = {
      * message.
      */
     _onDeliveryNotification({ message }) {
-        // A reaction carries no content, so one that carries a ticket has
-        // the three marks of a notification (LXMF_BEHAVIOUR.md §9): it is
-        // a reaction all the same (REACTIONS-DESIGN.md §3), taken as a
-        // received message is, in its turn.
-        if (readReaction(message.payload) !== null) {
-            this._messageChain = this._messageChain
-                .then(() => this._recordOfRead(message, "direct"))
-                .then((record) => this._takeLxmfMessage(record))
-                .catch((e) => console.error(`[retichat] A received reaction could not be taken: ${e?.stack ?? e}`));
-            return;
-        }
+        // A reaction never comes here: a message whose field 40 is a map is a
+        // reaction whatever ticket it carries (LXMF_BEHAVIOUR.md §9), and
+        // lib/lxmf hands it over as a message.
         const srcHash = toHex(message.sourceHash);
         const ticket = notificationTicketOf(message.fields);
         const pending = ticket ? this._pendingTickets.get(ticket) : null;
