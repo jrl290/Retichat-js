@@ -11,8 +11,15 @@ const playwrightDir = process.env.PLAYWRIGHT_DIR || path.resolve(path.dirname(ne
 const require = createRequire(path.join(playwrightDir, 'package.json'));
 const { chromium } = require('playwright');
 
+// Nothing but the local rig and the CDN of the import map ('buffer' from
+// esm.sh, which the session's worker imports too): every other host name
+// fails to resolve, in the pages and in their workers alike. A run that
+// went to the default node (retichat.com, when config.json was not found)
+// cannot reach it.
+const ONLY_LOCAL = ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE esm.sh'];
+
 export async function browser({ rfedNode, headless = true } = {}) {
-  const b = await chromium.launch({ headless });
+  const b = await chromium.launch({ headless, args: ONLY_LOCAL });
   const context = await b.newContext();
   // Before any page script, the first time: the local RFed node, which the move carries into the session's storage.
   if (rfedNode) await context.addInitScript((hash) => { if (!localStorage.getItem('retichat_rfedNodeHash')) localStorage.setItem('retichat_rfedNodeHash', JSON.stringify(hash)); }, rfedNode);
@@ -97,7 +104,7 @@ export async function workerEval(b, expression) {
 // A browser whose profile is kept in `dir`, so the session's storage
 // outlives the browser: closing it ends the shared worker for good.
 export async function persistentBrowser({ dir, rfedNode, headless = true } = {}) {
-  const context = await chromium.launchPersistentContext(dir, { headless });
+  const context = await chromium.launchPersistentContext(dir, { headless, args: ONLY_LOCAL });
   if (rfedNode) await context.addInitScript((hash) => { if (!localStorage.getItem('retichat_rfedNodeHash')) localStorage.setItem('retichat_rfedNodeHash', JSON.stringify(hash)); }, rfedNode);
   return { context };
 }

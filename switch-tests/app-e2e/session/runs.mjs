@@ -59,6 +59,7 @@ try {
   // Above the max stamp setting (20) the user is asked first (§8.4): the setting raised, as in Settings.
   say('max stamp setting now', await A.page.evaluate(() => window.RetichatTest.client.setMaxStampCost(30)));
   check(A.logs.some((l) => l.includes('This tab is a window onto the session')), 'A is a window onto the shared worker');
+  check(A.logs.some((l) => l.includes(`HTTP exchange → ${info.nodeUrl}`)), "the session in the worker reads the site's config.json: the rig's node");
 
   const B = await tab(context, url, 'B');
   opened.push(B);
@@ -147,7 +148,7 @@ try {
   const newer = path.join(SP, 'newer-client');
   rmSync(newer, { recursive: true, force: true });
   mkdirSync(newer, { recursive: true });
-  for (const f of ['index.html', 'app.js', 'session_worker.js', 'style.css', 'retichat-icon.png']) cpSync(path.join(repo, f), path.join(newer, f));
+  for (const f of ['index.html', 'app.js', 'style.css', 'retichat-icon.png']) cpSync(path.join(repo, f), path.join(newer, f));
   cpSync(path.join(repo, 'lib'), path.join(newer, 'lib'), { recursive: true });
   const vf = path.join(newer, 'lib', 'session_version.js');
   writeFileSync(vf, readFileSync(vf, 'utf8').replace(/SESSION_VERSION = '[^']*'/, "SESSION_VERSION = 'newer-1'"));

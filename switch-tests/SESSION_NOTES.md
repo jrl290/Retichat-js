@@ -6,7 +6,7 @@ Cancel on a stamp and no time shown yet (§8.5's later part).
 
 ## How it is built
 
-- **One app.js, two places.** `session_worker.js` is the site's SharedWorker
+- **One app.js, two places.** `lib/session_worker.js` is the site's SharedWorker
   and loads `app.js`, which runs the session there: Reticulum, the PHP node's
   interface, LXMF, the stores, the sends and the stamps. A tab loads the same
   `app.js` and draws. In a tab, RnsClient's actions are calls to the worker
@@ -103,7 +103,11 @@ runs use Playwright's headless Chromium against the local rig:
     node switch-tests/app-e2e/session/profile.mjs <url> <rfed identity> <client folder> <name>
 
 `PLAYWRIGHT_DIR` names a folder whose node_modules has Playwright (by default
-`../test-harnesses/distro-pipeline`). The profile run's client folder is a
+`../test-harnesses/distro-pipeline`). The browser they start can reach only
+127.0.0.1 and esm.sh (the import map's `buffer`): every other host name fails
+to resolve, in its workers too. On 2026-11-30, before that block, a worker
+that could not find config.json fell back to the default node, and two runs
+registered throwaway identities at retichat.com for about 30 seconds each. The profile run's client folder is a
 `git archive` of the build to upgrade from (main, web-stamps). The peer's
 stamp cost is set before any client asks for its path: see the PHP node
 finding below.
@@ -121,6 +125,13 @@ finding below.
   - the same identity, contacts and messages, and localStorage byte for byte unchanged;
   - rollback while web-session's session runs: today's client waits, and "Use here" stops web-session's session;
   - forward again: what web-session had, and no second move.
+
+## Open, small
+
+- The session's one dialog, the Distro identity import prompt (and its
+  error), goes to every open tab. A prompt answered in one tab stays up in
+  the others; importing again from another sets the same key and registers
+  again. Not yet: each tab closing it when one answers.
 
 ## Found on the way, outside this branch
 

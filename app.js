@@ -101,7 +101,7 @@ import {
 // =========================================================================
 //  THE SESSION: WHERE IT RUNS, AND ITS STORAGE (LXMF_BEHAVIOUR.md §11)
 // =========================================================================
-// One shared worker for the site runs the session (session_worker.js, which
+// One shared worker for the site runs the session (lib/session_worker.js, which
 // runs this same file); each open tab is a window onto it. A tab checks the
 // stored keys first, where they are kept now, and nothing is written when
 // one does not open (§11.2); then makes the move from localStorage, once;
@@ -136,7 +136,7 @@ const Session = IN_SESSION_WORKER
     })()
     : await startTabSession({
         version: SESSION_VERSION,
-        workerUrl: new URL("session_worker.js", import.meta.url),
+        workerUrl: new URL("lib/session_worker.js", import.meta.url),
         gate: storedKeysGate,
     });
 if (Session.mode === "not-opened") {
@@ -435,7 +435,10 @@ async function loadConfig() {
     const cfg = { ...DEFAULT_CONFIG };
     let configDisplayName = null;
     try {
-        const resp = await fetch("./config.json");
+        // Beside app.js, wherever this runs: in the session's shared worker
+        // (lib/session_worker.js) a bare "./config.json" is lib/config.json,
+        // which is not there, and the defaults (retichat.com) would be used.
+        const resp = await fetch(new URL("config.json", import.meta.url));
         if (resp.ok) {
             const json = await resp.json();
             if (json.exchangeUrl) cfg.exchangeUrl = json.exchangeUrl;
@@ -11169,7 +11172,7 @@ const SESSION_EVENTS = { msg: "_onMsg", status: "_onStatus", tick: "_onTick", se
 const forTabs = (value) => (value instanceof Error ? { message: value.message } : value);
 
 /**
- * The session, in the site's shared worker (session_worker.js runs this
+ * The session, in the site's shared worker (lib/session_worker.js runs this
  * file there; LXMF_BEHAVIOUR.md §11.1). It takes every tab's port, starts
  * the session from storage once an identity is stored, does what the tabs
  * ask, runs again the store calls they made, and tells them what changes:

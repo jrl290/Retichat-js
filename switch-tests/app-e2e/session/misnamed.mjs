@@ -10,7 +10,7 @@ try {
   const A = await tab(context, 'about:blank', 'A');
   await A.page.goto(new URL('/e2e/info', url).href);
   const answer = await A.page.evaluate(async (base) => {
-    const w = new SharedWorker(new URL('session_worker.js', base), { type: 'module', name: 'retichat-session not-this-version', extendedLifetime: true });
+    const w = new SharedWorker(new URL('lib/session_worker.js', base), { type: 'module', name: 'retichat-session not-this-version', extendedLifetime: true });
     return await new Promise((resolve) => {
       w.port.onmessage = (e) => resolve(e.data);
       w.port.start();
