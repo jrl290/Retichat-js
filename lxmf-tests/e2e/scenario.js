@@ -96,20 +96,27 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
   const costs = await within(nodeCosts, "the node's announce");
   pass("the propagation node's announce read", `stamp cost ${costs.stampCost}, flexibility ${costs.flexibility}`);
   const to = bytes.fromHex(peerAddress);
+  // A wait for a message ends on the 'message' event itself. It used to poll
+  // with a chain of short timers, which a hidden browser tab slows to about
+  // one a minute, so a message that had come could go unseen past the bound.
   const received = [];
-  lxmf.on('message', (m) => received.push(m));
-  const browserGets = (where, what) =>
-    within(
+  const waiting = new Set();
+  lxmf.on('message', (m) => {
+    received.push(m);
+    for (const w of [...waiting]) if (w.where(m)) waiting.delete(w), w.resolve(m);
+  });
+  const browserGets = (where, what) => {
+    const w = { where };
+    return within(
       new Promise((resolve) => {
-        const look = () => {
-          const found = received.find(where);
-          if (found) return resolve(found);
-          setTimeout(look, 50);
-        };
-        look();
+        w.resolve = resolve;
+        const found = received.find(where);
+        if (found) return resolve(found);
+        waiting.add(w);
       }),
       what,
-    );
+    ).finally(() => waiting.delete(w));
+  };
 
   // 1. Opportunistic, each way, including the largest: 295 bytes of content, 391 of plaintext.
   for (const [label, content, notify] of [['a short message', 'Hello from the browser', true], ['the largest opportunistic message', 'z'.repeat(295), false]]) {
