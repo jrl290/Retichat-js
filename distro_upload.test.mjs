@@ -130,7 +130,7 @@ test("a proof after a loss tells the upload's owner once, so what it carried is 
 // James, 2026-10-06 (DESIGN_PRINCIPLES §3, what a device owes its distro): an
 // upload that never left the device, because no interface could carry it, is
 // not a failure: nothing was sent. The exchange says so in the `unsent` part
-// of its "lost" (lib/rns/interfaces/post_interface.js), and the page decides
+// of its "lost" (lib/post/post_interface.js), and the page decides
 // the upload with neverLeft() (app.js _onPacketsLost).
 
 test("an upload that never left is decided never-left, not lost: its owner hears onNeverLeft and not onLost, once, and the §1 watch stops", async () => {

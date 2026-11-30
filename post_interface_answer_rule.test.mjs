@@ -12,47 +12,74 @@
  * its text arrived), so a request never answered, or one check() aborted,
  * was never said (the review of stage1-sign).
  *
- * A real PostInterface over the scripted PHP node of test_stage1_node.mjs,
- * on virtual time (test_virtual_time.mjs): a wait is exactly the delay a
- * test injects. The model is request_response_rule.test.mjs, the same rule
- * for a request on a link.
+ * lib/post's PostInterface over the scripted PHP node of
+ * test_stage1_node.mjs, on lib/reticulum's VirtualClock: a wait is exactly
+ * the delay a test injects, and time moves only between steps, once the
+ * interface is waiting on the node or on a timer (its WebCrypto work runs
+ * for real in between). The same rule for a request on a link is
+ * lib/reticulum's (Reticulum-post js/test/behaviour.test.js).
  *
  * Run: node --test post_interface_answer_rule.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import PostInterface from "./lib/rns/interfaces/post_interface.js";
-import { signingInterface, stage1Node } from "./test_stage1_node.mjs";
-import { useVirtualTime } from "./test_virtual_time.mjs";
+import { VirtualClock } from "./lib/reticulum/index.js";
+import { PostInterface } from "./lib/post/post_interface.js";
+import { signingInterface, stage1Node, useClock, useLog } from "./test_stage1_node.mjs";
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const T0 = 1_790_000_000;
 
-/** `promise`, or a failure once `ms` virtual ms have passed. */
-function within(promise, ms, label) {
-    let timer;
-    const bound = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} did not happen within ${ms} ms`)), ms); });
-    return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
-}
-
-/** Virtual time, and the §1 lines PostInterface writes, each with the virtual ms it was written at; the rest of its console kept quiet. */
+/** Virtual time, and the §1 lines the interface logs, each with the virtual ms (since T0) it was logged at; the rest kept quiet. */
 function setUp(t) {
-    const clock = useVirtualTime(t);
+    const clock = new VirtualClock(T0);
     const lines = [];
-    const { log, warn, error } = console;
-    const keep = (...args) => {
-        const text = args.map(String).join(" ");
-        if (text.startsWith("[§1] VIOLATION")) lines.push({ at: clock.elapsed(), text });
-    };
-    console.log = keep; console.warn = keep; console.error = keep;
-    t.after(() => Object.assign(console, { log, warn, error }));
+    useClock(t, clock);
+    useLog(t, (level, message) => {
+        if (String(message).startsWith("DESIGN_PRINCIPLES §1 violation")) lines.push({ at: Math.round((clock.now() - T0) * 1000), text: message });
+    });
     return { clock, lines };
 }
 
 /**
+ * Wait (for real) until the interface waits on something the test drives:
+ * a request the node has not answered, a timer, or nothing at all once it
+ * stopped; and nothing has moved for a few turns. Its WebCrypto work (the
+ * signature, the token) runs in between.
+ */
+async function settle(clock, node, iface) {
+    const probe = () => `${node.requests.length}|${node.requests.filter((r) => r.settled).length}|${clock.nextDue()}|${iface?.isUp}|${iface?.stoppedReason}`;
+    const waiting = () => node.requests.some((r) => !r.settled) || clock.nextDue() !== null || iface?.stoppedReason != null;
+    let last = probe();
+    for (let quiet = 0, i = 0; quiet < 5; i++) {
+        if (i > 20000) throw new Error("the interface never settled");
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const now = probe();
+        quiet = now === last && waiting() ? quiet + 1 : 0;
+        last = now;
+    }
+}
+
+/** Move virtual time on by `seconds`, timer by timer, letting the interface and the node act at each; stop early once `until()` holds. */
+async function pass(seconds, { clock, node, iface }, until = () => false) {
+    const end = clock.now() + seconds;
+    for (;;) {
+        await settle(clock, node, iface);
+        if (until()) return true;
+        const due = clock.nextDue();
+        if (due === null || due > end) break;
+        clock.set(Math.max(clock.now(), due));
+        clock.fireDue();
+    }
+    clock.set(end);
+    await settle(clock, node, iface);
+    return until();
+}
+
+/**
  * The PHP node: it answers every request at once, as it would, but the
- * first request to `path`, which `script(request)` handles (its send time
- * is `request.sentAt`).
+ * first request to `path`, which `script(request, node)` handles (its send
+ * time is `request.sentAt`, virtual seconds).
  */
 function nodeWith(t, clock, path, script) {
     let first = true;
@@ -60,7 +87,7 @@ function nodeWith(t, clock, path, script) {
         onRequest(request) {
             if (first && request.path === `/v1/interfaces/${path}`) {
                 first = false;
-                request.sentAt = clock.elapsed();
+                request.sentAt = clock.now();
                 script(request, node);
                 return;
             }
@@ -70,36 +97,38 @@ function nodeWith(t, clock, path, script) {
     return node;
 }
 
-/** A signing interface, connected, and its first "up". */
-function connected(t) {
-    const iface = signingInterface();
-    t.after(() => iface.disconnect());
-    const up = new Promise((resolve) => iface.once("up", resolve));
-    iface.connect();
-    return { iface, up: within(up, 60_000, "up") };
+/** A signing interface, started, and whether it has been up. */
+async function connected(t) {
+    const iface = await signingInterface();
+    t.after(() => { iface.disconnect(); });
+    const seen = { up: false };
+    iface.once("up", () => { seen.up = true; });
+    iface.start();
+    return { iface, seen };
 }
 
-const NO_ANSWER = (what) => `[§1] VIOLATION the ${what} request to the PHP node: no answer 5 s after it was sent; its answer, or its own failure, decides it`;
-const LATE = (what, status, ms) => `[§1] VIOLATION the ${what} request to the PHP node: answered (HTTP ${status}) ${ms} ms after it was sent (a late success is a failure)`;
+const NO_ANSWER = (what) => `DESIGN_PRINCIPLES §1 violation: the ${what} request to the PHP node has no answer 5 s after it was sent; its answer, or its own failure, decides it`;
+const LATE = (what, status, s) => `DESIGN_PRINCIPLES §1 violation: the ${what} request to the PHP node was answered (HTTP ${status}) ${s} s after it was sent`;
+const sinceT0 = (seconds) => Math.round((seconds - T0) * 1000);
 
 /** Each request, by its path and the name its lines give it. */
 const REQUESTS = [["challenge", "challenge"], ["register", "registration"], ["exchange", "exchange"], ["goodbye", "goodbye"]];
 
 /**
  * Connect over a PHP node whose first request to `path` `script` handles;
- * for the goodbye, send one once the interface is up (a browser without
- * sendBeacon sends it as a keepalive fetch). Then let 20 s pass, so that
- * any watch still armed would have run.
+ * for the goodbye, send one once the interface is up (the interface has no
+ * beacon, so it goes as a keepalive fetch). Then let 20 s pass, so that any
+ * watch still armed would have run.
  */
 async function run(t, clock, path, script) {
     const node = nodeWith(t, clock, path, script);
-    const { iface, up } = connected(t);
-    await up;
+    const { iface, seen } = await connected(t);
+    assert.ok(await pass(60, { clock, node, iface }, () => seen.up), "up within 60 s");
     if (path === "goodbye") {
-        assert.equal(typeof globalThis.navigator?.sendBeacon, "undefined", "(this runtime has no sendBeacon)");
+        assert.equal(iface.beacon, null, "(this interface has no beacon)");
         assert.equal(iface.goodbye(), true);
     }
-    await sleep(20_000);
+    await pass(20, { clock, node, iface });
     const request = node.requests.find((r) => r.sentAt !== undefined);
     assert.ok(request, `a ${path} request was sent`);
     return { node, iface, request };
@@ -109,7 +138,7 @@ test("an answer 5 s after its send is not said; exactly 5 s is within the rule",
     for (const [path, what] of REQUESTS) {
         await t.test(what, async (t) => {
             const { clock, lines } = setUp(t);
-            const { request } = await run(t, clock, path, (r, node) => setTimeout(() => node.serve(r), 5_000));
+            const { request } = await run(t, clock, path, (r, node) => clock.after(5, () => node.serve(r)));
             assert.equal(request.answered.status, 200);
             assert.deepEqual(lines, []);
         });
@@ -120,10 +149,10 @@ test("no answer 5 s after its send is said once, at 5 s; the answer after it is 
     for (const [path, what] of REQUESTS) {
         await t.test(what, async (t) => {
             const { clock, lines } = setUp(t);
-            const { iface, request } = await run(t, clock, path, (r, node) => setTimeout(() => node.serve(r), 6_500));
+            const { iface, request } = await run(t, clock, path, (r, node) => clock.after(6.5, () => node.serve(r)));
             assert.deepEqual(lines, [
-                { at: request.sentAt + 5_001, text: NO_ANSWER(what) },
-                { at: request.sentAt + 6_500, text: LATE(what, 200, 6_500) },
+                { at: sinceT0(request.sentAt) + 5_001, text: NO_ANSWER(what) },
+                { at: sinceT0(request.sentAt) + 6_500, text: LATE(what, 200, "6.500") },
             ], "the first millisecond past 5 s, then the answer with its time");
             assert.equal(request.answered.status, 200);
             assert.equal(iface.isUp, true, "a late success decides nothing else: it is said");
@@ -136,11 +165,11 @@ test("a request that fails or is aborted before 5 s leaves no line: its own fail
         await t.test(how, async (t) => {
             const { clock, lines } = setUp(t);
             let iface = null;
-            const node = nodeWith(t, clock, "challenge", (r) => setTimeout(() => end(iface, r), 3_000));
-            const made = connected(t);
+            const node = nodeWith(t, clock, "challenge", (r) => clock.after(3, () => end(iface, r)));
+            const made = await connected(t);
             iface = made.iface;
-            await made.up;
-            await sleep(20_000);
+            assert.ok(await pass(60, { clock, node, iface }, () => made.seen.up), "up");
+            await pass(20, { clock, node, iface });
             assert.equal(node.count("challenge"), 2, "the challenge after it connected");
             assert.deepEqual(lines, []);
         });
@@ -152,11 +181,11 @@ test("a request aborted, or failed, 7 s after its send was said once, at 5 s; it
         await t.test(how, async (t) => {
             const { clock, lines } = setUp(t);
             let iface = null;
-            const node = nodeWith(t, clock, "challenge", (r) => setTimeout(() => end(iface, r), 7_000));
-            const made = connected(t);
+            const node = nodeWith(t, clock, "challenge", (r) => clock.after(7, () => end(iface, r)));
+            const made = await connected(t);
             iface = made.iface;
-            await made.up;
-            await sleep(20_000);
+            assert.ok(await pass(60, { clock, node, iface }, () => made.seen.up), "up");
+            await pass(20, { clock, node, iface });
             assert.equal(node.count("challenge"), 2, "the challenge after it connected");
             assert.deepEqual(lines, [{ at: 5_001, text: NO_ANSWER("challenge") }]);
         });
@@ -166,15 +195,17 @@ test("a request aborted, or failed, 7 s after its send was said once, at 5 s; it
 test("a stop ends every watch: a goodbye still in flight when the PHP node supersedes the session is not said", async (t) => {
     const { clock, lines } = setUp(t);
     const node = nodeWith(t, clock, "goodbye", () => {});   // the goodbye is never answered
-    const { iface, up } = connected(t);
-    await up;
-    const stopped = within(new Promise((resolve) => iface.once("stopped", resolve)), 60_000, "stopped");
+    const { iface, seen } = await connected(t);
+    assert.ok(await pass(60, { clock, node, iface }, () => seen.up), "up");
+    let stopped = null;
+    iface.once("stopped", (reason) => { stopped = reason; });
     assert.equal(iface.goodbye(), true);
-    const sentAt = clock.elapsed();
-    node.supersede(iface._identityHash);   // the next poll's exchange is answered 409 session_superseded (§8)
-    assert.equal(await stopped, PostInterface.STOP_SUPERSEDED);
-    assert.ok(clock.elapsed() < sentAt + 5_000, "stopped before the goodbye's 5 s");
-    await sleep(20_000);
+    const sentAt = clock.now();
+    node.supersede(iface.identity.hashHex);   // the next poll's exchange is answered 409 session_superseded (§8)
+    assert.ok(await pass(60, { clock, node, iface }, () => stopped !== null), "stopped");
+    assert.equal(stopped, PostInterface.STOP_SUPERSEDED);
+    assert.ok(clock.now() < sentAt + 5, "stopped before the goodbye's 5 s");
+    await pass(20, { clock, node, iface });
     assert.deepEqual(lines, [], "no line for the goodbye");
     assert.equal(node.requests.find((r) => r.sentAt !== undefined).settled, false, "the goodbye was never answered");
 });

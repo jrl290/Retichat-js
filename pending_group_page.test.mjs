@@ -32,7 +32,9 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Identity, Destination } from "./lib/rns/reticulum.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressHexOf } from "./lib/hashes.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -81,7 +83,7 @@ async function servePageAndExchange() {
             for await (const chunk of req) body += chunk;
             // A PHP node without Stage 1 (signed registration) answers the
             // challenge 404, the one answer on which the page registers
-            // unsigned (post_interface.js); any other answer stops it.
+            // unsigned (lib/post/post_interface.js); any other answer stops it.
             if (path === "/exchange/v1/interfaces/challenge") {
                 res.writeHead(404).end();
                 return;
@@ -125,8 +127,8 @@ function within(promise, what) {
     return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
 }
 
-const deliveryHash = (id) => Destination.hash(id, "lxmf", "delivery").toString("hex");
-const id = (byte) => Identity.fromPrivateKey(Buffer.from(byte.repeat(64), "hex"));
+const deliveryHash = (id) => addressHexOf(id.publicKey, "lxmf.delivery");
+const id = (byte) => Identity.fromPrivateKey(fromHex(byte.repeat(64)));
 
 chromiumTest("the real page: opening a pending group's chat sends nothing that names its members; opening a joined group's chat still asks for its member, and the user's accept asks for the pending group's members", async (t) => {
     const browser = await launchChromium(t);
@@ -137,9 +139,9 @@ chromiumTest("the real page: opening a pending group's chat sends nothing that n
         // An invite waiting from an allowlisted contact (I), listing O, whose
         // key is held (hidden, not allowlisted); and a group already joined
         // with M, allowlisted, never asked for.
-        const [own, inviter, other, joined] = [id("11"), id("22"), id("33"), id("44")];
+        const [own, inviter, other, joined] = await Promise.all([id("11"), id("22"), id("33"), id("44")]);
         const [ME, I, O, M] = [own, inviter, other, joined].map(deliveryHash);
-        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: who.getPublicKey().toString("hex"), hidden: true, allowlisted,
+        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: toHex(who.publicKey), hidden: true, allowlisted,
             localName: null, messageName: null, messageNameAt: null, announceName: null, legacyName: null, isDistro: false });
         const PENDING = "ab".repeat(16), JOINED = "cd".repeat(16);
         const context = await browser.newContext({ serviceWorkers: "block" });
@@ -223,9 +225,9 @@ chromiumTest("the real page: declining a pending invite sends the user's leave, 
     const served = await servePageAndExchange();
     const { origin, packets, afterExchanges } = served;
     try {
-        const [own, inviter, other, gone] = [id("11"), id("22"), id("33"), id("55")];
+        const [own, inviter, other, gone] = await Promise.all([id("11"), id("22"), id("33"), id("55")]);
         const [ME, I, O, X] = [own, inviter, other, gone].map(deliveryHash);
-        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: who.getPublicKey().toString("hex"), hidden: true, allowlisted,
+        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: toHex(who.publicKey), hidden: true, allowlisted,
             localName: null, messageName: null, messageNameAt: null, announceName: null, legacyName: null, isDistro: false });
         const PENDING = "ef".repeat(16);
         const context = await browser.newContext({ serviceWorkers: "block" });

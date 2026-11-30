@@ -1,124 +1,117 @@
 /**
- * Test support (not a test, not deployed): two real Links joined by an
- * in-process wire.
+ * Test support (not a test, not deployed): the web client's endpoint and an
+ * RFed node's, two lib/reticulum endpoints joined in process on virtual time
+ * (lxmf-tests/helpers.js `Medium`).
  *
- * `a` is the initiator and `b` the responder of one established link. They
- * share the link id and the derived key, as the two ends of a real link do
- * after the handshake, and each holds the other's link signing key, so link
- * packet proofs verify. Every packet one side transmits is packed for real,
- * parsed back with Packet.fromBytes and routed to the other side the way
- * reticulum.js routes inbound packets: DATA to onPacket, a RESOURCE_PRF to
- * onResourceProof, any other PROOF to onPacketProof.
+ * `client` is the web client's Endpoint (the shipped methods take it as
+ * `_endpoint`); `node` is the node's, holding its rfed.link destination
+ * `rfed`, which accepts links and takes Resources. The client already knows
+ * the node's key (`remember`), as the node's announce teaches it, so
+ * `client.openLink(rfed.hash)` opens a real link: the handshake, the
+ * identify, every request and response, Resources and proofs run as on the
+ * network. The client's links are in `opened`, in the order opened; the
+ * node's end of each one that came up is in `links`; it answers requests
+ * with `rfed.handle(path, handler)` and pushes with `link.request(path,
+ * data)`.
  *
- * Delivery is asynchronous (one macrotask per packet), so a transfer runs as
- * a sequence of events rather than as recursion, `drop(packet, fromName)`
- * can lose any packet on the way, and `delay(packet, fromName)` can hold one
- * back for that many milliseconds. Under test_virtual_time.mjs those are
- * virtual milliseconds, as is within()'s bound.
+ * Every packet a side sends is kept, raw, in `wire.client` or `wire.node`
+ * (`packets(wire.client)` reads their headers); `drop(raw, from)` can lose
+ * any of them on the way, `delay(raw, from)` hold one back that many
+ * seconds of the pair's clock, and `lose(from, raws)` has that side's
+ * interface report them lost. Time is `clock`'s (a VirtualClock): it moves
+ * only with `advance(seconds)`, so a wait in the library (a link's
+ * establishment, a request's timeout, a keepalive) is reached only when a
+ * test moves the clock past it.
  */
-import crypto from "node:crypto";
-import { ed25519 } from "@noble/curves/ed25519";
+import assert from "node:assert/strict";
 
-import Link from "./lib/rns/link.js";
-import Packet from "./lib/rns/packet.js";
-import Resource from "./lib/rns/resource.js";
+import { Identity, VirtualClock } from "./lib/reticulum/index.js";
+import { toHex } from "./lib/reticulum/bytes.js";
+import { decodePacket, packetHash } from "./lib/reticulum/packet.js";
+import { Medium, T0 } from "./lxmf-tests/helpers.js";
 
-export function linkPair({ rttMs = 50, drop = null, delay = null } = {}) {
-    const hash = crypto.randomBytes(16);
-    const derivedKey = crypto.randomBytes(64);
-    const wire = { a: [], b: [] };
-    const make = (name, initiator) => {
-        const link = new Link();
-        link.name = name;
-        link.initiator = initiator;
-        link.status = Link.ACTIVE;
-        link.hash = hash;
-        link.derivedKey = derivedKey;
-        link.attachedInterface = { name: `wire-${name}` };
-        link.signaturePrivateKeyBytes = Buffer.from(ed25519.utils.randomPrivateKey());
-        link.signaturePublicKeyBytes = Buffer.from(ed25519.getPublicKey(link.signaturePrivateKeyBytes));
-        link.rtt = rttMs;
-        link._updateKeepalive();
-        link.activatedAt = Date.now();
-        link.lastInbound = link.activatedAt;
+export { T0 };
+
+export async function rfedPair({ clock = new VirtualClock(T0), drop = null, delay = null, latency = 0, identity = null } = {}) {
+    const medium = new Medium(clock, latency);
+    const client = medium.add("client");
+    const node = medium.add("node");
+    if (drop || delay) {
+        medium.drop = (side, raw) => {
+            if (drop && drop(raw, side.name)) return true;
+            const seconds = delay ? delay(raw, side.name) : 0;
+            if (!(seconds > 0)) return false;
+            for (const other of medium.sides) {
+                if (other === side) continue;
+                const copy = raw.slice();
+                medium.clock.after(seconds, () => other.sink.receive(copy));
+            }
+            return true;
+        };
+    }
+    const nodeIdentity = identity ?? (await Identity.create());
+    const rfed = await node.endpoint.addDestination(nodeIdentity, "rfed.link", { acceptLinks: true, resources: "all" });
+    const links = [];
+    rfed.on("link", (link) => links.push(link));
+    await client.endpoint.remember({ publicKey: nodeIdentity.publicKey, name: "rfed.link" });
+    // Every link the client opens, in order (the endpoint's own openLink).
+    const opened = [];
+    const openLink = client.endpoint.openLink.bind(client.endpoint);
+    client.endpoint.openLink = (...args) => {
+        const link = openLink(...args);
+        opened.push(link);
         return link;
     };
-    const a = make("a", true);
-    const b = make("b", false);
-    a.peerSignaturePublicKeyBytes = b.signaturePublicKeyBytes;
-    b.peerSignaturePublicKeyBytes = a.signaturePublicKeyBytes;
-
-    const route = (from, to) => (raw) => {
-        const packet = Packet.fromBytes(Buffer.from(raw));
-        wire[from.name].push(packet);
-        if (drop && drop(packet, from.name)) return;
-        const deliver = () => {
-            if (packet.packetType === Packet.DATA) to.onPacket(packet);
-            else if (packet.packetType === Packet.PROOF && packet.context === Packet.RESOURCE_PRF) to.onResourceProof(packet);
-            else if (packet.packetType === Packet.PROOF) to.onPacketProof(packet);
-        };
-        const ms = delay ? delay(packet, from.name) : 0;
-        if (ms > 0) setTimeout(deliver, ms);
-        else setImmediate(deliver);
+    return {
+        medium,
+        clock: medium.clock,
+        client: client.endpoint,
+        node: node.endpoint,
+        clientLog: client.log,
+        nodeLog: node.log,
+        nodeIdentity,
+        rfed,
+        /** The client's KnownDestination of the node's rfed.link. */
+        destination: client.endpoint.known(rfed.hash),
+        links,
+        opened,
+        wire: { client: client.sent, node: node.sent },
+        settle: () => medium.settle(),
+        advance: (seconds) => medium.advance(seconds),
+        /** `from`'s interface reports `raws` (packets it sent) lost, as
+         *  PostInterface does when an exchange fails (§5.7). */
+        lose: async (from, raws, { abandoned = false, unsent = false } = {}) => {
+            const side = medium.sides.find((s) => s.name === from);
+            const hashes = [];
+            for (const raw of raws) hashes.push(toHex(await packetHash(raw)));
+            side.sink.lost({ hashes, abandoned, unsent });
+        },
     };
-    a.destination = { rns: { sendData: route(a, b) } };
-    b.destination = { rns: { sendData: route(b, a) } };
-    return { a, b, wire };
 }
 
-/** Resolve on the first `event` the emitter fires (events are async). */
-export function once(emitter, event) {
-    return new Promise((resolve) => emitter.once(event, (...args) => resolve(args.length > 1 ? args : args[0])));
-}
-
-/** Let queued deliveries and events run. */
-export function settle(rounds = 3) {
-    let p = Promise.resolve();
-    for (let i = 0; i < rounds; i++) p = p.then(() => new Promise((r) => setTimeout(r, 0)));
-    return p;
+/** The headers of raw packets (lib/reticulum decodePacket): `context`,
+ *  `packetType`, `destination`, `data` (still encrypted on a link). */
+export function packets(raws) {
+    return raws.map((raw) => decodePacket(raw));
 }
 
 /**
- * Send `data` from `link` as a split Resource, segment by segment, the way
- * RNS/Resource.py does: each segment is advertised when the previous one is
- * proved. `declaredSize` overrides the advertised total (`d`);
- * `segments` stops after that many segments; `between(i)`, awaited after
- * segment i is proved and before the next is advertised, holds the sender
- * there (a slow sender preparing its next segment).
+ * Settle `pair` (and the promises around it) until `probe()` holds: a
+ * failure bound only, never a wait for time to pass (the clock does not
+ * move here).
  */
-export async function sendSplit(link, data, { requestId = null, isResponse = false, isRequest = false, declaredSize = null, segments = Infinity, between = null } = {}) {
-    const segmentSize = Resource.MAX_EFFICIENT_SIZE;
-    const total = Math.floor((data.length - 1) / segmentSize) + 1;
-    let originalHash = null;
-    for (let i = 1; i <= Math.min(total, segments); i++) {
-        if (i > 1 && between) await between(i - 1);
-        const segment = new Resource(link);
-        segment.initiator = true;
-        segment.segmentIndex = i;
-        segment.totalSegments = total;
-        segment.totalSize = declaredSize ?? data.length;
-        segment.originalHash = originalHash;
-        if (requestId) {
-            segment.requestId = Buffer.from(requestId);
-            segment.isResponse = isResponse;
-            segment.isRequest = isRequest;
-        }
-        segment.prepareOutgoing(data.subarray((i - 1) * segmentSize, i * segmentSize));
-        originalHash ??= segment.hash;
-        await new Promise((resolve, reject) => {
-            segment.once("concluded", resolve);
-            segment.once("failed", reject);
-            segment.advertise();
-        });
+export async function until(pair, probe, what) {
+    for (let i = 0; i < 200; i++) {
+        if (probe()) return;
+        await pair.settle();
+        await new Promise((resolve) => setImmediate(resolve));
     }
+    assert.fail(`never happened: ${what}`);
 }
 
 /**
- * Fail the test if `promise` has not settled within `ms` (a test-failure
- * bound only). Under test_virtual_time.mjs the bound is virtual time: it is
- * reached when nothing else can happen, however slow the machine is; in a
- * livelock (packets exchanged forever), once the clock has declared it and
- * stopped the loop.
+ * Fail the test if `promise` has not settled within `ms` real milliseconds
+ * (a test-failure bound only).
  */
 export function within(promise, ms, label = "promise") {
     let timer;

@@ -30,7 +30,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 
-import MsgPack from "./lib/rns/msgpack.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
 import { constValue, install, methodBody } from "./test_app_source.mjs";
 
@@ -38,8 +38,8 @@ const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
 const DISTRO = Buffer.alloc(16, 0xd0);
 /** A message for the Distro as the node hands it over: its Distro Address, then the rest. */
 const message = (text) => Buffer.concat([DISTRO, Buffer.from(text)]);
-/** An answer as the link hands it over: packed by the node, decoded by msgpackr. */
-const asSent = (value) => MsgPack.unpack(MsgPack.pack(value));
+/** An answer as the link hands it over: packed by the node, decoded by lib/reticulum's msgpack. */
+const asSent = (value) => msgpack.decode(msgpack.encode(value));
 
 /**
  * The real pull over rfed.link. `responses` are answered in turn (an Error
@@ -74,7 +74,9 @@ function makePull({ response, responses = [response], gate = null, linkState = n
         _distroPullInFlight: null,
         _rfedDeferUntilAnnounce: (key, what) => deferred.push(`${key}: ${what}`),
         _redriveRfedLink() {},
-        _handleDistroBlob: (hash, blob) => {
+        // The shipped one is a queue in front of the async _handleDistroBlobNow:
+        // it gives a promise of whether the blob was kept.
+        _handleDistroBlob: async (hash, blob) => {
             assert.equal(Buffer.from(hash).toString("hex"), Buffer.from(blob).subarray(0, 16).toString("hex"), "handed on under the address it starts with");
             handled.push(Buffer.from(blob).subarray(16).toString());
             return true;

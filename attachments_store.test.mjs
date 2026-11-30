@@ -18,13 +18,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import Cryptography from "./lib/rns/cryptography.js";
+import { createHash } from "node:crypto";
+import { sha256 } from "./lib/hashes.js";
+import { toHex } from "./lib/reticulum/bytes.js";
 import { AttachmentStore, attachmentKey, keysOf, memoryBackend, indexedDbBackend } from "./lib/attachment_store.js";
 import { ObjectUrls } from "./lib/object_urls.js";
 import { build, fn, install, memoryStorage } from "./test_app_source.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
-const sha = (b) => Cryptography.fullHash(Buffer.from(b)).toString("hex");
+const sha = (b) => createHash("sha256").update(Buffer.from(b)).digest("hex");
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 // ── the store ───────────────────────────────────────────────────────────────
@@ -151,7 +153,7 @@ function client({ backend = memoryBackend({ persistent: true }) } = {}) {
     const contacts = new Map();
     const ContactStore = { getAll: () => [...contacts.values()] };
     const GroupStore = { getAll: () => [] };
-    const env = { MsgStore: s.MsgStore, GroupMsgStore: s.GroupMsgStore, ContactStore, GroupStore, Attachments, attachmentKey, Cryptography, console: quiet };
+    const env = { MsgStore: s.MsgStore, GroupMsgStore: s.GroupMsgStore, ContactStore, GroupStore, Attachments, attachmentKey, sha256, toHex, console: quiet };
     const self = install({ _onAttachmentState: [] }, env, [
         "_keepAttachments(store, convHash, record, found, fieldsUnreadable = null)",
         "_findRecord(msgId)",

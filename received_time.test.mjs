@@ -11,69 +11,57 @@
  * `timestamp = result.timestampMs`). The date marker, the bubble's time and
  * the sidebar's order all read the record's `timestamp`.
  *
- * These run the real shipped code: connect()'s router message handler,
- * _handleGroupMessage, _handleChannelPacket and _handleDistroBlob cut out of
- * app.js (test_app_source.mjs), over the real MsgStore, GroupMsgStore,
- * ChannelMsgStore and ContactStore, with real LXMF packing and encryption,
- * and lib/day_markers.js for real. The chat list follows: a conversation is
- * placed and dated by its latest message (lastMessageTime), so one pulled
- * late does not pull it down, as iOS keeps the larger time.
+ * These run the real shipped code: connect()'s handling of a lib/lxmf
+ * `message` event (_recordOf, then _takeLxmfMessage), _handleGroupMessage,
+ * _handleChannelPacket and _handleDistroBlob cut out of app.js
+ * (test_app_source.mjs), over the real MsgStore, GroupMsgStore,
+ * ChannelMsgStore and ContactStore, with lib/lxmf packing, lib/reticulum
+ * encryption, and lib/day_markers.js for real. The chat list follows: a
+ * conversation is placed and dated by its latest message (lastMessageTime),
+ * so one pulled late does not pull it down, as iOS keeps the larger time.
  *
  * Run: node --test received_time.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { installGroupSelf } from "./test_app_source.mjs";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMF, { GROUP_FIELDS } from "./lib/rns/lxmf/lxmf.js";
-import { channelLxmPack, channelLxmUnpack } from "./lib/rns/rfed_channel.js";
+import { readMessage, Validity } from "./lib/lxmf/index.js";
+import { channelLxmPack } from "./lib/rfed_channel.js";
 import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { dayMarkers, lastMessageTime, sentTimeMs } from "./lib/day_markers.js";
-import { build, compile, constValue, memoryStorage, messageHandler } from "./test_app_source.mjs";
+import {
+    appImports, build, compile, constValue, install, installGroupSelf, installMethods, memoryStorage, messageHandler, RECORD_METHODS, recordEnv,
+} from "./test_app_source.mjs";
+import { lxm as packedLxm, recordOf, lxmfHash, appFunction, GROUP_FIELDS, Identity } from "./test_group_net.mjs";
 
+/** Every name app.js imports, as the page binds it: the methods below are compiled over it. */
+const IMPORTS = await appImports();
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
 const DAY_MS = 86_400_000;
+/** The top-level functions of app.js the message stores call. */
+const PAGE_FUNCTIONS = { attachmentPreview: appFunction("attachmentPreview", {}), legacyNoticeActor: appFunction("legacyNoticeActor", {}) };
 
 /** Sent two days and a few hours before now, in Unix seconds with a fraction. */
 const twoDaysAgo = () => (Date.now() - 2 * DAY_MS - 3 * 3_600_000) / 1000 + 0.25;
 
 /** The full packing (destination | source | signature | payload) of a message
- *  `from` sends at `seconds`. */
-function lxm(from, toHash, content, fields, seconds) {
-    const m = new LXMessage();
-    m.timestamp = seconds;
-    m.sourceHash = Buffer.from(lxmfHash(from), "hex");
-    m.destinationHash = Buffer.from(toHash, "hex");
-    m.title = "";
-    m.content = content;
-    m.fields = fields;
-    return m.pack(from, false);
-}
+ *  `from` sends at `seconds` (lib/lxmf packMessage: test_group_net.mjs lxm). */
+const lxm = (from, toHash, content, fields, seconds) => packedLxm(from, toHash, content, fields, { timestamp: seconds });
 
 /** What a page keeps: the real stores over memory. */
 function page() {
     const storage = memoryStorage();
-    const ContactStore = build("ContactStore", {
-        sGet: storage.sGet, sSet: storage.sSet, LXMF, Date,
-        migrateContact: DN.migrateContact, contactName: DN.contactName, shortHash: DN.shortHash,
-        cleanDisplayName: DN.clean, acceptMessageNameAt: DN.acceptMessageNameAt,
-        PeerRatchets: { rowAdded() {} },
-    });
+    const { sGet, sSet } = storage;
+    const ContactStore = build("ContactStore", { ...IMPORTS, sGet, sSet, Date, PeerRatchets: { rowAdded() {} } });
     ContactStore.init();
     return {
         storage, ContactStore,
-        MsgStore: build("MsgStore", { sGet: storage.sGet, sSet: storage.sSet, Harness, Date }),
-        GroupMsgStore: build("GroupMsgStore", { sGet: storage.sGet, sSet: storage.sSet, Date }),
-        ChannelMsgStore: build("ChannelMsgStore", { sGet: storage.sGet, sSet: storage.sSet, Date }),
+        MsgStore: build("MsgStore", { sGet, sSet, Harness, Date, ...PAGE_FUNCTIONS }),
+        GroupMsgStore: build("GroupMsgStore", { sGet, sSet, Date, ContactStore, ...PAGE_FUNCTIONS }),
+        ChannelMsgStore: build("ChannelMsgStore", { sGet, sSet, Date, ...PAGE_FUNCTIONS }),
     };
 }
 
@@ -94,18 +82,17 @@ test("sentTimeMs: the LXMF timestamp in ms; a message with no usable time keeps 
     assert.ok(arrived >= before && arrived <= Date.now(), "now, when no arrival time is given");
 });
 
-test("a direct (or propagated) message pulled two days late is stored, and marked, at the time it was sent", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("a direct (or propagated) message pulled two days late is stored, and marked, at the time it was sent", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const p = page();
     const self = { _onMsg: [], _pendingTickets: new Map(), _handleGroupMessage() {}, _handleDistroIdentityTransfer() {} };
     const handle = messageHandler({
-        Buffer, LxmfSeen: { check: () => false }, Harness, console: quiet,
-        RnsClient: { ownHash: lxmfHash(me) }, LXMF, LXMessage, ContactStore: p.ContactStore, MsgStore: p.MsgStore,
-        decodeDisplayName: DN.decodePayload, sentTimeMs,
+        Harness, console: quiet, RnsClient: { ownHash: lxmfHash(me) }, ContactStore: p.ContactStore, MsgStore: p.MsgStore,
     })(self);
     const sent = twoDaysAgo();
-    const packed = lxm(alice, lxmfHash(me), "sent on Monday", new Map(), sent);
-    handle(LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16)));
+    const packed = await lxm(alice, lxmfHash(me), "sent on Monday", new Map(), sent);
+    // lib/lxmf's message event for it: fetched from the node, its sender's key not held.
+    await handle({ message: await readMessage(Uint8Array.from(packed)), validity: Validity.SOURCE_UNKNOWN, method: "propagated" });
     const [rec] = p.MsgStore.get(lxmfHash(alice));
     assert.equal(rec.content, "sent on Monday");
     assert.equal(rec.timestamp, Math.round(sent * 1000), "the sender's time, not the arrival time");
@@ -113,8 +100,8 @@ test("a direct (or propagated) message pulled two days late is stored, and marke
     assert.notEqual(markerOf(rec), "Yesterday");
 });
 
-test("a group message is stored at the time its sender sent it", () => {
-    const me = Identity.create(), bob = Identity.create();
+test("a group message is stored at the time its sender sent it", async () => {
+    const me = await Identity.create(), bob = await Identity.create();
     const p = page();
     const G = "9".repeat(32);
     const groups = new Map([[G, { groupId: G, groupName: "G", members: new Map(), lastActivity: 0 }]]);
@@ -123,8 +110,8 @@ test("a group message is stored at the time its sender sent it", () => {
         isClosed: () => false, heldChanges: () => [], _save() {} };
     installGroupSelf(self, { GroupStore, own: lxmfHash(me), me });
     const handleGroup = compile("_handleGroupMessage(lxmfMsg, srcHash, content, groupInfo, arrival = null)", {
-        GroupStore,
-        GroupMsgStore: p.GroupMsgStore, ContactStore: p.ContactStore, console: quiet, Date, Buffer, LXMF, sentTimeMs,
+        ...IMPORTS, GroupStore,
+        GroupMsgStore: p.GroupMsgStore, ContactStore: p.ContactStore, console: quiet, Date,
         ownLxmfDestinationHash: () => lxmfHash(me),
         // The group rule is not what this tests: it lets the plain post
         // through, and the post is its source's own (privacy_filter.test.mjs
@@ -132,55 +119,58 @@ test("a group message is stored at the time its sender sent it", () => {
         PrivacyFilter: { groupAccepts: () => true, groupMember: (group, src) => src },
     })(self);
     const sent = twoDaysAgo();
-    const packed = lxm(bob, lxmfHash(me), "to the group", new Map([[GROUP_FIELDS.GROUP_ID, G]]), sent);
-    const m = LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16));
-    handleGroup(m, lxmfHash(bob), "to the group", LXMessage.extractGroupFields(m.fields));
+    const packed = await lxm(bob, lxmfHash(me), "to the group", new Map([[GROUP_FIELDS.GROUP_ID, G]]), sent);
+    // The app's record of it as lib/lxmf hands it over (the sender's key not held).
+    const m = await recordOf(packed);
+    handleGroup(m, lxmfHash(bob), "to the group", m.groupInfo);
     const [rec] = p.GroupMsgStore.get(G);
     assert.equal(rec.content, "to the group");
     assert.equal(rec.timestamp, Math.round(sent * 1000));
     assert.notEqual(markerOf(rec), "Today");
 });
 
-test("a channel post pulled late is stored at the time its poster sent it", () => {
-    const me = Identity.create(), carol = Identity.create();
+test("a channel post pulled late is stored at the time its poster sent it", async () => {
+    const me = await Identity.create(), carol = await Identity.create();
     const p = page();
     const CHANNEL = "public.times";
     const names = { get: p.storage.sGet, set: p.storage.sSet };
-    const handlePost = compile("_handleChannelPacket(packetData)", {
-        Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore: p.ContactStore,
+    const handlePost = compile("async _handleChannelPacket(packetData)", {
+        ...IMPORTS, DistroManager: { has: false }, Harness, console: quiet, ContactStore: p.ContactStore,
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch() {} },
-        ChannelMsgStore: p.ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs,
+        ChannelMsgStore: p.ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), Date,
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
     })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null });
-    // channelLxmPack stamps a post with the clock: the poster's, two days ago.
-    const realNow = Date.now;
+    // channelLxmPack stamps a post with the poster's clock (its timestampMs,
+    // Date.now() unless given): two days ago.
     const postedAt = Math.round(twoDaysAgo() * 1000);
-    Date.now = () => postedAt;
-    let post;
-    try { post = channelLxmPack(CHANNEL, carol, "history", DN.ABSENT); } finally { Date.now = realNow; }
+    const post = await channelLxmPack(CHANNEL, carol, "history", DN.ABSENT, postedAt);
     assert.equal(post.tsMs, postedAt, "(fixture) the post is stamped two days ago");
-    assert.equal(handlePost(post.wire), true);
+    assert.equal(await handlePost(post.wire), true);
     const [rec] = p.ChannelMsgStore.get(CHANNEL);
     assert.equal(rec.content, "history");
     assert.equal(rec.timestamp, postedAt, "the post's time, not the pull's");
     assert.notEqual(markerOf(rec), "Today");
 });
 
-test("a message pulled from the distro late, and a sibling's sent-copy, keep the time they were sent", () => {
-    const device = Identity.create(), distro = Identity.create(), dave = Identity.create();
+test("a message pulled from the distro late, and a sibling's sent-copy, keep the time they were sent", async () => {
+    const device = await Identity.create(), distro = await Identity.create(), dave = await Identity.create();
     const p = page();
     const D = lxmfHash(distro);
-    const handleBlob = compile("_handleDistroBlob(distroHash, blob)", {
-        DistroManager: { identity: distro, lxmfDeliveryHash: D },
-        MsgPack, Buffer, DistroSeen: build("DistroSeen", { sGet: p.storage.sGet, sSet: p.storage.sSet }), Harness,
-        ContactStore: p.ContactStore, MsgStore: p.MsgStore, LXMF, Cryptography, LXMessage,
-        decodeDisplayName: DN.decodePayload, ownLxmfDestinationHash: () => lxmfHash(device), console: quiet,
-        DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"), sentTimeMs,
-    })({ ownHash: lxmfHash(device), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {} });
-    const blob = (packed) => Buffer.concat([Buffer.from(D, "hex"), distro.encrypt(packed.subarray(16))]);
+    // No key held for a sender (the endpoint lib/lxmf checks signatures with).
+    const self = { ownHash: lxmfHash(device), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {},
+        _distroBlobs: Promise.resolve(), _endpoint: { known: () => null } };
+    installMethods(self, { ...recordEnv(), console: quiet }, RECORD_METHODS);
+    install(self, {
+        ...IMPORTS, DistroManager: { identity: distro, lxmfDeliveryHash: D },
+        DistroSeen: build("DistroSeen", { sGet: p.storage.sGet, sSet: p.storage.sSet }), Harness,
+        ContactStore: p.ContactStore, MsgStore: p.MsgStore, ownLxmfDestinationHash: () => lxmfHash(device), console: quiet,
+        DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"),
+    }, ["_handleDistroBlob(distroHash, blob)", "async _handleDistroBlobNow(distroHash, blob)"]);
+    const handleBlob = self._handleDistroBlob;
+    const blob = async (packed) => Buffer.concat([Buffer.from(D, "hex"), await distro.encrypt(Uint8Array.from(packed.subarray(16)))]);
 
     const sent = twoDaysAgo();
-    assert.equal(handleBlob(null, blob(lxm(dave, D, "via the distro", new Map(), sent))), true);
+    assert.equal(await handleBlob(null, await blob(await lxm(dave, D, "via the distro", new Map(), sent))), true);
     const [rec] = p.MsgStore.get(lxmfHash(dave));
     assert.equal(rec.dir, "in");
     assert.equal(rec.timestamp, Math.round(sent * 1000));
@@ -189,7 +179,7 @@ test("a message pulled from the distro late, and a sibling's sent-copy, keep the
     const R = "0123456789abcdef0123456789abcdef";
     const marker = new Map([[0xFB, "rfed.distro.sent"], [0xFC, R], [0xFD, "fedcba9876543210fedcba9876543210"]]);
     const copySent = sent + 60;
-    assert.equal(handleBlob(null, blob(lxm(distro, D, "from my phone", marker, copySent))), true);
+    assert.equal(await handleBlob(null, await blob(await lxm(distro, D, "from my phone", marker, copySent))), true);
     const [copy] = p.MsgStore.get(R);
     assert.equal(copy.dir, "out");
     assert.equal(copy.timestamp, Math.round(copySent * 1000), "a sent-copy too, by the same rule");

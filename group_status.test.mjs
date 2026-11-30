@@ -10,8 +10,10 @@
  *   - the sender's key an accept or leave carries, and how it binds
  *     (boundSenderKey): the key derives the lxmf.delivery destination that is
  *     the entry's hash and the message's source;
- *   - LXMessage.fromBytes checking such a message under the key it carries
- *     when none is held: validated, invalid (forged), or still unknown;
+ *   - the app's record of a received message (lib/retichat_message.js
+ *     receivedRecord, over lib/lxmf's read and signature check) checking
+ *     such a message under the key it carries when none is held: validated,
+ *     invalid (forged), or still unknown;
  *   - what a message is worth by its signature and the switch
  *     (statusChangeVerdict);
  *   - the packed message a creator keeps and passes on, exactly as received.
@@ -25,28 +27,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
+import * as MsgPack from "./lib/reticulum/msgpack.js";
+import { concat } from "./lib/reticulum/bytes.js";
+import { readMessage, validityOf } from "./lib/lxmf/index.js";
+import { sha256 } from "./lib/hashes.js";
+import { extractGroupFields } from "./lib/message_fields.js";
+import { receivedRecord } from "./lib/retichat_message.js";
 import * as RF from "./lib/retichat_field.js";
 import {
     boundSenderKey, deliveryHashOf, packedHeld, packedMessage, senderKeyEntry, statusChangeVerdict,
     PACKED_HEADER_LENGTH, STATUS_PACKED_LIMIT, STATUS_PAYLOAD_LIMIT,
 } from "./lib/group_status.js";
 import { build } from "./test_app_source.mjs";
-import { lxm, lxmfHash, hex, oldFields, newFields } from "./test_group_net.mjs";
+import { lxm, lxmfHash, hex, oldFields, newFields, Identity } from "./test_group_net.mjs";
 
 const G = "0123456789abcdef0123456789abcdef";
-const keyOf = (identity) => senderKeyEntry(lxmfHash(identity), identity.getPublicKey().toString("hex"));
+const keyOf = (identity) => senderKeyEntry(lxmfHash(identity), hex(identity.publicKey));
 const keysMap = (...pairs) => new Map(pairs.map(([hash, encoded]) => [hash, encoded]));
-/** A receiver's identity store: the keys of `holders` (identities) only. */
-const store = (...holders) => {
-    const byHash = new Map(holders.map((id) => [lxmfHash(id), id]));
-    return (source) => byHash.get(Buffer.from(source).toString("hex")) ?? null;
-};
-/** `bytes` (destination | source | signature | payload) as a receiver holding the keys of `holders` parses it. */
-const parse = (bytes, ...holders) => LXMessage.fromBytes(bytes.subarray(16), bytes.subarray(0, 16), store(...holders));
+/** `bytes` (destination | source | signature | payload) as a receiver holding the keys of `holders` (identities) only records
+ *  it: lib/lxmf reads it and checks it under the source's held key, and the app's record (receivedRecord, what
+ *  _recordOf gives) checks an accept or a leave under the key it carries when none is held. */
+async function parse(bytes, ...holders) {
+    const message = await readMessage(Uint8Array.from(bytes));
+    const held = holders.find((id) => lxmfHash(id) === hex(message.sourceHash)) ?? null;
+    return receivedRecord({ message, validity: await validityOf(message, held) });
+}
+/** The key a message carrying `fields` from `from` (an identity) carries for its own sender, as the app's record reads it. */
+const carriedSenderKey = async (fields, from) => (await parse(await lxm(from, "00".repeat(16), "", fields))).senderKey;
 
 // ── key 10 of the Retichat field ──────────────────────────────────────────
 
@@ -74,8 +81,8 @@ test("setStatuses writes key 10 into the Retichat field, an array of bin, whatev
             assert.equal(fields.has(0xA0), false);
         }
         // On the wire the elements are bin (c4/c5), in a msgpack array, once.
-        const wire = MsgPack.pack(fields);
-        const decoded = MsgPack.unpack(wire);
+        const wire = MsgPack.encode(fields);
+        const decoded = MsgPack.decode(wire);
         const got = decoded.get(0xD1).get(10);
         assert.ok(Array.isArray(got) && got.every((e) => e instanceof Uint8Array), "an array of bin");
         assert.deepEqual(got.map(hex), [hex(first), hex(second)], "each element is the packed message itself, not msgpack of it");
@@ -85,7 +92,7 @@ test("setStatuses writes key 10 into the Retichat field, an array of bin, whatev
 
 test("an empty GROUP_STATUSES is written and read as an empty array; none given writes nothing; a non-array or a non-bin element is refused when written", () => {
     const withEmpty = RF.applyGroupFields(new Map(), { groupId: G, groupAction: "status", groupStatuses: [] }, false);
-    assert.deepEqual(RF.readStatuses(MsgPack.unpack(MsgPack.pack(withEmpty))), []);
+    assert.deepEqual(RF.readStatuses(MsgPack.decode(MsgPack.encode(withEmpty))), []);
     const without = RF.applyGroupFields(new Map(), { groupId: G, groupAction: "accept" }, true);
     assert.equal(without.get(0xD1).has(10), false);
     assert.throws(() => RF.setStatuses(new Map(), "nope"), TypeError);
@@ -104,37 +111,37 @@ test("readStatuses reads key 10 of the Retichat field only: not from a top-level
     ]) assert.equal(RF.readStatuses(fields), null, JSON.stringify([...(fields instanceof Map ? fields.keys() : [])]));
 });
 
-test("LXMessage.extractGroupFields carries the statuses; every entry before them reads as before", () => {
+test("extractGroupFields carries the statuses; every entry before them reads as before", () => {
     const a = Buffer.from("a"), b = Buffer.from("bb");
     const fields = new Map([[0xA0, G], [0xA3, "status"], [0xA4, "c".repeat(32)], [0xD1, new Map([[10, [a, b]]])]]);
-    const got = LXMessage.extractGroupFields(fields);
+    const got = extractGroupFields(fields);
     assert.deepEqual([got.groupId, got.groupAction, got.groupSender, got.statuses], [G, "status", "c".repeat(32), [a, b]]);
-    assert.equal(LXMessage.extractGroupFields(new Map([[0xA0, G], [0xA3, "accept"]])).statuses, null, "an accept has none");
-    assert.equal(LXMessage.extractGroupFields(new Map([[0xD1, new Map([[10, [a]]])]])), null, "statuses are no group id: not a group message");
+    assert.equal(extractGroupFields(new Map([[0xA0, G], [0xA3, "accept"]])).statuses, null, "an accept has none");
+    assert.equal(extractGroupFields(new Map([[0xD1, new Map([[10, [a]]])]])), null, "statuses are no group id: not a group message");
 });
 
 // ── the sender's key ──────────────────────────────────────────────────────
 
-test("an accept's or leave's key entry is the invite chunk's form: hash:base64 of the 64-byte public key, the hash its lxmf.delivery destination", () => {
-    const id = Identity.create();
-    const entry = senderKeyEntry(lxmfHash(id), id.getPublicKey().toString("hex"));
+test("an accept's or leave's key entry is the invite chunk's form: hash:base64 of the 64-byte public key, the hash its lxmf.delivery destination", async () => {
+    const id = await Identity.create();
+    const entry = senderKeyEntry(lxmfHash(id), hex(id.publicKey));
     const [hash, encoded] = entry.split(":");
     assert.equal(hash, lxmfHash(id));
-    assert.equal(hash, deliveryHashOf(id.getPublicKey()));
-    assert.equal(Buffer.from(encoded, "base64").toString("hex"), id.getPublicKey().toString("hex"));
+    assert.equal(hash, deliveryHashOf(id.publicKey));
+    assert.equal(Buffer.from(encoded, "base64").toString("hex"), hex(id.publicKey));
     assert.match(encoded, /^[A-Za-z0-9+/]{86}==$/, "what extractGroupFields' reader of a member key accepts");
-    const got = LXMessage.extractGroupFields(oldFields({ id: G, action: "accept", sender: hash, keys: entry }));
+    const got = extractGroupFields(oldFields({ id: G, action: "accept", sender: hash, keys: entry }));
     assert.deepEqual([...got.memberKeys], [[hash, encoded]]);
 });
 
-test("boundSenderKey: the key binds when it derives the entry's hash and the entry's hash is the LXMF source; anything else is no key", () => {
-    const alice = Identity.create(), bob = Identity.create(), mallory = Identity.create();
+test("boundSenderKey: the key binds when it derives the entry's hash and the entry's hash is the LXMF source; anything else is no key", async () => {
+    const alice = await Identity.create(), bob = await Identity.create(), mallory = await Identity.create();
     const A = lxmfHash(alice), B = lxmfHash(bob), M = lxmfHash(mallory);
-    const entry = (hash, id) => [hash, id.getPublicKey().toString("base64")];
+    const entry = (hash, id) => [hash, Buffer.from(id.publicKey).toString("base64")];
 
     const bound = boundSenderKey(keysMap(entry(A, alice)), A);
-    assert.equal(bound.getPublicKey().toString("hex"), alice.getPublicKey().toString("hex"), "the Identity the carried key loads as");
-    assert.equal(boundSenderKey(keysMap(entry(A, alice)), A.toUpperCase()).hash.toString("hex"), alice.hash.toString("hex"), "the hash is read in lower case");
+    assert.equal(hex(bound), hex(alice.publicKey), "the carried public key, bound");
+    assert.equal(hex(boundSenderKey(keysMap(entry(A, alice)), A.toUpperCase())), hex(alice.publicKey), "the hash is read in lower case");
 
     assert.equal(boundSenderKey(keysMap(entry(A, mallory)), A), null, "a key that does not derive the hash: mallory's key under alice's hash");
     assert.equal(boundSenderKey(keysMap(entry(B, bob)), A), null, "an entry for another hash is not the sender's, though it binds to itself");
@@ -148,120 +155,114 @@ test("boundSenderKey: the key binds when it derives the entry's hash and the ent
     assert.equal(boundSenderKey(keysMap(entry(M, mallory)), 5), null, "a source that is not a hex string");
 });
 
-test("a carried key reaches the reader whole: each form of the entry, an old field 0xA8 or key 9 of the Retichat field, and only the form's own entries are read", () => {
-    const id = Identity.create();
+test("a carried key reaches the reader whole: each form of the entry, an old field 0xA8 or key 9 of the Retichat field, and only the form's own entries are read", async () => {
+    const id = await Identity.create();
     const entry = keyOf(id);
     for (const [form, fields] of [["old field", oldFields({ id: G, action: "accept", sender: lxmfHash(id), keys: entry })],
         ["Retichat field", newFields({ id: G, action: "accept", sender: lxmfHash(id), keys: entry })]]) {
-        const got = LXMessage.extractGroupFields(fields);
+        const got = extractGroupFields(fields);
         assert.deepEqual([...got.memberKeys.keys()], [lxmfHash(id)], form);
-        assert.equal(LXMessage.carriedSenderKey(fields, Buffer.from(lxmfHash(id), "hex")).getPublicKey().toString("hex"), id.getPublicKey().toString("hex"), form);
+        assert.equal(hex(await carriedSenderKey(fields, id)), hex(id.publicKey), form);
     }
     // An invite's key entry is no sender's key: only an accept or a leave carries one that counts.
     for (const action of ["invite", "relay_req", "relay_done", "status", null]) {
         const f = oldFields({ id: G, action, sender: lxmfHash(id), keys: entry });
-        assert.equal(LXMessage.carriedSenderKey(f, Buffer.from(lxmfHash(id), "hex")), null, String(action));
+        assert.equal(await carriedSenderKey(f, id), null, String(action));
     }
-    assert.equal(LXMessage.carriedSenderKey(null, Buffer.alloc(16)), null);
-    assert.equal(LXMessage.carriedSenderKey(new Map(), Buffer.alloc(16)), null);
+    assert.equal(await carriedSenderKey(new Map(), id), null);
 });
 
 // ── the signature, under a held key or the one carried ───────────────────
 
-function accept(from, to, { action = "accept", key = true, signer = from, carry = from, form = "old", extra = {} } = {}) {
+async function accept(from, to, { action = "accept", key = true, signer = from, carry = from, form = "old", extra = {} } = {}) {
     const entries = { id: G, action, sender: lxmfHash(from), ...extra };
     if (key) entries.keys = keyOf(carry);
     return lxm(from, to, "", (form === "old" ? oldFields : newFields)(entries), { signer });
 }
 
-test("an accept or leave from a source whose key is not held is validated under the key it carries, in either form; the message says which key it carried", () => {
-    const creator = Identity.create(), alice = Identity.create();
+test("an accept or leave from a source whose key is not held is validated under the key it carries, in either form; the message says which key it carried", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
     for (const form of ["old", "new"]) for (const action of ["accept", "leave"]) {
-        const bytes = accept(alice, creator, { action, form });
-        const m = parse(bytes, creator);                                   // the receiver holds only the creator's key
+        const bytes = await accept(alice, creator, { action, form });
+        const m = await parse(bytes, creator);                                   // the receiver holds only the creator's key
         assert.equal(m.signatureState, "validated", `${form} ${action}`);
         assert.equal(m.signatureValidated, true);
-        assert.equal(m.unverifiedReason, null);
-        assert.equal(m.senderKey.toString("hex"), alice.getPublicKey().toString("hex"), "the bound key");
-        assert.equal(hex(m.hash), hex(LXMessage.hashOf(m.destinationHash, m.sourceHash, m.packedPayload)), "the hash is the message's own");
+        assert.equal(m.senderKey.toString("hex"), hex(alice.publicKey), "the bound key");
+        assert.equal(hex(m.hash), hex(sha256(concat(m.destinationHash, m.sourceHash, m.packedPayload))), "the hash is the message's own");
     }
 });
 
-test("a carried key that binds checks the signature: one made by someone else is invalid (forged), as under a held key", () => {
-    const creator = Identity.create(), alice = Identity.create(), mallory = Identity.create();
-    const forged = accept(alice, creator, { signer: mallory });         // alice's real key, mallory's signature
-    const m = parse(forged, creator);
-    assert.deepEqual([m.signatureState, m.signatureValidated, m.unverifiedReason], ["invalid", false, LXMessage.SIGNATURE_INVALID]);
-    assert.equal(m.senderKey.toString("hex"), alice.getPublicKey().toString("hex"), "the key still bound: the message is its sender's by claim, not by signature");
+test("a carried key that binds checks the signature: one made by someone else is invalid (forged), as under a held key", async () => {
+    const creator = await Identity.create(), alice = await Identity.create(), mallory = await Identity.create();
+    const forged = await accept(alice, creator, { signer: mallory });         // alice's real key, mallory's signature
+    const m = await parse(forged, creator);
+    assert.deepEqual([m.signatureState, m.signatureValidated], ["invalid", false]);
+    assert.equal(m.senderKey.toString("hex"), hex(alice.publicKey), "the key still bound: the message is its sender's by claim, not by signature");
     // Held key, same answer.
-    const held = parse(forged, creator, alice);
+    const held = await parse(forged, creator, alice);
     assert.equal(held.signatureState, "invalid");
     // The honest one is validated both ways.
-    assert.equal(parse(accept(alice, creator), creator, alice).signatureState, "validated");
+    assert.equal((await parse(await accept(alice, creator), creator, alice)).signatureState, "validated");
 });
 
-test("a key that does not bind is no key: the message stays unknown, whoever signed it; a key for another hash is ignored; none carried is unknown", () => {
-    const creator = Identity.create(), alice = Identity.create(), bob = Identity.create(), mallory = Identity.create();
+test("a key that does not bind is no key: the message stays unknown, whoever signed it; a key for another hash is ignored; none carried is unknown", async () => {
+    const creator = await Identity.create(), alice = await Identity.create(), bob = await Identity.create(), mallory = await Identity.create();
     // mallory's key under alice's hash (derives mallory's destination, not alice's)
-    const wrong = lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice),
-        keys: `${lxmfHash(alice)}:${mallory.getPublicKey().toString("base64")}` }));
-    const m = parse(wrong, creator);
-    assert.deepEqual([m.signatureState, m.unverifiedReason, m.senderKey], ["unknown", LXMessage.SOURCE_UNKNOWN, null], "alice signed it, and it cannot be told: the carried key is not alice's");
+    const wrong = await lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice),
+        keys: `${lxmfHash(alice)}:${Buffer.from(mallory.publicKey).toString("base64")}` }));
+    const m = await parse(wrong, creator);
+    assert.deepEqual([m.signatureState, m.senderKey], ["unknown", null], "alice signed it, and it cannot be told: the carried key is not alice's");
     // forged AND not binding: still only unknown, not invalid
-    const both = lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice),
-        keys: `${lxmfHash(alice)}:${mallory.getPublicKey().toString("base64")}` }), { signer: mallory });
-    assert.equal(parse(both, creator).signatureState, "unknown");
+    const both = await lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice),
+        keys: `${lxmfHash(alice)}:${Buffer.from(mallory.publicKey).toString("base64")}` }), { signer: mallory });
+    assert.equal((await parse(both, creator)).signatureState, "unknown");
     // an entry for bob, binding to bob, in alice's accept: not the sender's key
-    const other = lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice), keys: keyOf(bob) }));
-    assert.deepEqual([parse(other, creator).signatureState, parse(other, creator).senderKey], ["unknown", null]);
+    const other = await lxm(alice, creator, "", oldFields({ id: G, action: "accept", sender: lxmfHash(alice), keys: keyOf(bob) }));
+    assert.deepEqual([(await parse(other, creator)).signatureState, (await parse(other, creator)).senderKey], ["unknown", null]);
     // none
-    const none = accept(alice, creator, { key: false });
-    assert.deepEqual([parse(none, creator).signatureState, parse(none, creator).senderKey], ["unknown", null]);
+    const none = await accept(alice, creator, { key: false });
+    assert.deepEqual([(await parse(none, creator)).signatureState, (await parse(none, creator)).senderKey], ["unknown", null]);
     // with the sender's key held, the same keyless message is validated, and carries no key
-    assert.deepEqual([parse(none, creator, alice).signatureState, parse(none, creator, alice).senderKey], ["validated", null]);
+    assert.deepEqual([(await parse(none, creator, alice)).signatureState, (await parse(none, creator, alice)).senderKey], ["validated", null]);
     // a key that does not bind never overrides a held key's verdict
-    assert.equal(parse(wrong, creator, alice).signatureState, "validated");
+    assert.equal((await parse(wrong, creator, alice)).signatureState, "validated");
 });
 
-test("only an accept or a leave is checked under a carried key: an invite, a plain message and a relay carry keys that decide nothing for their source", () => {
-    const creator = Identity.create(), alice = Identity.create();
+test("only an accept or a leave is checked under a carried key: an invite, a plain message and a relay carry keys that decide nothing for their source", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
     for (const action of ["invite", "relay_req", null]) {
-        const bytes = lxm(alice, creator, "", oldFields({ id: G, action, sender: lxmfHash(alice), keys: keyOf(alice) }));
-        const m = parse(bytes, creator);
+        const bytes = await lxm(alice, creator, "", oldFields({ id: G, action, sender: lxmfHash(alice), keys: keyOf(alice) }));
+        const m = await parse(bytes, creator);
         assert.deepEqual([m.signatureState, m.senderKey], ["unknown", null], String(action));
     }
 });
 
-test("a message from a source that is no group message is checked as before; one whose destination is unknown is not checked at all", () => {
-    const creator = Identity.create(), alice = Identity.create();
-    const plain = lxm(alice, creator, "hello");
-    assert.equal(parse(plain, creator).signatureState, "unknown");
-    assert.equal(parse(plain, creator, alice).signatureState, "validated");
-    const bytes = accept(alice, creator);
-    const noDestination = LXMessage.fromBytes(bytes.subarray(16), null, store(creator));
-    assert.equal(noDestination.signatureState, "invalid", "no destination hash: nothing can be validated (as before)");
-    assert.equal(noDestination.senderKey.toString("hex"), alice.getPublicKey().toString("hex"));
+test("a message from a source that is no group message is checked as before", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
+    const plain = await lxm(alice, creator, "hello");
+    assert.equal((await parse(plain, creator)).signatureState, "unknown");
+    assert.equal((await parse(plain, creator, alice)).signatureState, "validated");
 });
 
-test("a stamped accept (a fifth payload element) is verified under its carried key like any other: the stamp is not signed", () => {
-    const creator = Identity.create(), alice = Identity.create();
-    const bytes = accept(alice, creator);
+test("a stamped accept (a fifth payload element) is verified under its carried key like any other: the stamp is not signed", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
+    const bytes = await accept(alice, creator);
     const [destination, rest] = [bytes.subarray(0, 16), bytes.subarray(16)];
     const payload = rest.subarray(16 + 64);
     // Re-pack the payload with a fifth element appended: a longer array header, the same first four.
-    const four = MsgPack.unpack(payload);
+    const four = MsgPack.decode(payload);
     assert.equal(four.length, 4);
     const unstamped = payload.subarray(1);                                 // drop the array header (0x94)
     const stamped = Buffer.concat([Buffer.from([0x95]), unstamped, Buffer.from([0xc4, 0x04, 1, 2, 3, 4])]);
     const message = Buffer.concat([destination, rest.subarray(0, 16 + 64), stamped]);
-    const m = parse(message, creator);
+    const m = await parse(message, creator);
     assert.equal(m.signatureState, "validated");
     assert.equal(hex(packedMessage(m)), hex(message), "and the copy a creator keeps is the message as it came, stamp and all");
 });
 
 // ── what it is worth ──────────────────────────────────────────────────────
 
-test("statusChangeVerdict: verified counts, forged is ignored, unverifiable counts until the switch and is held from it; unchecked is never counted", () => {
+test("statusChangeVerdict: verified counts, forged is ignored, unverifiable counts until the switch and is held from it; unchecked is never counted", async () => {
     for (const [signature, switched, want] of [
         ["validated", false, "count"], ["validated", true, "count"],
         ["invalid", false, "ignore"], ["invalid", true, "ignore"],
@@ -272,33 +273,33 @@ test("statusChangeVerdict: verified counts, forged is ignored, unverifiable coun
 
 // ── the packed message ────────────────────────────────────────────────────
 
-test("packedMessage is the message exactly as received: destination, source, signature, payload; null for one that was not parsed from bytes", () => {
-    const creator = Identity.create(), alice = Identity.create();
-    const bytes = accept(alice, creator, { form: "new" });
-    const m = parse(bytes, creator);
+test("packedMessage is the message exactly as received: destination, source, signature, payload; null for one that was not parsed from bytes", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
+    const bytes = await accept(alice, creator, { form: "new" });
+    const m = await parse(bytes, creator);
     const packed = packedMessage(m);
     assert.equal(hex(packed), hex(bytes));
     assert.deepEqual([packed.length >= PACKED_HEADER_LENGTH, hex(packed.subarray(0, 16)), hex(packed.subarray(16, 32))], [true, lxmfHash(creator), lxmfHash(alice)]);
     // What a member's client (or a creator) unpacks again is the same message.
-    const again = parse(packed, creator);
+    const again = await parse(packed, creator);
     assert.deepEqual([again.signatureState, hex(again.hash)], [m.signatureState, hex(m.hash)]);
-    assert.equal(packedMessage(new LXMessage()), null);
+    assert.equal(packedMessage({}), null, "a record with none of a message's bytes");
     assert.equal(packedMessage(null), null);
 });
 
-test("packedHeld is the packed message of a held accept: the held entry's destination, source, signature and signed payload", () => {
-    const creator = Identity.create(), alice = Identity.create();
-    const bytes = accept(alice, creator, { key: false });
-    const m = parse(bytes, creator);
+test("packedHeld is the packed message of a held accept: the held entry's destination, source, signature and signed payload", async () => {
+    const creator = await Identity.create(), alice = await Identity.create();
+    const bytes = await accept(alice, creator, { key: false });
+    const m = await parse(bytes, creator);
     const entry = {
         src: lxmfHash(alice), dest: hex(m.destinationHash), signature: hex(m.signature),
-        payload: LXMessage.signedPayload(m.packedPayload).toString("base64"),
+        payload: Buffer.from(m.message.hashedPayload).toString("base64"),
     };
     assert.equal(hex(packedHeld(entry)), hex(bytes));
-    assert.equal(parse(packedHeld(entry), alice).signatureState, "validated");
+    assert.equal((await parse(packedHeld(entry), alice)).signatureState, "validated");
 });
 
-test("the limits agree: a creator keeps and passes on a packed message of at most 96 bytes plus the payload limit the held store has, and GroupStore carries that number", () => {
+test("the limits agree: a creator keeps and passes on a packed message of at most 96 bytes plus the payload limit the held store has, and GroupStore carries that number", async () => {
     assert.equal(PACKED_HEADER_LENGTH, 16 + 16 + 64);
     assert.equal(STATUS_PAYLOAD_LIMIT, 2048);
     assert.equal(STATUS_PACKED_LIMIT, PACKED_HEADER_LENGTH + STATUS_PAYLOAD_LIMIT);

@@ -189,7 +189,7 @@ document.getElementById("app").append(Object.assign(document.createElement("p"),
         "lib/a.js": `export const word = "booted";\n`,
         "lib/shim.js": `export default 1;\n`,
         // verify-deploy.sh reads the cache header of this one by name.
-        "lib/rns/link.js": `export const link = 1;\n`,
+        "lib/reticulum/link.js": `export const link = 1;\n`,
         "style.css": "body { margin: 0 }\n",
         "retichat-icon.png": "png",
         ...extra,
@@ -206,12 +206,16 @@ const commitAll = (dir, message) => {
 };
 
 /** The line deploy.sh's ratchet guard looks for in a ref's app.js: the
- *  router built with OwnRatchets' store, as app.js turns ratchets on. */
-const RATCHETS_ON = "// new LXMRouter(this._rns, IdMgr.id, { filter, tickets, ratchets: OwnRatchets.store(ownLxmfDestinationHash()) })\n";
-/** Commit, on top of a fixture repo, an app.js that turns ratchets on: the
+ *  delivery address's ratchets stored through OwnRatchets' store, as
+ *  lxmfStore's "lxmf.ratchets" case keeps lib/lxmf's. */
+const RATCHETS_ON = "// if (!OwnRatchets.store(ownDest).save(asStockRatchetFile(fromHex(value)))) throw new Error(\"…\");\n";
+/** The line it looks for in a ref from before the switch to lib/lxmf: the
+ *  router built with OwnRatchets' store. */
+const RATCHETS_ON_BEFORE_THE_SWITCH = "// new LXMRouter(this._rns, IdMgr.id, { filter, tickets, ratchets: OwnRatchets.store(ownLxmfDestinationHash()) })\n";
+/** Commit, on top of a fixture repo, an app.js that keeps ratchets: the
  *  marker first, then the page, then `pad` bytes of comment. */
-function commitRatchets(repo, pad = 0) {
-    write(join(repo, "app.js"), RATCHETS_ON + readFileSync(join(repo, "app.js"), "utf8") + (pad ? `// ${"x".repeat(pad)}\n` : ""));
+function commitRatchets(repo, pad = 0, marker = RATCHETS_ON) {
+    write(join(repo, "app.js"), marker + readFileSync(join(repo, "app.js"), "utf8").replace(RATCHETS_ON_BEFORE_THE_SWITCH, "") + (pad ? `// ${"x".repeat(pad)}\n` : ""));
     commitAll(repo, "ratchets");
 }
 
@@ -238,7 +242,7 @@ function fixtureRepo(name, extra = {}, repo = scratch(name)) {
         "package.json": JSON.stringify({ name: "fixture", version: "0.0.0", private: true, scripts: { test: "node -e \"console.log('ℹ pass 1')\"" } }),
         ...extra,
     });
-    mkdirSync(join(repo, "node_modules"));
+    // No node_modules: the suite needs no packages, and deploy.sh looks for none.
     git(repo, "init", "-q");
     commitAll(repo, "fixture");
     copyFileSync(join(ROOT, "deploy.sh"), join(repo, "deploy.sh"));
@@ -436,7 +440,7 @@ describe("deploy gates", { concurrency: 2 }, () => {
 
             for (const n of ["retichat", "selectiv"]) {
                 const dir = nodes[n];
-                for (const f of ["index.html", "app.js", "style.css", "lib/a.js", "lib/shim.js", "lib/rns/link.js", ".htaccess"]) {
+                for (const f of ["index.html", "app.js", "style.css", "lib/a.js", "lib/shim.js", "lib/reticulum/link.js", ".htaccess"]) {
                     assert.equal(readFileSync(join(dir, f), "utf8"), git(repo, "show", `HEAD:${f}`), `${n}:${f}`);
                 }
                 assert.ok(!existsSync(join(dir, "lib/old.js")), `${n}: lib replaced wholesale`);
@@ -532,9 +536,11 @@ describe("deploy gates", { concurrency: 2 }, () => {
         });
 
         chromiumTest("boot gate: a string evaluated under a policy without 'unsafe-eval' is a violation, even one the page catches", async (t) => {
-            // What msgpackr's default build does at load (unpack.mjs: new
-            // Function('') in a try), which is why the page's importmap names
-            // its no-eval build and the policy carries no 'unsafe-eval'.
+            // What a module that probes for string evaluation does at load (a
+            // new Function('') in a try; the msgpackr build the page loaded
+            // before the switch did), which is why the policy carries no
+            // 'unsafe-eval' and nothing the page loads evaluates a string
+            // (content_security_policy.test.mjs).
             const r = await booted(t, goodSite(scratch("boot-csp-eval"), { "app.js": `try { new Function(""); } catch (e) {}\n${RENDER}` }));
             if (!r) return;
             assert.equal(r.code, 1, r.out);
@@ -790,7 +796,7 @@ describe("deploy gates", { concurrency: 2 }, () => {
             const nodes = fakeNodes("remote-protected", { selectiv: { "debug.html": "d\n" }, retichat: { "debug.html": "d\n" } });
             const before = snapshot(nodes.root);
             const protectedEntries = ["config.json", ".htaccess", ".htpasswd", ".ht-anything", "reticulum", "reticulum/",
-                "index.html", "app.js", "style.css", "retichat-icon.png", ".htaccess", "lib", "lib/", "lib/rns", "a/b", "..", ".", ""];
+                "index.html", "app.js", "style.css", "retichat-icon.png", ".htaccess", "lib", "lib/", "lib/reticulum", "a/b", "..", ".", ""];
             for (const [node, dir] of [["selectiv", "public_html/retichat"], ["retichat", "public_html"]]) {
                 for (const p of protectedEntries) {
                     // debug.html first: a refusal anywhere in the list moves nothing.
@@ -865,6 +871,9 @@ describe("deploy gates", { concurrency: 2 }, () => {
             const r = await run(join(repo, "deploy.sh"), ["HEAD", "selectiv"], { env });
             assert.equal(r.code, 0, r.out);
             assert.match(r.out, /suite green — ℹ pass 1/);
+            // From a checkout with no node_modules: the suite needs no packages.
+            assert.ok(!existsSync(join(repo, "node_modules")));
+            assert.doesNotMatch(r.out, /node_modules missing/);
         });
 
         // ── the shared vectors: the suite reads ../LXMF-rust/tests/ ─────────
@@ -928,8 +937,10 @@ describe("deploy gates", { concurrency: 2 }, () => {
 
         test("npm test and test:full bound each test at 10 minutes, a failure bound only: a hung test fails instead of hanging the run", async () => {
             const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
-            assert.equal(scripts.test, "node --test --test-timeout=600000 --test-force-exit *.test.mjs");
-            assert.equal(scripts["test:full"], "RETICHAT_BOOT_TESTS=1 node --test --test-timeout=600000 --test-force-exit *.test.mjs");
+            // Every test of the repository: the root's, lib/lxmf's and the switch's.
+            const files = "*.test.mjs lxmf-tests/*.test.js switch-tests/*.test.js";
+            assert.equal(scripts.test, `node --test --test-timeout=600000 --test-force-exit ${files}`);
+            assert.equal(scripts["test:full"], `RETICHAT_BOOT_TESTS=1 node --test --test-timeout=600000 --test-force-exit ${files}`);
             assert.match(readFileSync(join(ROOT, "deploy.sh"), "utf8"), /RETICHAT_BOOT_TESTS=1 npm test 2>&1/, "the deploy runs npm test, so the bound");
 
             // The flags, with a bound short enough to watch: a test that never
@@ -1044,10 +1055,35 @@ describe("deploy gates", { concurrency: 2 }, () => {
             assert.match(readFileSync(join(repo, ".deploy.log"), "utf8"), /pre_ratchets_override=0 .*verified=1/);
         });
 
-        test("the line deploy.sh's ratchet guard looks for is the one app.js turns ratchets on with", () => {
-            assert.match(readFileSync(join(ROOT, "deploy.sh"), "utf8"), /grep 'ratchets: OwnRatchets\\\.store\(' >\/dev\/null/);
-            assert.ok(readFileSync(join(ROOT, "app.js"), "utf8").includes("ratchets: OwnRatchets.store("), "app.js turns ratchets on with it");
-            assert.ok(RATCHETS_ON.includes("ratchets: OwnRatchets.store("), "and the fixtures carry it");
+        test("a ref from before the switch, whose router kept the ratchets, deploys from a checkout after it, unasked", async () => {
+            // Both keep the same stored ratchets (RNS's ratchet file, base64,
+            // under ratchets_<address>), so going back across the switch loses none.
+            const repo = fixtureRepo("deploy-across-the-switch");
+            commitRatchets(repo, 0, RATCHETS_ON_BEFORE_THE_SWITCH);
+            const before = git(repo, "rev-parse", "--short", "HEAD").trim();
+            commitRatchets(repo, 300_000);
+            const nodes = fakeNodes("deploy-across-the-switch");
+            const { env } = scriptEnv(nodes, { DEPLOY_PLAYWRIGHT_DIR: NO_BROWSER });
+            const r = await run(join(repo, "deploy.sh"), [before, "selectiv"], { env });
+            assert.equal(r.code, 0, r.out);
+            assert.doesNotMatch(r.out, /has no ratchets/);
+            assert.match(readFileSync(join(repo, ".deploy.log"), "utf8"), new RegExp(`ref=${before} .*pre_ratchets_override=0 .*verified=1`));
+        });
+
+        test("the lines deploy.sh's ratchet guard looks for are the ones app.js keeps ratchets with, today's and the router's before the switch", () => {
+            assert.ok(readFileSync(join(ROOT, "deploy.sh"), "utf8").includes(
+                "grep -E 'OwnRatchets\\.store\\(ownDest\\)\\.save\\(|ratchets: OwnRatchets\\.store\\(' >/dev/null"), "deploy.sh's ratchets_on");
+            // Today's: lib/lxmf's client gives lxmf.delivery its ratchets and
+            // keeps them under "lxmf.ratchets"; app.js's store for it keeps them
+            // through OwnRatchets, in RNS's file form.
+            const app = readFileSync(join(ROOT, "app.js"), "utf8");
+            assert.match(app, /case "lxmf\.ratchets": \{\s*if \(!OwnRatchets\.store\(ownDest\)\.save\(asStockRatchetFile\(fromHex\(value\)\)\)\)/,
+                "lxmfStore's \"lxmf.ratchets\" case stores them through OwnRatchets");
+            assert.match(app, /\bstore: lxmfStore\(ownLxmfDestinationHash\(\)\)/, "and the client keeps what it remembers in lxmfStore");
+            assert.match(readFileSync(join(ROOT, "lib/lxmf/client.js"), "utf8"), /await store\.set\('lxmf\.ratchets', toHex\(bytes\)\)/,
+                "lib/lxmf keeps the delivery address's ratchets under \"lxmf.ratchets\"");
+            assert.ok(RATCHETS_ON.includes("OwnRatchets.store(ownDest).save("), "and the fixtures carry it");
+            assert.ok(RATCHETS_ON_BEFORE_THE_SWITCH.includes("ratchets: OwnRatchets.store("), "and the line before the switch");
         });
 
         test("a subcommand that fails says why and never prints \"deploy aborted\", which belongs to the deploy flow", async () => {
@@ -1115,7 +1151,7 @@ describe("deploy gates", { concurrency: 2 }, () => {
             for (const dir of [nodes.retichat, nodes.selectiv]) {
                 // The ref's files, as a finished deploy leaves them.
                 rmSync(join(dir, "lib"), { recursive: true });
-                for (const f of ["index.html", "app.js", "style.css", "retichat-icon.png", ".htaccess", "lib/a.js", "lib/shim.js", "lib/rns/link.js"]) {
+                for (const f of ["index.html", "app.js", "style.css", "retichat-icon.png", ".htaccess", "lib/a.js", "lib/shim.js", "lib/reticulum/link.js"]) {
                     write(join(dir, f), git(repo, "show", `HEAD:${f}`));
                 }
             }

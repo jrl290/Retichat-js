@@ -14,16 +14,16 @@
  * stop wait for nothing. Until Stage 1 every wait was a fixed 5 s
  * (RECONNECT_WAIT_MS).
  *
- * The real PostInterface against the scripted PHP node of
- * test_stage1_node.mjs; its timers are captured and fired by hand.
+ * lib/post's PostInterface against the scripted PHP node of
+ * test_stage1_node.mjs; the timers it arms on its clock are captured and
+ * fired by hand.
  *
  * Run: node --test post_interface_backoff.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Identity } from "./lib/rns/reticulum.js";
-import PostInterface from "./lib/rns/interfaces/post_interface.js";
-import { captureConsole, eventually, fakePage, fakeTimers, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { PostInterface } from "./lib/post/post_interface.js";
+import { captureLog, eventually, fakePage, fakeTimers, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
 
 const S = 1000;
 const STEPS = [2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map((s) => s * S);
@@ -35,24 +35,23 @@ async function waitsThenFires(clock, ms, label) {
     clock.fire(wait);
 }
 
-function signing(t) {
-    const iface = signingInterface();
-    t.after(() => iface.disconnect());
+async function signing(t) {
+    const iface = await signingInterface();
+    t.after(() => { iface.disconnect(); });
     return { iface, seen: record(iface) };
 }
 
 test("the backoff: 2 s, doubling, capped at 5 min, as decided", () => {
-    assert.equal(PostInterface.BACKOFF_FIRST_MS, 2 * S);
-    assert.equal(PostInterface.BACKOFF_CAP_MS, 300 * S);
-    assert.equal(PostInterface.RECONNECT_WAIT_MS, undefined, "the fixed 5 s wait is gone");
+    assert.equal(PostInterface.BACKOFF_FIRST_SECONDS, 2);
+    assert.equal(PostInterface.BACKOFF_CAP_SECONDS, 300);
 });
 
 test("consecutive failures on the challenge wait 2, 4, 8 … s before the next attempt, capped at 300 s, and each attempt asks once", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
-    const { iface, seen } = signing(t);
-    iface.connect();
+    const { iface, seen } = await signing(t);
+    iface.start();
     for (const ms of STEPS) {
         (await node.pending("challenge")).fail();
         await waitsThenFires(clock, ms, `challenge failure, ${ms / S} s`);
@@ -64,11 +63,11 @@ test("consecutive failures on the challenge wait 2, 4, 8 … s before the next a
 });
 
 test("failures on the challenge and the registration share one backoff: a network failure, a 5xx, a 2xx that is not JSON", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
-    const { iface, seen } = signing(t);
-    iface.connect();
+    const { iface, seen } = await signing(t);
+    iface.start();
 
     (await node.pending("challenge")).fail();
     await waitsThenFires(clock, 2 * S, "challenge: network failure");
@@ -96,7 +95,7 @@ test("failures on the challenge and the registration share one backoff: a networ
 });
 
 test("failures on an exchange: a network failure, a 5xx, a 2xx that is not JSON, and a 4xx that §10 does not list each take the next step", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
     const { iface, events } = await upSigned(t, node, clock);
@@ -124,11 +123,11 @@ test("failures on an exchange: a network failure, a 5xx, a 2xx that is not JSON,
 });
 
 test("a successful registration resets the wait to 2 s", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
-    const { iface, seen } = signing(t);
-    iface.connect();
+    const { iface, seen } = await signing(t);
+    iface.start();
     for (const ms of [2, 4, 8].map((s) => s * S)) {
         (await node.pending("challenge")).fail();
         await waitsThenFires(clock, ms, `challenge failure, ${ms / S} s`);
@@ -149,7 +148,7 @@ test("a successful exchange resets the wait to 2 s", async (t) => {
     // session is still valid, so the next attempt is an exchange; were only
     // a registration to reset the wait, separate drops over hours would grow
     // an open tab's wait toward 5 min.
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
     const { iface, events } = await upSigned(t, node, clock);
@@ -168,7 +167,7 @@ test("a successful exchange resets the wait to 2 s", async (t) => {
 });
 
 test("online, visible and pageshow each make the next attempt at once and leave the backoff where it was", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const page = fakePage(t);
     const node = stage1Node(t);
@@ -211,7 +210,7 @@ test("online, visible and pageshow each make the next attempt at once and leave 
 });
 
 test("a 401 registers again at once, with no backoff, and leaves the backoff where it was", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t);
     const { iface, events, hash } = await upSigned(t, node, clock);
@@ -222,7 +221,7 @@ test("a 401 registers again at once, with no backoff, and leaves the backoff whe
     await waitsThenFires(clock, 4 * S, "second failure");
 
     node.forget(hash);
-    assert.equal(node.serve(await node.pending("exchange")).status, 401);
+    assert.equal((await node.serve(await node.pending("exchange"))).status, 401);
     const asked = await node.pending("challenge");
     assert.equal(clock.live().length, 0, "registers again at once: nothing armed");
     asked.fail();
@@ -236,13 +235,13 @@ test("a 401 registers again at once, with no backoff, and leaves the backoff whe
 });
 
 test("terminal codes stop with no backoff, whatever the backoff had reached", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
 
     // After failures on the challenge, the registration is refused.
     let node = stage1Node(t);
-    let { iface, seen } = signing(t);
-    iface.connect();
+    let { iface, seen } = await signing(t);
+    iface.start();
     for (const ms of [2, 4].map((s) => s * S)) {
         (await node.pending("challenge")).fail();
         await waitsThenFires(clock, ms, `challenge failure, ${ms / S} s`);

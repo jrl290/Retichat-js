@@ -28,17 +28,19 @@
 // _pullDistroMessages, the channel requests, _leaveChannelHere, pullChannel,
 // _pullListedChannel, _forgetAtNode, disconnect() and reconnect() run here
 // over a scripted node (test_app_source.mjs): every request goes through
-// _rfedRequest, and every answer comes as the link decodes it.
+// _rfedRequest, and every answer comes as the link decodes it (lib/reticulum's
+// msgpack). LXMF's /get is lib/lxmf's, which opens its own link to the
+// propagation node (lxmf-tests/client.test.js "/get").
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 
-import MsgPack from "./lib/rns/msgpack.js";
-import Identity from "./lib/rns/identity.js";
-import Link from "./lib/rns/link.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import { channelIdentity } from "./lib/rns/rfed_channel.js";
+import { Identity, LinkState } from "./lib/reticulum/index.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { toHex } from "./lib/reticulum/bytes.js";
+import { distroAppData } from "./lib/lxmf/index.js";
+import { channelHash } from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
 import { app, constValue, install, methodBody, memoryStorage, withoutBackup } from "./test_app_source.mjs";
 
@@ -49,15 +51,20 @@ const NODE = "ab".repeat(16);
 const HOUR = 3600 * 1000;
 
 const hex = (b) => Buffer.from(b).toString("hex");
-const hashOf = (name) => channelIdentity(name).hash.toString("hex");
-/** A value as the link hands it over: packed by the node, decoded by msgpackr. */
-const asSent = (value) => MsgPack.unpack(MsgPack.pack(value));
-const NAMES = new Map(["a", "b", "c", "x", "y"].map((name) => [hashOf(name), name]));
+/** The channels this file names, by their channel hash (lib/rfed_channel.js, asynchronous). */
+const HASHES = new Map(await Promise.all(["a", "b", "c", "x", "y"].map(async (name) => [name, hex(await channelHash(name))])));
+const hashOf = (name) => {
+    assert.ok(HASHES.has(name), `the channel hash of #${name} is not worked out`);
+    return HASHES.get(name);
+};
+/** A value as the link hands it over: packed by the node, decoded by lib/reticulum's msgpack. */
+const asSent = (value) => msgpack.decode(msgpack.encode(value));
+const NAMES = new Map([...HASHES].map(([name, hash]) => [hash, name]));
 const nameOf = (bytes) => NAMES.get(hex(bytes)) ?? hex(bytes).slice(0, 8);
 /** A channel by its name, or an address given as 32 hex. */
 const addressOf = (key) => Buffer.from(key.length === 32 ? key : hashOf(key), "hex");
 /** Another Distro's address, one this device does not hold. */
-const OTHER_DISTRO = Rfed.distroAddress(Identity.create().hash);
+const OTHER_DISTRO = Rfed.distroAddress((await Identity.create()).hash);
 const AT_NODE = `channels at ${NODE.slice(0, 4)}`;
 
 /**
@@ -100,12 +107,11 @@ const tick = () => new Promise((r) => setImmediate(r));
  *
  * `wire` is what the page did, in order: each request (a channel by name),
  * and the steps that are not RFed requests: "channels at …" (moved to this
- * node), "outbox: …" (what the distro is owed), "lxmf: …" (LXMF's own /get,
- * or its link).
+ * node), "outbox: …" (what the distro is owed), "lxmf: …" (LXMF's own /get).
  */
-function page({
+async function page({
     distro = true, channels = ["a", "b"], announced = { ageMs: HOUR }, announceName = null,
-    answers = {}, onRequest = null, propLink = true,
+    answers = {}, onRequest = null,
 } = {}) {
     const wire = [];
     const requests = [];
@@ -116,11 +122,11 @@ function page({
     const say = (level) => (...args) => logged[level].push(args.map((a) => (a instanceof Error ? `Error: ${a.message}` : String(a))).join(" "));
     const console = { log: say("log"), warn: say("warn"), error: say("error") };
     const storage = memoryStorage();
-    const me = Identity.create();
-    const distroIdentity = distro ? Identity.create() : null;
+    const me = await Identity.create();
+    const distroIdentity = distro ? await Identity.create() : null;
     const D = distro ? Rfed.distroAddress(distroIdentity.hash) : null;
     const DistroManager = distro
-        ? { has: true, identity: distroIdentity, hash: hex(distroIdentity.hash), lxmfDeliveryHash: D }
+        ? { has: true, identity: distroIdentity, hash: distroIdentity.hashHex, lxmfDeliveryHash: D }
         : { has: false, identity: null, hash: null, lxmfDeliveryHash: null };
     const entry = (name) => ({ channelName: name, channelHash: hashOf(name), rfedNodeHash: NODE, isSubscribed: true });
     const store = channels.map(entry);
@@ -149,10 +155,11 @@ function page({
         const given = answers[path];
         return typeof given === "function" ? given(value) : (given ?? [true]);
     };
-    const link = { name: "rfed.link 1", status: Link.ACTIVE, close() { this.status = Link.CLOSED; closes.push(this.name); } };
+    const link = { name: "rfed.link 1", state: LinkState.ACTIVE, close() { this.state = LinkState.CLOSED; closes.push(this.name); } };
     const self = {
         ...withoutBackup(),
-        _rns: { name: "connection 1" },
+        // The connection: its endpoint (lib/reticulum), which holds no links of lib/lxmf's here.
+        _endpoint: { name: "connection 1", links: () => [] },
         _stopReasons: new WeakMap(),
         _cfg: { rfedNodeHash: NODE, propagationNodeHash: "cd".repeat(16), propagationNodePubKey: "ef".repeat(64) },
         _rfedLinks: new Map([["link", link]]),
@@ -169,8 +176,6 @@ function page({
         _rfedHello: null, _rfedHelloRun: null, _rfedHelloParked: null, _rfedForgetting: null,
         // The backup the home node names (rfed_backup_app.test.mjs): not this file's.
         _askHomeForBackup: async () => {},
-        _propLink: propLink ? { status: Link.ACTIVE, close() { this.status = Link.CLOSED; } } : null,
-        _propLinkPromise: null,
         _exchangeIsDown: () => false,
         _rfedDeferUntilAnnounce: (key, what) => wire.push(`parked for the announce: ${what}`),
         _redriveRfedLink() {},
@@ -186,7 +191,6 @@ function page({
         },
         _sendDistroOutbox: async (l, trigger) => { assert.equal(l, link); wire.push(`outbox: ${trigger}`); },
         _fetchPropagatedMessages: async () => { wire.push("lxmf: /get"); },
-        _establishPropagationLink: () => wire.push("lxmf: the propagation link opened"),
         _handleChannelPacket: (data) => {
             const bytes = Buffer.from(data);
             posts.push(`#${nameOf(bytes.subarray(0, 16))} ${bytes.subarray(16)}`);
@@ -207,9 +211,9 @@ function page({
         },
     };
     const env = {
-        Rfed, Link, Buffer, MsgPack, LXMF, Date, ChannelStore, DistroManager, OwnNames,
+        Rfed, LinkState, Buffer, Date, ChannelStore, DistroManager, OwnNames, distroAppData,
         IdMgr: { has: true, id: me }, ActiveTab: { held: true },
-        sGet: storage.sGet, sSet: storage.sSet, channelIdentity,
+        sGet: storage.sGet, sSet: storage.sSet, channelHash,
         RFED_LINK_FAILED, RFED_HELLO_PULL_PAGES, RFED_DISTRO_ANNOUNCE_AGAIN_MS,
         ChannelMsgStore: { remove() {} }, ChannelSenderNamesStore: { forget() {} }, ChannelPostNamesStore: { forget() {} },
         console,
@@ -234,7 +238,6 @@ function page({
         "_leaveChannelHere(ch, synced = false)",
         "async pullChannel(channelName)",
         "async _pullListedChannel(ch)",
-        "_redrivePropagationLink(trigger)",
         "async _forgetAtNode(why, pull = true)",
         "async _pullListedHere(hello)",
         "_rfedCarrier()",
@@ -265,14 +268,13 @@ function page({
  *  disconnect() and reconnect() on `p` (connect() a stub). */
 function stoppable(p) {
     Object.assign(p.self, {
-        _stopWhy: null, _annTimer: null, _unhookPageLifecycle() {}, _propReopenArmed: true,
+        _stopWhy: null, _annTimer: null, _unhookPageLifecycle() {},
         _rfedNode: null, _rfedLxmfTerms: null, _rfedHelloAgainInFlight: null, _pendingTickets: new Map(),
-        _distroUploads: { cut() {} }, _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
+        _distroUploads: { cut() {} }, _pendingTimeouts: new Map(),
         _rfedLinkPromises: new Map(), _rfedServiceWaiters: new Map(),
         _rfedServicePathsRequested: true, _propagationPathRequested: true, _rfedSendChain: Promise.resolve(),
-        _groupLinks: new Map(), _groupLinkPromises: new Map(), _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),
-        _groupPathsRequested: new Set(), _groupFallbacks: new Map(), _propLinkResolve: null, _propLinkReject: null,
-        _propagationInitialized: true, _initialized: true, _lxmfRouter: null, _connType: "exchange",
+        _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(), _groupFallbacks: new Map(),
+        _propagationInitialized: true, _initialized: true, _iface: null, _lxmf: null, _connType: "exchange",
         _exchangeRefusalWatch: null, exchangeBlocked: null, exchangeStopped: null, _exchangeCheck: null,
         _setStatus() {}, connect: async () => {},
     });
@@ -283,7 +285,7 @@ function stoppable(p) {
 
 test("the run's order on the wire: the Distro's announce, its queue, what it is owed, the relays, LXMF, then the channels", async () => {
     const wake = "77".repeat(16);
-    const p = page({ channels: ["a", "c"] });
+    const p = await page({ channels: ["a", "c"] });
     p.pages.distro.push([true, [p.message("one"), p.message("two")], false]);
     p.pages.channels.a = [[true, [Buffer.from("post")], false]];
     await p.accept(hello({
@@ -317,18 +319,18 @@ test("the run's order on the wire: the Distro's announce, its queue, what it is 
 
 test("each request after the hello is the standard's form (RFed.md §3.3)", async () => {
     const wake = "77".repeat(16), bridge = "88".repeat(16);
-    const p = page({ channels: ["a", "c"] });
+    const p = await page({ channels: ["a", "c"] });
     await p.accept(hello({
         channels: [["x", false]], distros: [[OTHER_DISTRO, true]], relays: [[wake, bridge]], waiting: [["c", 1]],
     }));
     const of = (path) => p.requests.filter((r) => r.path === path).map((r) => r.value);
     const [register] = of("/distro/register");
     assert.equal(register.length, 2);
-    assert.equal(hex(register[0]), hex(p.distroIdentity.getPublicKey()), "the Distro's public key");
-    assert.ok(p.distroIdentity.validate(register[1], p.me.getPublicKey()), "signed by the Distro over this device's own key (§5.1)");
+    assert.equal(hex(register[0]), hex(p.distroIdentity.publicKey), "the Distro's public key");
+    assert.ok(await p.distroIdentity.verify(p.me.publicKey, register[1]), "signed by the Distro over this device's own key (§5.1)");
     const [[announce, ratchet]] = of("/distro/announce");
-    assert.ok(Buffer.isBuffer(announce) && ratchet === false, "[bin, false]: no ratchet");
-    assert.equal(hex(announce.subarray(0, 64)), hex(p.distroIdentity.getPublicKey()), "an announce of the Distro, by its own key");
+    assert.ok(announce instanceof Uint8Array && ratchet === false, "[bin, false]: no ratchet");
+    assert.equal(hex(announce.subarray(0, 64)), hex(p.distroIdentity.publicKey), "an announce of the Distro, by its own key");
     assert.deepEqual(of("/distro/unregister").map(hex), [OTHER_DISTRO], "the Distro Address, a bin of 16");
     assert.deepEqual(of("/notify/unregister").map(([w, b]) => [hex(w), hex(b)]), [[wake, bridge]]);
     assert.deepEqual(of("/channel/unsubscribe").map(hex), [hashOf("x")]);
@@ -341,7 +343,7 @@ test("each request after the hello is the standard's form (RFed.md §3.3)", asyn
 // ── The Distro and its announce (§5.1, §5.2) ────────────────────────────────
 
 test("a Distro the node lists none of is registered, then its announce handed in; a registration not accepted hands in none", async () => {
-    const p = page();
+    const p = await page();
     await p.accept(hello({ channels: [["a", false], ["b", false]] }), false);
     assert.deepEqual(p.wire, [AT_NODE, "/distro/register", "/distro/announce"]);
     assert.ok(p.logged.log.some((l) => l.endsWith("— registered: the node holds none")), "§5.2's first rule");
@@ -351,7 +353,7 @@ test("a Distro the node lists none of is registered, then its announce handed in
     assert.equal(kept.appData, p.self._distroAppData().toString("hex"), "what it said");
     assert.ok(Date.now() - kept.at < 5_000, "and when");
 
-    const q = page({ answers: { "/distro/register": [false, "bad_signature"] } });
+    const q = await page({ answers: { "/distro/register": [false, "bad_signature"] } });
     await q.accept(hello({ channels: [["a", false], ["b", false]] }), false);
     assert.deepEqual(q.wire, [AT_NODE, "/distro/register"], "the node refuses an announce for a Distro it holds no registration under");
     assert.ok(q.logged.warn.includes("[distro] RFed did not register this device under the distro (refused: bad_signature) — the next hello that lists none registers it"));
@@ -363,34 +365,34 @@ test("the Distro's announce at a hello, by §5.2's rules: when the node holds no
     const announces = (p) => p.wire.filter((w) => w === "/distro/announce").length;
     const why = (p) => p.logged.log.find((l) => l.startsWith("[distro] 📡 RFed is now announcing"))?.split(" — ")[1] ?? null;
 
-    const none = page();
+    const none = await page();
     await none.accept(listed(none, false), false);
     assert.equal(announces(none), 1);
     assert.equal(why(none), "the node holds none");
 
-    const changed = page({ announceName: "Alice" });
+    const changed = await page({ announceName: "Alice" });
     changed.storage.sSet("rfedDistroAnnounced", { ...changed.storage.sGet("rfedDistroAnnounced"),
-        appData: MsgPack.pack([null, null, [LXMF.SF_RFED_DISTRO]]).toString("hex") });     // handed in before the name was set
+        appData: toHex(distroAppData(null)) });     // handed in before the name was set
     await changed.accept(listed(changed, true), false);
     assert.equal(announces(changed), 1);
     assert.equal(why(changed), "what it says has changed");
 
-    const dayOld = page({ announced: { ageMs: RFED_DISTRO_ANNOUNCE_AGAIN_MS } });
+    const dayOld = await page({ announced: { ageMs: RFED_DISTRO_ANNOUNCE_AGAIN_MS } });
     await dayOld.accept(listed(dayOld, true), false);
     assert.equal(announces(dayOld), 1);
     assert.equal(why(dayOld), "a day or more since this device last handed one in");
 
-    const elsewhere = page({ announced: { ageMs: HOUR, over: { node: "cd".repeat(16) } } });
+    const elsewhere = await page({ announced: { ageMs: HOUR, over: { node: "cd".repeat(16) } } });
     await elsewhere.accept(listed(elsewhere, true), false);
     assert.equal(announces(elsewhere), 1, "one handed in at another node says nothing of this one");
     assert.equal(why(elsewhere), "this device has handed none in at this node");
 
-    const never = page({ announced: null });
+    const never = await page({ announced: null });
     await never.accept(listed(never, true), false);
     assert.equal(why(never), "this device has handed none in at this node");
 
     for (const ageMs of [HOUR, RFED_DISTRO_ANNOUNCE_AGAIN_MS - 60_000]) {
-        const fresh = page({ announced: { ageMs } });
+        const fresh = await page({ announced: { ageMs } });
         await fresh.accept(listed(fresh, true), false);
         assert.equal(announces(fresh), 0, `handed in ${Math.round(ageMs / HOUR)} h ago, saying what it says now: none`);
         assert.ok(fresh.logged.log.includes("[distro] The node holds this device's registration under the distro and its announce: none handed in at this hello (§5.2)"));
@@ -398,13 +400,13 @@ test("the Distro's announce at a hello, by §5.2's rules: when the node holds no
     }
 
     // Accepted, its time and what it says are kept: the next hello hands in none.
-    const twice = page({ announced: null });
+    const twice = await page({ announced: null });
     await twice.accept(listed(twice, true), false);
     await twice.accept(listed(twice, true), false);
     assert.equal(announces(twice), 1, "the second hello: none");
 
     // Not accepted, nothing is kept: the next hello hands one in again.
-    const refused = page({ announced: null, answers: { "/distro/announce": [false, "not_registered"] } });
+    const refused = await page({ announced: null, answers: { "/distro/announce": [false, "not_registered"] } });
     await refused.accept(listed(refused, true), false);
     assert.ok(refused.logged.warn.includes("[distro] RFed did not take the distro's announce (refused: not_registered)"));
     assert.equal(refused.storage.sGet("rfedDistroAnnounced"), null);
@@ -413,7 +415,7 @@ test("the Distro's announce at a hello, by §5.2's rules: when the node holds no
 });
 
 test("a registration under a Distro this device no longer holds is removed, and what waits under it is not pulled", async () => {
-    const p = page({ channels: ["a"] });
+    const p = await page({ channels: ["a"] });
     await p.accept(hello({
         channels: [["a", false]], distros: [[p.D, true], [OTHER_DISTRO, true]],
         waiting: [[OTHER_DISTRO, 3], ["y", 5]],     // under a Distro, and a channel, this device does not want
@@ -422,7 +424,7 @@ test("a registration under a Distro this device no longer holds is removed, and 
         "no /distro/pull, no /channel/pull: it waits out its 7 days at the node (§3.5)");
     assert.ok(p.logged.log.some((l) => l.startsWith(`[distro] ✅ Unregistered device from RFed under ${OTHER_DISTRO.slice(0, 8)}`)));
 
-    const none = page({ distro: false, channels: ["a"] });
+    const none = await page({ distro: false, channels: ["a"] });
     await none.accept(hello({ channels: [["a", false]], waiting: [[OTHER_DISTRO, 3]] }), false);
     assert.deepEqual(none.wire, [AT_NODE], "a page that holds no Distro pulls no Distro's queue");
 });
@@ -430,7 +432,7 @@ test("a registration under a Distro this device no longer holds is removed, and 
 // ── Only the differences ────────────────────────────────────────────────────
 
 test("only the differences are sent: a channel listed with wake false is not subscribed again, one the hello lacks is, one it lists that this device left is unsubscribed", async () => {
-    const p = page({ distro: false, channels: ["a", "b", "c"] });
+    const p = await page({ distro: false, channels: ["a", "b", "c"] });
     await p.accept(hello({ channels: [["a", false], ["b", true], ["x", false]] }));
     assert.deepEqual(p.wire, [
         AT_NODE,
@@ -448,16 +450,16 @@ test("only the differences are sent: a channel listed with wake false is not sub
 });
 
 test("a hello that lists everything as this device has it is followed by nothing but, on a new link, what the distro is owed", async () => {
-    const p = page();
+    const p = await page();
     await p.accept(hello({ channels: [["a", false], ["b", false]], distros: [[p.D, true]] }));
     assert.deepEqual(p.wire, [AT_NODE, "outbox: hello"]);
-    const again = page();
+    const again = await page();
     await again.accept(hello({ channels: [["a", false], ["b", false]], distros: [[again.D, true]] }), false);
     assert.deepEqual(again.wire, [AT_NODE], "the hello said again on the link that was up: nothing");
 });
 
 test("a subscription the node refuses is said, and the run goes on; the next subscription wanted asks it again", async () => {
-    const p = page({ distro: false, channels: ["a", "b"], answers: { "/channel/subscribe": (value) => (nameOf(value[0]) === "a" ? [false, "not_allowed"] : [true]) } });
+    const p = await page({ distro: false, channels: ["a", "b"], answers: { "/channel/subscribe": (value) => (nameOf(value[0]) === "a" ? [false, "not_allowed"] : [true]) } });
     await p.accept(hello({}), false);
     assert.deepEqual(p.wire, [AT_NODE, "/channel/subscribe #a", "/channel/subscribe #b"]);
     assert.ok(p.logged.warn.includes("[retichat] 📡 RFed hello: #a not subscribed: RFed did not subscribe this device to #a (refused: not_allowed)"));
@@ -470,7 +472,7 @@ test("a subscription the node refuses is said, and the run goes on; the next sub
 test("a sibling's leave the Distro's queue brings is applied before the channel step: the channel it left is not subscribed", async () => {
     // The node has lost this device's subscriptions (they expired); the
     // Distro's queue holds a sibling's leave of #b.
-    const p = page();
+    const p = await page();
     p.pages.distro.push([true, [p.message("leave:b")], false]);
     await p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }), false);
     assert.deepEqual(p.wire, [
@@ -485,7 +487,7 @@ test("a sibling's leave the Distro's queue brings is applied before the channel 
 });
 
 test("the channel step waits for every page the Distro's pull follows: a leave on the second page is applied first", async () => {
-    const p = page();
+    const p = await page();
     p.pages.distro.push([true, [p.message("other")], true], [true, [p.message("leave:b")], false]);
     await p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 2]] }), false);
     assert.deepEqual(p.wire, [AT_NODE, "/distro/pull", "/distro/pull", "/channel/unsubscribe #b", "/channel/subscribe #a"]);
@@ -494,7 +496,7 @@ test("the channel step waits for every page the Distro's pull follows: a leave o
 });
 
 test("a sibling's join the Distro's queue brings is subscribed before the run's channel step, which finds it subscribed", async () => {
-    const p = page({ channels: ["a"] });
+    const p = await page({ channels: ["a"] });
     p.pages.distro.push([true, [p.message("join:c")], false]);
     await p.accept(hello({ channels: [["a", false]], distros: [[p.D, true]], waiting: [[p.D, 1]] }), false);
     assert.deepEqual(p.store.map((c) => c.channelName), ["a", "c"]);
@@ -505,7 +507,7 @@ test("a sibling's join the Distro's queue brings is subscribed before the run's 
 
 test("a Distro pull already in flight is joined, not doubled: one /distro/pull, and the channel step after its leave", async () => {
     const held = gate();
-    const p = page({ onRequest: (path) => (path === "/distro/pull" ? held.wait() : null) });
+    const p = await page({ onRequest: (path) => (path === "/distro/pull" ? held.wait() : null) });
     p.pages.distro.push([true, [p.message("leave:b")], false]);
     const earlier = p.self._pullDistroMessages();     // an adopt's pull, say
     const run = p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }), false);
@@ -518,20 +520,20 @@ test("a Distro pull already in flight is joined, not doubled: one /distro/pull, 
 });
 
 test("a Distro pull that fails, or is refused, or is not answered with a page, is said, and the channel step still goes", async () => {
-    const failed = page();
+    const failed = await page();
     failed.pages.distro.push(new Error("/distro/pull: no response within 14000 ms (rtt=80ms)"));
     await failed.accept(hello({ distros: [[failed.D, true]], waiting: [[failed.D, 1]] }), false);
     assert.deepEqual(failed.wire, [AT_NODE, "/distro/pull", "/channel/subscribe #a", "/channel/subscribe #b"]);
     assert.deepEqual(failed.logged.error, ["[distro] PULL failed: Error: /distro/pull: no response within 14000 ms (rtt=80ms)"]);
     assert.ok(failed.logged.log.includes("[retichat] RFed hello: 0 Distro message(s) pulled"));
 
-    const refused = page();
+    const refused = await page();
     refused.pages.distro.push([false, "invalid"]);
     await refused.accept(hello({ distros: [[refused.D, true]], waiting: [[refused.D, 1]] }), false);
     assert.deepEqual(refused.wire, [AT_NODE, "/distro/pull", "/channel/subscribe #a", "/channel/subscribe #b"]);
     assert.ok(refused.logged.warn.includes("[distro] 📬 PULL not answered with a page (refused: invalid) — nothing handled"));
 
-    const unreadable = page();
+    const unreadable = await page();
     unreadable.pages.distro.push(true);
     await unreadable.accept(hello({ distros: [[unreadable.D, true]], waiting: [[unreadable.D, 1]] }), false);
     assert.deepEqual(unreadable.wire, [AT_NODE, "/distro/pull", "/channel/subscribe #a", "/channel/subscribe #b"]);
@@ -543,7 +545,7 @@ test("a Distro pull that fails, or is refused, or is not answered with a page, i
 
 test("what waits under a listed channel is pulled page after page while the node says more, up to RFED_HELLO_PULL_PAGES", async () => {
     assert.equal(RFED_HELLO_PULL_PAGES, 8);
-    const p = page({ distro: false, channels: ["a", "b"] });
+    const p = await page({ distro: false, channels: ["a", "b"] });
     p.pages.channels.a = Array.from({ length: RFED_HELLO_PULL_PAGES + 1 }, (_, i) => [true, [Buffer.from(`a${i}`)], true]);
     p.pages.channels.b = [[true, [Buffer.from("b0")], true], [true, [Buffer.from("b1"), Buffer.from("b2")], false]];
     await p.accept(hello({ channels: [["a", false], ["b", false]], waiting: [["a", 100], ["b", 3]] }), false);
@@ -555,7 +557,7 @@ test("what waits under a listed channel is pulled page after page while the node
 });
 
 test("a channel pull that fails is said, and the run goes on to the next", async () => {
-    const p = page({ distro: false, channels: ["a", "b"] });
+    const p = await page({ distro: false, channels: ["a", "b"] });
     p.pages.channels.a = [new Error("/channel/pull: no response within 14000 ms")];
     await p.accept(hello({ channels: [["a", false], ["b", false]], waiting: [["a", 1], ["b", 1]] }), false);
     assert.deepEqual(p.wire, [AT_NODE, "/channel/pull #a", "/channel/pull #b"]);
@@ -563,17 +565,14 @@ test("a channel pull that fails is said, and the run goes on to the next", async
     assert.deepEqual(p.runFailures(), []);
 });
 
-test("LXMF held for the Device Address is fetched with LXMF's own /get, or the propagation link is opened for it; none held, nothing", async () => {
-    const up = page({ distro: false, channels: [] });
+test("LXMF held for the Device Address is fetched with LXMF's own /get; none held, nothing", async () => {
+    // lib/lxmf's fetch opens its own link to the propagation node when none
+    // is up (lxmf-tests/client.test.js "/get").
+    const up = await page({ distro: false, channels: [] });
     await up.accept(hello({ lxmf: 2 }), false);
     assert.deepEqual(up.wire, [AT_NODE, "lxmf: /get"]);
 
-    const down = page({ distro: false, channels: [], propLink: false });
-    await down.accept(hello({ lxmf: 2 }), false);
-    assert.deepEqual(down.wire, [AT_NODE, "lxmf: the propagation link opened"], "its establishment fetches (_onPropagationLinkEstablished)");
-    assert.ok(down.logged.log.includes("[retichat] 🔗 Propagation link is down — re-driving it (RFed hello: LXMF messages are held)"));
-
-    const none = page({ distro: false, channels: [] });
+    const none = await page({ distro: false, channels: [] });
     await none.accept(hello({ lxmf: 0 }), false);
     assert.deepEqual(none.wire, [AT_NODE]);
 });
@@ -582,7 +581,7 @@ test("LXMF held for the Device Address is fetched with LXMF's own /get, or the p
 
 test("one run at a time: a hello accepted while one runs waits for it, the newest only, and a new link's outbox goes with it", async () => {
     const held = gate();
-    const p = page({ distro: false, channels: ["a", "b", "c"], onRequest: (path, value) => (path === "/channel/pull" && nameOf(value) === "a" ? held.wait() : null) });
+    const p = await page({ distro: false, channels: ["a", "b", "c"], onRequest: (path, value) => (path === "/channel/pull" && nameOf(value) === "a" ? held.wait() : null) });
     const all = [["a", false], ["b", false], ["c", false]];
     const first = hello({ channels: all, waiting: [["a", 1]] });
     const second = hello({ channels: all, waiting: [["b", 1]] });
@@ -609,11 +608,11 @@ test("one run at a time: a hello accepted while one runs waits for it, the newes
 // ── A run whose link goes stops ─────────────────────────────────────────────
 
 test("a run whose link goes stops there: nothing more on it, nor on the next", async () => {
-    const p = page({
+    const p = await page({
         onRequest: (path, value, self) => {
             if (path !== "/distro/pull") return;
             // rfed.link closes under the pull (its close listener drops it).
-            p.link.status = Link.CLOSED;
+            p.link.state = LinkState.CLOSED;
             self._rfedLinks.delete("link");
         },
     });
@@ -625,7 +624,7 @@ test("a run whose link goes stops there: nothing more on it, nor on the next", a
 });
 
 test("a refusal no_identity or no_hello in the run closes the link, and the run stops", async () => {
-    const p = page();
+    const p = await page();
     p.pages.distro.push([false, "no_hello"]);
     await p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }));
     assert.deepEqual(p.wire, [AT_NODE, "/distro/pull"]);
@@ -635,7 +634,7 @@ test("a refusal no_identity or no_hello in the run closes the link, and the run 
 });
 
 test("reconnect() for the saved settings closes the pull's link: cancelled, never failed, and the stopped connection asks nothing more", async () => {
-    const p = page({
+    const p = await page({
         // reconnect() → disconnect() under the request, as _saveSettings runs it.
         onRequest: async (path, value, self) => { if (path === "/distro/pull") await self.reconnect("reconnect() for the saved settings"); },
     });
@@ -651,10 +650,10 @@ test("reconnect() for the saved settings closes the pull's link: cancelled, neve
 });
 
 test("a stop while a page that said more was handled ends the pull there, and says so", async () => {
-    const p = page({
+    const p = await page({
         onRequest: (path, value, self) => {
-            self._stopReasons.set(self._rns, "another tab taking over");
-            self._rns = { name: "connection 2" };
+            self._stopReasons.set(self._endpoint, "another tab taking over");
+            self._endpoint = { name: "connection 2", links: () => [] };
         },
     });
     p.pages.distro.push([true, [p.message("other")], true], [true, [], false]);
@@ -665,25 +664,25 @@ test("a stop while a page that said more was handled ends the pull there, and sa
 
 test("the registration and the announce, closed under by a stop, say cancelled; one not accepted says what came back", async () => {
     const stop = async (path, value, self) => {
-        self._stopReasons.set(self._rns, "reconnect() for the saved settings");
-        self._rns = { name: "connection 2" };
+        self._stopReasons.set(self._endpoint, "reconnect() for the saved settings");
+        self._endpoint = { name: "connection 2", links: () => [] };
     };
     const closed = new Error("/distro/register: the link closed before a response (rtt=80ms)");
-    const r = page({ onRequest: stop, answers: { "/distro/register": closed } });
+    const r = await page({ onRequest: stop, answers: { "/distro/register": closed } });
     assert.equal(await r.self._registerDistro(), false);
     assert.deepEqual(r.wire, ["/distro/register"], "no announce after it");
     assert.ok(r.logged.log.includes(`[distro] Registration cancelled by reconnect() for the saved settings: no answer (${closed.message})`));
     assert.deepEqual(r.logged.error, []);
     assert.deepEqual(r.logged.warn, []);
 
-    const a = page({ onRequest: stop });
+    const a = await page({ onRequest: stop });
     const before = a.storage.sGet("rfedDistroAnnounced");
     assert.equal(await a.self._publishDistroAnnounce("the node holds none"), false);
     assert.ok(a.logged.log.includes("[distro] Announce publication cancelled by reconnect() for the saved settings: accepted"),
         "answered after the stop: the stopped connection's answer decides nothing");
     assert.deepEqual(a.storage.sGet("rfedDistroAnnounced"), before, "nothing kept for the next connection");
 
-    const refused = page({ answers: { "/distro/announce": [false, "bad_signature"] } });
+    const refused = await page({ answers: { "/distro/announce": [false, "bad_signature"] } });
     assert.equal(await refused.self._publishDistroAnnounce("a test"), false);
     assert.deepEqual(refused.logged.warn, ["[distro] RFed did not take the distro's announce (refused: bad_signature)"]);
     assert.deepEqual(refused.logged.error, []);
@@ -697,7 +696,7 @@ test("/forget (the user chose another node): a hello on the link, what it lists 
     // ("Today's change of home sends /forget without the pull: the pull is
     // added"). Until stage 7 /forget went at once.
     const held = gate();
-    const p = page({ onRequest: (path) => (path === "/distro/pull" ? held.wait() : null) });
+    const p = await page({ onRequest: (path) => (path === "/distro/pull" ? held.wait() : null) });
     p.pages.distro.push([true, [p.message("one")], false]);
     p.pages.channels.a = [[true, [Buffer.from("waited")], false]];
     const run = p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }));
@@ -727,7 +726,7 @@ test("/forget (the user chose another node): a hello on the link, what it lists 
 });
 
 test("/forget when the identity is removed: nothing pulled first, no hello said", async () => {
-    const p = page({});
+    const p = await page({});
     p.self._rfedHelloAgain = async () => assert.fail("the identity removed pulls nothing (RFed.md §7.3)");
     assert.equal(await p.self._forgetAtNode("the identity is removed", false), true);
     assert.deepEqual(p.wire, ["/forget"]);
@@ -745,7 +744,7 @@ test("the Settings change tells the node it gives up to forget it before it chan
 
 test("the stop's reason is what reconnect() and the tab takeover say, recorded by disconnect() for the connection it stops", () => {
     assert.match(methodBody("disconnect()"),
-        /^\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(this\._rns\) this\._stopReasons\?\.set\(this\._rns, this\._stopWhy \?\? "disconnect\(\)"\);\s*this\._stopWhy = null;/,
+        /^\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(this\._endpoint\) this\._stopReasons\?\.set\(this\._endpoint, this\._stopWhy \?\? "disconnect\(\)"\);\s*this\._stopWhy = null;/,
         "first, before any link is closed");
     // reconnect() waits for the old interfaces' last sends before it
     // connects again (2026-11-25, PostInterface.disconnect), driven for

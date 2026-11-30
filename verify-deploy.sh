@@ -133,7 +133,7 @@ check_node() { # name base_url
   echo
   echo "${CYAN}▸ Checking the cache policy is live${NC}"
   CACHE_FAIL=0
-  for probe in app.js lib/rns/link.js style.css; do
+  for probe in app.js lib/reticulum/link.js style.css; do
     header="$(curl -sS --max-time 20 -D - -o /dev/null "$BASE_URL/$probe" 2>/dev/null \
                 | tr -d '\r' | grep -i '^cache-control:' | head -1)"
     if [[ -z "$header" ]]; then

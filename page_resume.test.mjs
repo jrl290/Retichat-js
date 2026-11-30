@@ -12,13 +12,15 @@
  * RnsClient hooks window "online", document "visibilitychange" to visible
  * and "pageshow" from the back/forward cache once per connection, and
  * disconnect() unhooks them. Each is an explicit event (_onPageResume): it
- * arms every persistent link's one-shot re-open, re-drives a link that is
- * down, and on one that is up collects what the node holds meanwhile: at
- * the RFed node by saying the hello again, whose answer lists what waits
- * there and which the run after it pulls (RFed.md §3.2, _rfedHelloAgain;
- * iOS RfedHello.collect says it again on a held link), at the propagation
- * node by LXMF's /get. Until RFed version 3 it pulled the channel on screen
- * and the distro itself. Only the tab holding the identity does anything.
+ * arms every persistent link's one-shot re-open, re-drives rfed.link when it
+ * is down, and collects what the nodes hold meanwhile: at the RFed node by
+ * saying the hello again on the link that is up, whose answer lists what
+ * waits there and which the run after it pulls (RFed.md §3.2,
+ * _rfedHelloAgain; iOS RfedHello.collect says it again on a held link), at
+ * the propagation node by sending what was parked for it and LXMF's /get
+ * (_initPropagation; lib/lxmf opens its link to the node when it needs one).
+ * Until RFed version 3 it pulled the channel on screen and the distro
+ * itself. Only the tab holding the identity does anything.
  *
  * The exchange coming back after it went down is the same event
  * (_followExchange), the web's interface up-edge (app-links
@@ -32,7 +34,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import Link from "./lib/rns/link.js";
+import { LinkState } from "./lib/reticulum/index.js";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -120,58 +122,80 @@ test("connect() hooks the page events and disconnect() unhooks them", () => {
 
 /** _onPageResume over recorded stubs. `helloAgain` answers the hello said
  *  again (a promise, as _rfedHelloAgain's). */
-function makeResume({ rfedLink = null, propLink = null, distro = true, held = true, connected = true, exchangeDown = false,
+function makeResume({ rfedLink = null, distro = true, held = true, connected = true, exchangeDown = false,
     helloAgain = () => Promise.resolve({ ok: true }) } = {}) {
     const calls = [];
     const helloOn = [];
     const warnings = [];
     const self = {
-        _rns: connected ? {} : null,
+        _endpoint: connected ? {} : null,
         _exchangeIsDown: () => exchangeDown,
         _rfedLinks: new Map(rfedLink ? [["link", rfedLink]] : []),
         _rfedReopenArmed: new Set(),
-        _propReopenArmed: false,
-        _propLink: propLink,
+        _rfedUsing: null,
         _rfedHelloAgain: (link, trigger) => { calls.push(`hello again (${trigger})`); helloOn.push(link); return helloAgain(); },
         // What a resume no longer does itself (RFed version 3): the hello's answer lists what waits.
         pullChannel: (name) => calls.push(`pull #${name}`),
         _pullDistroMessages: () => calls.push("pull distro"),
         _redriveRfedLink: (key, trigger) => calls.push(`redrive ${key} (${trigger})`),
-        _fetchPropagatedMessages: () => calls.push("fetch propagated"),
-        _redrivePropagationLink: (trigger) => calls.push(`redrive propagation (${trigger})`),
+        _probeHome: (trigger) => calls.push(`probe home (${trigger})`),
+        _initPropagation: (trigger) => calls.push(`propagation (${trigger})`),
     };
-    const env = { ActiveTab: { held }, DistroManager: { has: distro }, Link, RFED_PERSISTENT_KEYS,
+    const env = { ActiveTab: { held }, DistroManager: { has: distro }, LinkState, RFED_PERSISTENT_KEYS,
         console: { ...quiet, warn: (...a) => warnings.push(a.join(" ")) } };
     self._onPageResume = compile("_onPageResume(trigger)", env)(self);
     return { self, calls, helloOn, warnings };
 }
 
-test("a resume with the links up says the hello again on rfed.link, whose answer lists what waits at the node, and fetches from the propagation node", async () => {
-    const rfedLink = { status: Link.ACTIVE };
-    const { self, calls, helloOn } = makeResume({ rfedLink, propLink: { status: Link.ACTIVE } });
+test("a resume with rfed.link up says the hello again on it, whose answer lists what waits at the node, and turns to the propagation node", async () => {
+    const rfedLink = { state: LinkState.ACTIVE };
+    const { self, calls, helloOn } = makeResume({ rfedLink });
     self._onPageResume("visible");
-    assert.deepEqual(calls, ["hello again (visible)", "fetch propagated"]);
+    assert.deepEqual(calls, ["hello again (visible)", "propagation (visible)"]);
     assert.deepEqual(helloOn, [rfedLink], "on the link that is up");
     assert.deepEqual([...self._rfedReopenArmed].sort(), [...RFED_PERSISTENT_KEYS].sort(), "every persistent link's re-open is armed");
-    assert.equal(self._propReopenArmed, true);
 
     // A hello again that fails is said, never thrown out of the page's event.
-    const failing = makeResume({ rfedLink, propLink: { status: Link.ACTIVE }, helloAgain: () => Promise.reject(new Error("the link closed")) });
+    const failing = makeResume({ rfedLink, helloAgain: () => Promise.reject(new Error("the link closed")) });
     failing.self._onPageResume("online");
     await new Promise((resolve) => setImmediate(resolve));
     assert.ok(failing.warnings.some((w) => /hello again \(online\) failed: the link closed/.test(w)), `said: ${failing.warnings}`);
+
+    // While the backup node is in use, home is linked again at each resume (the plan's §7).
+    const onBackup = makeResume({ rfedLink });
+    onBackup.self._rfedUsing = "cd".repeat(16);
+    onBackup.self._onPageResume("visible");
+    assert.deepEqual(onBackup.calls, ["hello again (visible)", "probe home (visible)", "propagation (visible)"]);
 });
 
-test("a resume with the links down re-drives them; each one's own hello lists what waits", () => {
-    const { self, calls } = makeResume({ rfedLink: null, propLink: null });
+test("the propagation node at a resume: what was parked for it is sent and what it holds fetched; nothing while the exchange is down, nor without the node's key", () => {
+    const run = ({ exchangeDown = false, pubKey = "ab".repeat(64), held = true } = {}) => {
+        const calls = [];
+        const self = {
+            _endpoint: {}, _lxmf: {}, _cfg: { propagationNodePubKey: pubKey, propagationNodeHash: "cd".repeat(16) },
+            _exchangeIsDown: () => exchangeDown,
+            _flushPropagation: async () => { calls.push("send what was parked"); },
+            _fetchPropagatedMessages: () => calls.push("fetch"),
+        };
+        compile('_initPropagation(trigger = "announce")', { ActiveTab: { held }, console: quiet })(self)("visible");
+        return calls;
+    };
+    assert.deepEqual(run(), ["send what was parked", "fetch"]);
+    assert.deepEqual(run({ exchangeDown: true }), [], "the exchange's return does it");
+    assert.deepEqual(run({ pubKey: "" }), [], "the node's announce brings its key, and does it then");
+    assert.deepEqual(run({ held: false }), [], "only the tab holding the identity");
+});
+
+test("a resume with rfed.link down re-drives it; its own hello lists what waits", () => {
+    const { self, calls } = makeResume({ rfedLink: null });
     self._onPageResume("online");
-    assert.deepEqual(calls, ["redrive link (online)", "redrive propagation (online)"]);
+    assert.deepEqual(calls, ["redrive link (online)", "propagation (online)"]);
 
     // A STALE rfed.link is not up: the re-drive decides (it leaves a STALE
     // or establishing link to its own watchdog).
-    const stale = makeResume({ rfedLink: { status: Link.STALE }, propLink: { status: Link.STALE } });
+    const stale = makeResume({ rfedLink: { state: LinkState.STALE } });
     stale.self._onPageResume("pageshow");
-    assert.deepEqual(stale.calls, ["redrive link (pageshow)", "redrive propagation (pageshow)"]);
+    assert.deepEqual(stale.calls, ["redrive link (pageshow)", "propagation (pageshow)"]);
 });
 
 test("with or without a distro, a resume pulls nothing at the RFed node itself: the hello's answer says what waits under the distro", () => {
@@ -179,9 +203,9 @@ test("with or without a distro, a resume pulls nothing at the RFed node itself: 
     // one; now what waits under it is listed in the hello's answer (RFed.md
     // §3.2, list 4), and the run after it pulls only that (_runAfterHello).
     for (const distro of [true, false]) {
-        const { self, calls } = makeResume({ rfedLink: { status: Link.ACTIVE }, propLink: { status: Link.ACTIVE }, distro });
+        const { self, calls } = makeResume({ rfedLink: { state: LinkState.ACTIVE }, distro });
         self._onPageResume("visible");
-        assert.deepEqual(calls, ["hello again (visible)", "fetch propagated"], `distro ${distro}: no pull of its own`);
+        assert.deepEqual(calls, ["hello again (visible)", "propagation (visible)"], `distro ${distro}: no pull of its own`);
     }
 });
 
@@ -189,11 +213,10 @@ test("a resume while the exchange is still down arms the links and does nothing 
     // A pull sent now would lose its request (PostInterface.sendData) and,
     // in flight until its timeout, take the place of the pull the return
     // makes (the in-flight guards).
-    const up = makeResume({ rfedLink: { status: Link.ACTIVE }, propLink: { status: Link.ACTIVE }, exchangeDown: true });
+    const up = makeResume({ rfedLink: { state: LinkState.ACTIVE }, exchangeDown: true });
     up.self._onPageResume("online");
-    assert.deepEqual(up.calls, [], "no pull on the links that are still up");
+    assert.deepEqual(up.calls, [], "no pull on the link that is still up, nor at the propagation node");
     assert.deepEqual([...up.self._rfedReopenArmed].sort(), [...RFED_PERSISTENT_KEYS].sort(), "but the event arms their re-open");
-    assert.equal(up.self._propReopenArmed, true);
 
     const down = makeResume({ exchangeDown: true });
     down.self._onPageResume("visible");
@@ -225,23 +248,22 @@ test("no page event pulls a channel itself, not even the one on screen: each say
     const pulls = [];
     const hellos = [];
     const screen = { name: "beta", read: 0 };
-    const rfedLink = { status: Link.ACTIVE };
+    const rfedLink = { state: LinkState.ACTIVE };
     const self = {
-        _rns: {},
+        _endpoint: {},
         _exchangeIsDown: () => false,
         _rfedLinks: new Map([["link", rfedLink]]),
         _rfedReopenArmed: new Set(),
-        _propReopenArmed: false,
-        _propLink: null,
+        _rfedUsing: null,
         _rfedOpenedChannelHashes: new Set(rows.filter((r) => r.channelName !== "gamma").map((r) => r.channelHash)),
         _rfedPullState: new Map(),
         channelOnScreen: () => { screen.read++; return screen.name; },
         pullChannel: async (name) => { pulls.push(name); },
         _rfedHelloAgain: async (link, trigger) => { hellos.push([link, trigger]); return { ok: true }; },
         _pullDistroMessages: () => {},
-        _redrivePropagationLink: () => {},
+        _initPropagation: () => {},
     };
-    const env = { ActiveTab: { held: true }, DistroManager: { has: false }, Link, RFED_PERSISTENT_KEYS, ChannelStore, console: quiet };
+    const env = { ActiveTab: { held: true }, DistroManager: { has: false }, LinkState, RFED_PERSISTENT_KEYS, ChannelStore, console: quiet };
     self._onPageResume = compile("_onPageResume(trigger)", env)(self);
 
     const triggers = ["visible", "online", "pageshow", "exchange back"];
@@ -271,7 +293,7 @@ function makeExchange() {
     const resumes = [];
     const distroReturns = [];
     const self = {
-        _rns: { interfaces: [iface] },
+        _iface: iface,
         _setStatus: (s) => statuses.push(s),
         _onExchangeRegistered() {},
         _onPacketsLost() {},
@@ -312,14 +334,14 @@ test("the exchange coming back resumes the persistent links; its first \"up\" is
     const stopped = makeExchange();
     stopped.emit("up");
     stopped.emit("down", "x");
-    stopped.self._rns = null;
+    stopped.self._iface = null;
     stopped.emit("up");
     assert.deepEqual(stopped.resumes, []);
     assert.deepEqual(stopped.distroReturns, [], "and sends nothing for the distro");
 });
 
 test("the resume path schedules nothing", () => {
-    for (const signature of ["_hookPageLifecycle()", "_unhookPageLifecycle()", "_onPageResume(trigger)", "_followExchange(iface)"]) {
+    for (const signature of ["_hookPageLifecycle()", "_unhookPageLifecycle()", "_onPageResume(trigger)", "_followExchange(iface)", '_initPropagation(trigger = "announce")']) {
         assert.doesNotMatch(extractMethod(signature), /setTimeout|setInterval/, `${signature}: events, never a clock`);
     }
 });

@@ -37,8 +37,12 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Identity, Destination, Packet, LXMessage, GROUP_FIELDS } from "./lib/rns/reticulum.js";
-import Transport from "./lib/rns/transport.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { encodePacket, PacketType, DestinationType } from "./lib/reticulum/packet.js";
+import { addressHexOf, addressOf } from "./lib/hashes.js";
+import { packMessage } from "./lib/lxmf/index.js";
+import { groupEntry, RF_GROUP_ID } from "./lib/retichat_field.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -116,32 +120,23 @@ function within(promise, what) {
     return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
 }
 
-const deliveryHash = (id) => Destination.hash(id, "lxmf", "delivery").toString("hex");
-const id = (byte) => Identity.fromPrivateKey(Buffer.from(byte.repeat(64), "hex"));
+const deliveryHash = (id) => addressHexOf(id.publicKey, "lxmf.delivery");
+/** The page's own identity and Alice's, from their stored private keys. */
+const OWN = await Identity.fromPrivateKey(fromHex("11".repeat(64)));
+const ALICE = await Identity.fromPrivateKey(fromHex("22".repeat(64)));
+/** The old Group id field 0xA0 (a group message's id, in the form sent until the switch of retichat_field.js). */
+const GROUP_ID_FIELD = groupEntry(RF_GROUP_ID).legacy;
 
 /** The opportunistic LXMF packet `from` sends to `to`, as a node hands it
- *  on: a DATA packet to `to`'s lxmf.delivery, encrypted to its key,
- *  carrying the message without its destination hash. Base64. */
-function lxmfPacket(from, to, content, fields = new Map()) {
-    const m = new LXMessage();
-    m.timestamp = Date.now() / 1000;
-    m.sourceHash = Destination.hash(from, "lxmf", "delivery");
-    m.destinationHash = Destination.hash(to, "lxmf", "delivery");
-    m.title = "";
-    m.content = content;
-    m.fields = fields;
-    const packed = m.pack(from, false);
-    const p = new Packet();
-    p.headerType = Packet.HEADER_1;
-    p.packetType = Packet.DATA;
-    p.transportType = Transport.BROADCAST;
-    p.context = Packet.NONE;
-    p.contextFlag = Packet.FLAG_UNSET;
-    p.destination = { encrypt: (data) => to.encrypt(data) };
-    p.destinationHash = m.destinationHash;
-    p.destinationType = Destination.SINGLE;
-    p.data = packed.subarray(LXMessage.DESTINATION_LENGTH);
-    return p.pack().toString("base64");
+ *  on: a DATA packet to `to`'s lxmf.delivery, encrypted to its identity key,
+ *  carrying the message without its destination hash (lib/lxmf
+ *  packMessage, lib/reticulum's packet). Base64. */
+async function lxmfPacket(from, to, content, fields = new Map()) {
+    const destination = addressOf(to.publicKey, "lxmf.delivery");
+    const message = await packMessage({ source: from, destinationHash: destination, sourceHash: addressOf(from.publicKey, "lxmf.delivery"),
+        timestamp: Date.now() / 1000, content, fields });
+    const data = await to.publicOnly().encrypt(message.withoutDestination);
+    return Buffer.from(encodePacket({ packetType: PacketType.DATA, destinationType: DestinationType.SINGLE, destination, data })).toString("base64");
 }
 
 const RECEIVED = "line one\nline two\r\nline three";
@@ -153,7 +148,7 @@ const CHANNEL = "newlines";
 /** The localStorage a user with Alice as a contact, a group with her and a
  *  channel has, each holding a three-line message from her. */
 function seed() {
-    const [own, alice] = [id("11"), id("22")];
+    const [own, alice] = [OWN, ALICE];
     const [ME, A] = [own, alice].map(deliveryHash);
     const at = Date.now() - 60_000;
     return {
@@ -161,7 +156,7 @@ function seed() {
         storage: {
             identity_private_key: "11".repeat(64),
             groupMembersAllowlisted: 2,
-            contacts_v2: [{ destHash: A, publicKey: alice.getPublicKey().toString("hex"), hidden: false, allowlisted: true,
+            contacts_v2: [{ destHash: A, publicKey: toHex(alice.publicKey), hidden: false, allowlisted: true,
                 localName: "Alice", messageName: null, messageNameAt: null, announceName: null, legacyName: null, isDistro: false }],
             [`msg_${A}`]: [
                 { id: "dm-in", dir: "in", content: RECEIVED, status: "delivered", timestamp: at },
@@ -315,15 +310,15 @@ chromiumTest("the real page: a DM and a group message arriving over the exchange
     const served = await servePage();
     try {
         const { A, storage } = seed();
-        const [own, alice] = [id("11"), id("22")];
+        const [own, alice] = [OWN, ALICE];
         const { context, page, complaints } = await openPage(browser, served.origin, storage, { viewport: { width: 1280, height: 800 } });
         const arrivals = [
             { name: "Alice", key: `msg_${A}`, fields: new Map() },
-            { name: "Gee", key: `gmsg_${GID}`, fields: new Map([[GROUP_FIELDS.GROUP_ID, GID]]) },
+            { name: "Gee", key: `gmsg_${GID}`, fields: new Map([[GROUP_ID_FIELD, GID]]) },
         ];
         const seeded = ["dm-in", "dm-long", "group-in"];
         for (const chat of arrivals) {
-            served.deliver(lxmfPacket(alice, own, WIRE, chat.fields));
+            served.deliver(await lxmfPacket(alice, own, WIRE, chat.fields));
             // The page's own receive path: exchange, transport, router,
             // connect()'s handler (and _handleGroupMessage), the store.
             const arrived = await within(page.waitForFunction(([k, old]) =>

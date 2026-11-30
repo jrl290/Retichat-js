@@ -35,30 +35,24 @@
 // These tests run the real shipped methods against stubs.
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 
-const appSource = await readFile(new URL("./app.js", import.meta.url), "utf8");
-
-function extractMethod(signature) {
-    const start = appSource.indexOf(`\n    ${signature} {`);
-    assert.notEqual(start, -1, `${signature} is missing from app.js`);
-    const bodyStart = appSource.indexOf("{", start);
-    let depth = 0;
-    for (let i = bodyStart; i < appSource.length; i++) {
-        if (appSource[i] === "{") depth++;
-        else if (appSource[i] === "}") {
-            depth--;
-            if (depth === 0) return appSource.slice(bodyStart + 1, i);
-        }
-    }
-    throw new Error(`could not brace-match ${signature}`);
-}
+import * as Rfed from "./lib/rfed.js";
+import { DistroUploads } from "./lib/distro_upload.js";
+import { DELIVERY_LIMIT_BYTES } from "./lib/lxmf/index.js";
+import { Context, Identity, LinkState, PacketType } from "./lib/reticulum/index.js";
+import { linkIdOf } from "./lib/reticulum/link.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { toHex } from "./lib/reticulum/bytes.js";
+import { packets, rfedPair, until } from "./test_link_pair.mjs";
+import { compile, constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
 
 /** A stub carrying the real _rfedDeferUntilAnnounce / _rfedRunPending bodies. */
 function makeClient({ now = 1_000_000 } = {}) {
-    const deferBody = extractMethod("_rfedDeferUntilAnnounce(key, label, run)");
-    const runBody = extractMethod("_rfedRunPending(key)");
+    const deferBody = methodBody("_rfedDeferUntilAnnounce(key, label, run)");
+    const runBody = methodBody("_rfedRunPending(key)");
     const warnings = [];
     const self = {
         _rfedPending: new Map(),
@@ -141,7 +135,7 @@ test("an announce for an unrelated service does nothing", () => {
 // ── Structural guarantees ────────────────────────────────────────────────
 
 test("link close records a state instead of silently dropping the link", () => {
-    const ensure = extractMethod("_ensureRfedLink()");
+    const ensure = methodBody("_ensureRfedLink()");
     assert.match(ensure, /_rfedLinkState\.set\(key, RFED_LINK_ESTABLISHING\)/,
         "establishment must be an observable state");
     assert.match(ensure, /_rfedLinkState\.set\(key, RFED_LINK_ESTABLISHED\)/,
@@ -152,8 +146,8 @@ test("link close records a state instead of silently dropping the link", () => {
 });
 
 test("re-driving is event-driven, never scheduled", () => {
-    const defer = extractMethod("_rfedDeferUntilAnnounce(key, label, run)");
-    const run = extractMethod("_rfedRunPending(key)");
+    const defer = methodBody("_rfedDeferUntilAnnounce(key, label, run)");
+    const run = methodBody("_rfedRunPending(key)");
     for (const [name, body] of [["_rfedDeferUntilAnnounce", defer], ["_rfedRunPending", run]]) {
         assert.doesNotMatch(body, /setTimeout|setInterval/,
             `${name} must not schedule anything — DESIGN_PRINCIPLES §3 forbids ` +
@@ -163,14 +157,14 @@ test("re-driving is event-driven, never scheduled", () => {
 });
 
 test("the announce handler re-drives pending work", () => {
-    const handler = extractMethod("_markRfedServiceReady(aspects, event)");
+    const handler = methodBody("_markRfedServiceReady(aspects, event)");
     assert.match(handler, /_rfedRunPending\(key\)/,
         "the service announce is our path-available event and must re-drive");
 });
 
 test("distro registration and pull both park on a failed link", () => {
     for (const sig of ["async _registerDistro()", "async _pullDistroMessages()"]) {
-        const body = extractMethod(sig);
+        const body = methodBody(sig);
         assert.match(body, /_rfedDeferUntilAnnounce\(/,
             `${sig} must park its intent when the link failed, or one lost ` +
             `packet costs the feature for the whole session`);
@@ -198,62 +192,34 @@ test("distro registration and pull both park on a failed link", () => {
 // and it pulls nothing itself. The link is held while a node is configured
 // (_rfedPersistentBound): the node pushes on it what arrives for the device.
 //
-// These run the real shipped method bodies over real Links: each link
-// _ensureRfedLink makes is the client's end of a real Link pair
-// (test_link_pair.mjs), with only the handshake skipped, and the pair's
-// other end is a stand-in node, which takes the identify and answers each
-// request. Any app-level setTimeout/setInterval on these paths fails them.
+// These run the real shipped method bodies over real lib/reticulum links:
+// each link _ensureRfedLink opens is a link to the node's rfed.link, two
+// endpoints joined in process on virtual time (test_link_pair.mjs), and the
+// node's end takes the identify and answers each request. Each link request
+// waits at the node until a test lets it in (establish()), so a link comes
+// up only when a test says so. A link closes under the client by the node's
+// close, or by time: nothing it sends or is sent arrives any more, and the
+// pair's clock moves on until the link closes (stale, then closed; one still
+// waiting for its proof, at the end of its establishment wait). The app's
+// own Date.now() is a clock of the test's (`clock`), apart from the
+// library's virtual time. Any app-level setTimeout/setInterval on these
+// paths fails them.
 
-import Link from "./lib/rns/link.js";
-import Packet from "./lib/rns/packet.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import { DistroUploads } from "./lib/distro_upload.js";
-import MsgPack from "./lib/rns/msgpack.js";
-import Identity from "./lib/rns/identity.js";
-import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
-import * as Rfed from "./lib/rfed.js";
-import { Buffer } from "node:buffer";
-import { linkPair } from "./test_link_pair.mjs";
-import { fn as appFunction, withoutBackup } from "./test_app_source.mjs";
-
-/** `const NAME = <expr>;` from app.js, evaluated over `env`. */
-function extractConst(name, env = {}) {
-    const match = new RegExp(`\\nconst ${name} = ([\\s\\S]*?);\\n`).exec(appSource);
-    assert.ok(match, `${name} is missing from app.js`);
-    const names = Object.keys(env);
-    return new Function(...names, `return (${match[1]});`)(...names.map((n) => env[n]));
-}
-
-const LXMF_PROPAGATION_FORM_OVERHEAD = extractConst("LXMF_PROPAGATION_FORM_OVERHEAD");
-const RFED_PUSH_REQUEST_ENVELOPE = extractConst("RFED_PUSH_REQUEST_ENVELOPE");
+const LXMF_PROPAGATION_FORM_OVERHEAD = constValue("LXMF_PROPAGATION_FORM_OVERHEAD");
+const RFED_PUSH_REQUEST_ENVELOPE = constValue("RFED_PUSH_REQUEST_ENVELOPE");
 const APP_CONSTS = {
-    RFED_PERSISTENT_KEYS: extractConst("RFED_PERSISTENT_KEYS"),
-    RFED_LINK_IDLE: extractConst("RFED_LINK_IDLE"),
-    RFED_LINK_ESTABLISHING: extractConst("RFED_LINK_ESTABLISHING"),
-    RFED_LINK_ESTABLISHED: extractConst("RFED_LINK_ESTABLISHED"),
-    RFED_LINK_FAILED: extractConst("RFED_LINK_FAILED"),
-    RFED_PENDING_TIMEOUT_MS: extractConst("RFED_PENDING_TIMEOUT_MS"),
-    RFED_LINK_MAX_REQUEST_SIZE: extractConst("RFED_LINK_MAX_REQUEST_SIZE",
-        { LXMRouter, LXMF_PROPAGATION_FORM_OVERHEAD, RFED_PUSH_REQUEST_ENVELOPE }),
-    RFED_HELLO_RENEW_MS: extractConst("RFED_HELLO_RENEW_MS"),
-    RFED_HELLO_PULL_PAGES: extractConst("RFED_HELLO_PULL_PAGES"),
+    RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"),
+    RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"),
+    RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"),
+    RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"),
+    RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
+    RFED_PENDING_TIMEOUT_MS: constValue("RFED_PENDING_TIMEOUT_MS"),
+    RFED_LINK_MAX_REQUEST_SIZE: constValue("RFED_LINK_MAX_REQUEST_SIZE",
+        { DELIVERY_LIMIT_BYTES, LXMF_PROPAGATION_FORM_OVERHEAD, RFED_PUSH_REQUEST_ENVELOPE }),
+    RFED_HELLO_RENEW_MS: constValue("RFED_HELLO_RENEW_MS"),
+    RFED_HELLO_PULL_PAGES: constValue("RFED_HELLO_PULL_PAGES"),
 };
-const rfedRequestTimeoutMs = appFunction("rfedRequestTimeoutMs", "link", {
-    TRAFFIC_TIMEOUT_FACTOR: extractConst("TRAFFIC_TIMEOUT_FACTOR"), RESPONSE_MAX_GRACE_MS: extractConst("RESPONSE_MAX_GRACE_MS"),
-});
-
-/** A real method body, `this.` read as `self.`, its free names from env. */
-function compileMethod(signature, env) {
-    const body = extractMethod(signature).replaceAll("this.", "self.");
-    const params = signature.slice(signature.indexOf("(") + 1, signature.lastIndexOf(")"))
-        .split(",").map((p) => p.trim()).filter(Boolean);
-    const names = Object.keys(env);
-    const fn = new Function(...names, "self", ...params,
-        signature.startsWith("async ") ? `return (async () => {${body}})();` : body);
-    return (self) => (...args) => fn(...names.map((n) => env[n]), self, ...args);
-}
-
-const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
+const rttMs = fn("rttMs", "link", {});
 
 const PERSISTENT_METHODS = [
     "_ensureRfedLink()", "async _sayHello(link)", "async _rfedHelloAgain(link, trigger)",
@@ -263,7 +229,7 @@ const PERSISTENT_METHODS = [
     "_rfedDeferUntilAnnounce(key, label, run)", "_rfedRunPending(key)", "_onPageResume(trigger)",
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()",
     "_waitForRfedService(aspects)", "async _rfedAsk(path, packedValue)", "_rfedCarrier()",
-    "async pullChannel(channelName)", "async openChannel(channelName)", "_exchangeIsDown()",
+    "async pullChannel(channelName)", "async openChannel(channelName)", "_exchangeIsDown()", "_servePushes(link)",
 ];
 
 /** The run after a hello and what it reckons with (withRealRun). */
@@ -272,33 +238,6 @@ const HELLO_RUN_METHODS = [
     "async _pullListedChannel(ch)",
 ];
 
-/**
- * Let the link events and the promise chains after them run. Each listener
- * is a setTimeout 0 (utils/events.js), which Node runs no earlier than 1 ms
- * later, and each packet on the wire a setImmediate (test_link_pair.mjs),
- * so every round waits for both.
- */
-const settle = async (rounds = 4) => {
-    for (let i = 0; i < rounds; i++) {
-        await new Promise((r) => setTimeout(r, 0));
-        await new Promise((r) => setImmediate(r));
-    }
-};
-
-/** Wait, a round at a time, for `probe`: what it waits for is an event; the bound is a failure only. */
-async function until(probe, what) {
-    for (let i = 0; i < 200; i++) {
-        if (probe()) return;
-        await settle(1);
-    }
-    assert.fail(`never happened: ${what}`);
-}
-
-/** The path a request carries, from its path hash (RNS/Link.py request() sends truncated_hash(path)). */
-const PATH_BY_HASH = new Map(Object.values(Rfed.PATH)
-    .map((p) => [Cryptography.truncatedHash(Buffer.from(p, "utf8")).toString("hex"), p]));
-const pathOf = (hash) => PATH_BY_HASH.get(Buffer.from(hash).toString("hex")) ?? `?${Buffer.from(hash).toString("hex").slice(0, 12)}`;
-
 /** The node's answer to an accepted hello (RFed.md §3.2), by position:
  *  [true, channels, distros, relays, waiting, lxmf held, vip cost]. */
 const accepted = ({ channels = [], distros = [], relays = [], waiting = [], lxmfHeld = 0, vipCost = null } = {}) =>
@@ -306,25 +245,29 @@ const accepted = ({ channels = [], distros = [], relays = [], waiting = [], lxmf
 
 /**
  * A stub RnsClient carrying the real persistent-link bodies, and the node at
- * the other end of each link it makes. `channels` are subscribed channels;
+ * the other end of each link it opens. `channels` are subscribed channels;
  * `opened` the ones opened this session; `screen.name` the one on screen
  * (the first opened, unless a test moves it).
  *
- * Each link _ensureRfedLink makes is the client's end of a real Link pair;
- * its establish() only records the attempt (`attempt`), and a test
- * completes the handshake (establish()). The pair's other end is the node:
- * it records what it takes on each link in order (`node.seen`: the identify,
- * then each request with its decoded data and the caller its link's
- * identify made known), and answers the hello with `node.hello(entry)`
- * (accepted, nothing listed) and any other request with `node.answer(entry)`
- * (a pull an empty page, anything else [true]); an answer that is a promise
- * is sent when it settles, undefined never. The run after an accepted hello
- * is recorded ("hello run on <link>[, coming up]"); withRealRun puts the
- * shipped one in its place. app methods read `Date.now()` from `clock`.
+ * Each link _ensureRfedLink opens is a real link from the client's endpoint
+ * (`self._endpoint`, the pair's) to the node's rfed.link; its link request
+ * waits at the node until a test lets it in (establish()), and then the
+ * handshake runs. The node records what it takes on each link in order
+ * (`node.seen`: the identify, then each request with its decoded data and
+ * the caller its link's identify made known), and answers the hello with
+ * `node.hello(entry)` (accepted, nothing listed) and any other request with
+ * `node.answer(entry)` (a pull an empty page, anything else [true]); an
+ * answer that is a promise is sent when it settles, undefined never. The run
+ * after an accepted hello is recorded ("hello run on <link>[, coming up]");
+ * withRealRun puts the shipped one in its place. app methods read
+ * `Date.now()` from `clock`. `connectAgain()` is connect() after
+ * disconnect(): a new endpoint on a new exchange, whose links join `links`.
  */
-function makePersistent({ channels = ["general"], opened = channels, distro = false, held = true } = {}) {
+async function makePersistent({ channels = ["general"], opened = channels, distro = false, held = true } = {}) {
+    const pair = await rfedPair();
     const screen = { name: opened[0] ?? null };
-    const links = [];
+    // The client's links, in the order opened (the next connection's too).
+    const links = pair.opened;
     const node = {
         seen: [],
         holding: new Set(),
@@ -333,28 +276,39 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         /** What the node took on link `i`, in order. */
         on: (i) => node.seen.filter((x) => x.link === i).map((x) => x.what),
     };
-    class PairLink extends Link {
-        constructor() {
-            super();
-            const { a, b } = linkPair();
-            const index = links.length;
-            a.status = Link.PENDING;
-            a.establish = (destination) => { a.attempt = { destination, maxRequestSize: a.maxRequestSize }; };
-            const take = b.onPacket.bind(b);
-            b.onPacket = (packet) => {
-                if (packet.context === Packet.LINKIDENTIFY) node.seen.push({ link: index, what: "identify" });
-                take(packet);
-            };
-            b.on("request", async ({ requestId, path, data }) => {
-                const entry = { link: index, what: pathOf(path), data, caller: b.remoteIdentity?.hash?.toString("hex") ?? null };
-                node.seen.push(entry);
-                const answer = await (entry.what === Rfed.PATH.HELLO ? node.hello(entry) : node.answer(entry));
-                if (answer !== undefined && a.status !== Link.CLOSED && b.status !== Link.CLOSED) b.sendResponse(requestId, answer);
-            });
-            links.push(a);
-            return a;
-        }
+    const indexOf = (link) => links.findIndex((l) => l.idHex === link.idHex);
+    pair.rfed.on("link", (link) => link.on("identified", () => node.seen.push({ link: indexOf(link), what: "identify" })));
+    for (const path of Object.values(Rfed.PATH)) {
+        await pair.rfed.handle(path, async ({ data, link, remoteIdentity }) => {
+            const entry = { link: indexOf(link), what: path, data, caller: remoteIdentity?.hashHex ?? null };
+            node.seen.push(entry);
+            return path === Rfed.PATH.HELLO ? node.hello(entry) : node.answer(entry);
+        });
     }
+    // The client's link requests, waiting at the node (`door`, each with the
+    // link id it makes); the links whose packets are lost both ways (`cut`).
+    const door = [];
+    const cut = new Set();
+    pair.medium.drop = (side, raw) => {
+        const [packet] = packets([raw]);
+        if (side.name !== "node" && packet.packetType === PacketType.LINK_REQUEST) {
+            door.push({ raw: raw.slice(), id: linkIdOf(raw, packet.data.length).then(toHex) });
+            return true;
+        }
+        return cut.has(toHex(packet.destination));
+    };
+    // The next connection's endpoint (connectAgain), as connect() makes a new
+    // one: on the same network, knowing the node's key.
+    const next = pair.medium.add("next connection");
+    const nextDestination = await next.endpoint.remember({ publicKey: pair.nodeIdentity.publicKey, name: "rfed.link" });
+    const openNext = next.endpoint.openLink.bind(next.endpoint);
+    next.endpoint.openLink = (...args) => {
+        const link = openNext(...args);
+        links.push(link);
+        return link;
+    };
+    const connection = { destination: pair.destination };
+
     const log = { log: [], warn: [], error: [] };
     const console_ = {
         log: (...a) => log.log.push(a.join(" ")),
@@ -370,21 +324,22 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
     };
     const ActiveTab = { held };
     const DistroManager = { has: distro };
-    const IdMgr = { id: Identity.create() };
+    const IdMgr = { id: await Identity.create() };
     const clock = { now: 1_800_000_000_000 };
     const noTimers = () => assert.fail("no timer may be started on the persistent-link paths (DESIGN_PRINCIPLES §3)");
     const env = {
-        ...APP_CONSTS, Link: PairLink, IdMgr, ActiveTab, DistroManager, ChannelStore, Rfed, rfedRequestTimeoutMs,
-        MsgPack, Buffer, Date: { now: () => clock.now }, console: console_, setTimeout: noTimers, setInterval: noTimers,
+        ...APP_CONSTS, IdMgr, ActiveTab, DistroManager, ChannelStore, Rfed, rttMs, LinkState, msgpack, Buffer,
+        Harness: { event() {} }, Date: { now: () => clock.now }, console: console_, setTimeout: noTimers, setInterval: noTimers,
     };
     const calls = [];
     const destinations = [];
-    // The connection's one exchange interface; a test takes it down.
+    // The connection's exchange (PostInterface isDown); a test takes it down.
     const exchange = { isDown: false };
     const self = {
         ...withoutBackup(),
-        _rns: { interfaces: [exchange] },
-        _cfg: { rfedNodeHash: "c".repeat(32) },
+        _endpoint: pair.client,
+        _iface: exchange,
+        _cfg: { rfedNodeHash: pair.nodeIdentity.hashHex },
         _rfedLinks: new Map(),
         _rfedLinkPromises: new Map(),
         _rfedLinkState: new Map(),
@@ -405,9 +360,9 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         _rfedForgetting: null,
         _distroUploads: new DistroUploads(),
         channelOnScreen: () => screen.name,
-        _propLink: null,
         _onMsg: [],
-        _getRfedDest: () => { destinations.push("link"); return {}; },
+        _getRfedDest: () => { destinations.push("link"); return connection.destination; },
+        _heardOn() {},
         _onRfedLinkPush: () => {},
         _handleChannelPacket: () => true,
         _ensureChannelSubscribed: async () => {},
@@ -416,9 +371,9 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         _sendDistroOutbox: async (link, trigger) => { calls.push(`distro outbox on ${links.indexOf(link)} (${trigger})`); },
         _pullDistroMessages: async () => { calls.push("distro-pull"); return []; },
         _fetchPropagatedMessages: () => { calls.push("prop-fetch"); },
-        _redrivePropagationLink: () => { calls.push("prop-redrive"); },
+        _initPropagation: (trigger) => { calls.push(`prop-init (${trigger})`); },
     };
-    for (const signature of PERSISTENT_METHODS) self[methodName(signature)] = compileMethod(signature, env)(self);
+    install(self, env, PERSISTENT_METHODS);
     /** The next hello the node takes is held until `release(answer)` (accepted, unless given). */
     const holdHello = () => {
         let release;
@@ -431,38 +386,81 @@ function makePersistent({ channels = ["general"], opened = channels, distro = fa
         };
         return { release: (value = accepted()) => release(value) };
     };
-    /** Complete the handshake of `link` (Link.validateProof's outcome), then
-     *  wait until its hello is answered and read: up (accepted), closed (not
-     *  accepted), or held by the node (holdHello). */
+    /** The node lets `link`'s link request in: its handshake runs. */
+    const letIn = async (link) => {
+        const i = links.indexOf(link);
+        await until(pair, () => !!link.idHex, `link ${i} sent its link request`);
+        await pair.settle();
+        for (const [at, waiting] of door.entries()) {
+            if ((await waiting.id) !== link.idHex) continue;
+            door.splice(at, 1);
+            pair.medium.sides.find((side) => side.name === "node").sink.receive(waiting.raw);
+            return;
+        }
+        assert.fail(`link ${i}: no link request of it waits at the node`);
+    };
+    /** Let `link` come up, then wait until its hello is answered and read:
+     *  up (accepted), closed (not accepted), or held by the node (holdHello). */
     const establish = async (link) => {
         const i = links.indexOf(link);
-        link.status = Link.ACTIVE;
-        link.emit("established");
-        await until(() => link.status === Link.CLOSED || self._rfedLinks.get("link") === link || node.holding.has(i),
+        await letIn(link);
+        await until(pair, () => link.state === LinkState.CLOSED || self._rfedLinks.get("link") === link || node.holding.has(i),
             `link ${i}: its hello answered and read, or held`);
-        await settle();
+        await pair.settle();
     };
-    /** Close `link` the way the watchdog (TIMEOUT) or the peer's LINKCLOSE (DESTINATION_CLOSED) does. */
-    const closeUnder = async (link, reason) => {
-        link.status = Link.CLOSED;
-        link.closeReason = reason;
-        link._linkClosed();
-        await settle();
+    /** Close `link` under the client: "node", the node closes its end (its
+     *  close reaches the client); "timeout", as the keepalive watchdog or
+     *  the establishment wait closes it: nothing on it arrives any more, and
+     *  time moves on until it closes. */
+    const closeUnder = async (link, how) => {
+        const i = links.indexOf(link);
+        await pair.settle();
+        if (how === "node") {
+            const end = pair.links.find((l) => l.idHex === link.idHex);
+            assert.ok(end, `link ${i} is up at the node`);
+            await end.close();
+        } else {
+            assert.equal(how, "timeout");
+            cut.add(link.idHex);
+            for (let seconds = 0; link.state !== LinkState.CLOSED; seconds++) {
+                assert.ok(seconds < 120, `link ${i} never timed out`);
+                await pair.advance(1);
+            }
+        }
+        await until(pair, () => link.state === LinkState.CLOSED, `link ${i} closed`);
+        await pair.settle();
+    };
+    /** What `promise` settles to, once it has: waited a round at a time, as
+     *  until does (a failure bound only, so that a regression fails rather
+     *  than hangs). */
+    const result = async (promise, what) => {
+        let done = false;
+        promise.then(() => { done = true; }, () => { done = true; });
+        await until(pair, () => done, what);
+        return promise;
     };
     /** A connected client whose rfed.link is up: its hello accepted. */
     const up = async () => {
         const pending = self._ensureRfedLink();
         await establish(links.at(-1));
-        return pending;
+        return result(pending, "rfed.link up");
     };
-    return { self, links, node, calls, log, env, exchange, ActiveTab, DistroManager, ChannelStore, channelRows, screen, clock, IdMgr,
-        destinations, holdHello, establish, closeUnder, up };
+    /** connect() as far as these paths read it: a new endpoint on a new exchange, the rfed.link announce heard. */
+    const connectAgain = () => {
+        self._endpoint = next.endpoint;
+        self._iface = { isDown: false };
+        connection.destination = nextDestination;
+        self._rfedServiceReady.add("link");
+    };
+    return { pair, self, links, node, calls, log, env, exchange, ActiveTab, DistroManager, ChannelStore, channelRows, screen, clock, IdMgr,
+        destinations, holdHello, establish, closeUnder, up, connectAgain, result,
+        settle: () => pair.settle(), until: (probe, what) => until(pair, probe, what) };
 }
 
 /** The shipped run after a hello on `c` (in place of the recorded one), with
  *  the Distro's announce never due again and an unregistration recorded. */
 function withRealRun(c) {
-    for (const signature of HELLO_RUN_METHODS) c.self[methodName(signature)] = compileMethod(signature, c.env)(c.self);
+    install(c.self, c.env, HELLO_RUN_METHODS);
     Object.assign(c.self, {
         _distroAnnounceDue: () => null,
         _unregisterDistroAt: async (distro) => { c.calls.push(`unregister ${distro.slice(0, 2)}`); return true; },
@@ -470,43 +468,43 @@ function withRealRun(c) {
 }
 
 test("an established rfed.link that closes under us re-opens exactly once", async () => {
-    const c = makePersistent();
+    const c = await makePersistent();
     const first = await c.up();
     assert.equal(c.self._rfedReopenArmed.has("link"), true, "armed by its hello's acceptance");
 
-    await c.closeUnder(first, Link.TIMEOUT);
+    await c.closeUnder(first, "timeout");
     assert.equal(c.links.length, 2, "one re-open, on the close event");
-    assert.equal(c.links[1].status, Link.PENDING);
+    assert.equal(c.links[1].state, LinkState.PENDING);
     assert.equal(c.self._rfedReopenArmed.has("link"), false, "the one-shot flag is consumed");
     assert.ok(c.log.error.some((l) => /timed out/.test(l)), "a TIMEOUT close is logged as an error, so the re-open does not hide it");
 
     // The re-open never establishes (a lost LINKREQUEST): nothing re-tries it.
-    await c.closeUnder(c.links[1], Link.TIMEOUT);
+    await c.closeUnder(c.links[1], "timeout");
     assert.equal(c.links.length, 2, "a failed re-open is not retried");
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open", "it is parked for the next rfed.link announce");
 
     // The announce re-drives it, once.
     c.self._rfedRunPending("link");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 3);
     c.self._rfedRunPending("link");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 3, "the parked intent is consumed");
 
     // That one comes up (armed again) and is closed by the node: one more.
     await c.establish(c.links[2]);
-    await c.closeUnder(c.links[2], Link.DESTINATION_CLOSED);
+    await c.closeUnder(c.links[2], "node");
     assert.equal(c.links.length, 4, "a LINKCLOSE from the node re-opens it once too");
-    await c.closeUnder(c.links[3], Link.TIMEOUT);
+    await c.closeUnder(c.links[3], "timeout");
     assert.equal(c.links.length, 4);
 });
 
 test("a close this client made never re-opens the link", async () => {
-    const c = makePersistent();
+    const c = await makePersistent();
     const link = await c.up();
-    link.close(); // INITIATOR_CLOSED: disconnect(), or a refusal teardown
-    await settle();
-    assert.equal(link.closeReason, Link.INITIATOR_CLOSED);
+    await link.close(); // ours: disconnect(), or a refusal teardown
+    await c.settle();
+    assert.equal(link.closeReason?.byThisEnd, true);
     assert.equal(c.links.length, 1, "not re-opened");
     assert.equal(c.self._rfedReopenArmed.has("link"), false, "and disarmed until an explicit event");
 });
@@ -514,22 +512,22 @@ test("a close this client made never re-opens the link", async () => {
 test("a tab that lost the lock, or a disconnected client, re-opens nothing", async () => {
     // TabLock takeover: ActiveTab._takenOver runs disconnect(), which clears
     // _rfedLinks before the close events run, and the lock is gone.
-    const taken = makePersistent();
+    const taken = await makePersistent();
     const link = await taken.up();
     taken.ActiveTab.held = false;
-    await taken.closeUnder(link, Link.TIMEOUT);
+    await taken.closeUnder(link, "timeout");
     assert.equal(taken.links.length, 1, "another tab owns the identity: it must keep rfed's one binding");
 
-    const stopped = makePersistent();
+    const stopped = await makePersistent();
     const old = await stopped.up();
     stopped.self._rfedLinks.clear(); // disconnect()
-    await stopped.closeUnder(old, Link.TIMEOUT);
+    await stopped.closeUnder(old, "timeout");
     assert.equal(stopped.links.length, 1, "a link disconnect() dropped is not the current one");
 
-    const gone = makePersistent();
+    const gone = await makePersistent();
     const last = await gone.up();
-    gone.self._rns = null;
-    await gone.closeUnder(last, Link.TIMEOUT);
+    gone.self._endpoint = null;
+    await gone.closeUnder(last, "timeout");
     assert.equal(gone.links.length, 1);
 });
 
@@ -538,14 +536,14 @@ test("rfed.link is held while a node is configured, whatever the device has ther
     // the node pushes on it what arrives for the device's own address as
     // well as its channels and its distro (§3.4, §8). Until RFed version 3
     // it was held only while an opened channel or the distro was bound to it.
-    const bare = makePersistent({ channels: [], opened: [], distro: false });
-    await bare.closeUnder(await bare.up(), Link.TIMEOUT);
+    const bare = await makePersistent({ channels: [], opened: [], distro: false });
+    await bare.closeUnder(await bare.up(), "timeout");
     assert.equal(bare.links.length, 2, "no channel and no distro: re-opened once all the same");
 
-    const none = makePersistent();
+    const none = await makePersistent();
     const link = await none.up();
     none.self._cfg.rfedNodeHash = ""; // no node configured any more
-    await none.closeUnder(link, Link.TIMEOUT);
+    await none.closeUnder(link, "timeout");
     assert.equal(none.links.length, 1, "nothing is bound to rfed.link without a node");
     assert.equal(none.self._redriveRfedLink("link", "visible"), false, "and no event brings it back");
 });
@@ -554,40 +552,40 @@ test("a refusal does not loop: a hello or a request refused no_identity closes t
     // RFed.md §3.1: "A device that is answered no_identity closes the link.
     // That attempt has failed." The close is ours (Link.md "Identify"), so it
     // re-opens nothing.
-    const c = makePersistent();
+    const c = await makePersistent();
     c.node.hello = () => [false, Rfed.REASON.NO_IDENTITY];
     c.self._ensureRfedLink().catch(() => {});
     const [first] = c.links;
     await c.establish(first);
-    assert.equal(first.status, Link.CLOSED);
-    assert.equal(first.closeReason, Link.INITIATOR_CLOSED);
+    assert.equal(first.state, LinkState.CLOSED);
+    assert.equal(first.closeReason?.byThisEnd, true);
     assert.equal(c.links.length, 1, "no establish, refuse, close loop");
     assert.equal(c.self._rfedReopenArmed.has("link"), false);
 
     // A new explicit event (the page becomes visible): exactly one new link,
     // whose own refusal again ends there.
     c.self._onPageResume("visible");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "one attempt for the event");
     await c.establish(c.links[1]);
-    assert.equal(c.links[1].status, Link.CLOSED);
-    await settle();
+    assert.equal(c.links[1].state, LinkState.CLOSED);
+    await c.settle();
     assert.equal(c.links.length, 2, "and nothing after its refusal");
 
     // A request refused on a link that is up, as ERROR_NO_IDENTITY on a
     // channel pull was before RFed version 3: the same.
-    const d = makePersistent();
+    const d = await makePersistent();
     d.node.answer = ({ what }) => (what === Rfed.PATH.CHANNEL_PULL ? [false, Rfed.REASON.NO_HELLO] : [true]);
     const link = await d.up();
-    await assert.rejects(d.self.pullChannel("general"), /channel pull: refused: no_hello/);
-    await settle();
-    assert.equal(link.status, Link.CLOSED, "torn down");
-    assert.equal(link.closeReason, Link.INITIATOR_CLOSED);
+    await assert.rejects(d.result(d.self.pullChannel("general"), "the pull refused"), /channel pull: refused: no_hello/);
+    await d.settle();
+    assert.equal(link.state, LinkState.CLOSED, "torn down");
+    assert.equal(link.closeReason?.byThisEnd, true);
     assert.equal(d.links.length, 1, "not re-opened");
     assert.equal(d.self._rfedReopenArmed.has("link"), false);
     assert.ok(d.log.warn.some((l) => /channel\/pull refused no_hello: tearing down the link link/.test(l)), "said");
     d.self._onPageResume("visible");
-    await settle();
+    await d.settle();
     assert.equal(d.links.length, 2, "the next explicit event opens the next");
     await d.establish(d.links[1]);
     assert.deepEqual(d.node.on(1), ["identify", "/hello"], "which identifies and says hello afresh");
@@ -602,7 +600,7 @@ test("a new rfed.link says only its hello: nothing is re-bound, and nothing is p
     // Now the node holds what the device has there, and the hello's answer
     // lists it, with what waits (RFed.md §3.2): the run after it sends only
     // the differences and pulls only what is listed (_runAfterHello).
-    const c = makePersistent({ channels: ["alpha", "beta", "gamma"], opened: ["alpha", "beta"], distro: true });
+    const c = await makePersistent({ channels: ["alpha", "beta", "gamma"], opened: ["alpha", "beta"], distro: true });
     c.screen.name = "beta";
     const first = await c.up();
     assert.deepEqual(c.node.on(0), ["identify", "/hello"], "no binding, and no pull of the channel on screen or of the distro");
@@ -610,7 +608,7 @@ test("a new rfed.link says only its hello: nothing is re-bound, and nothing is p
     assert.equal(c.self._rfedLinkGeneration, 1);
 
     // The link dies and is re-opened: the same on the new one.
-    await c.closeUnder(first, Link.TIMEOUT);
+    await c.closeUnder(first, "timeout");
     await c.establish(c.links[1]);
     assert.deepEqual(c.node.on(1), ["identify", "/hello"]);
     assert.deepEqual(c.calls, ["hello run on 0, coming up", "hello run on 1, coming up"]);
@@ -618,15 +616,15 @@ test("a new rfed.link says only its hello: nothing is re-bound, and nothing is p
 });
 
 test("a link that closes before its hello is answered never counts as up: nothing runs after it, its re-open waits for the next announce, and the link that comes back says its own hello", async () => {
-    const c = makePersistent();
+    const c = await makePersistent();
     const first = await c.up();
     c.holdHello();
-    await c.closeUnder(first, Link.TIMEOUT); // re-opened once
+    await c.closeUnder(first, "timeout"); // re-opened once
     assert.equal(c.links.length, 2);
     await c.establish(c.links[1]); // its hello is held at the node
     assert.deepEqual(c.node.on(1), ["identify", "/hello"]);
-    await c.closeUnder(c.links[1], Link.TIMEOUT); // and it closes before the answer
-    await settle();
+    await c.closeUnder(c.links[1], "timeout"); // and it closes before the answer
+    await c.settle();
     assert.deepEqual(c.calls, ["hello run on 0, coming up"], "the first link's run only");
     assert.equal(c.self._rfedLinkGeneration, 1, "no new generation");
     assert.equal(c.links.length, 2, "not re-opened at once: it was never up");
@@ -634,7 +632,7 @@ test("a link that closes before its hello is answered never counts as up: nothin
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open", "parked for the next rfed.link announce");
 
     c.self._rfedRunPending("link");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 3);
     await c.establish(c.links[2]);
     assert.deepEqual(c.node.on(2), ["identify", "/hello"]);
@@ -647,7 +645,7 @@ test("every explicit open pulls one page, whatever this link pulled already; a n
     // ConversationView.swift:596-612). The pull a new link made of the
     // channel on screen is gone with RFed version 3: what waits under each
     // channel is the hello's to list, and the run after it pulls that.
-    const c = makePersistent({ channels: ["general"], opened: [] });
+    const c = await makePersistent({ channels: ["general"], opened: [] });
     const pulls = [];
     c.self.pullChannel = async (name) => { pulls.push(name); };
     const hash = c.channelRows[0].channelHash;
@@ -670,8 +668,8 @@ test("a channel pull is one at a time and one page: its more is recorded for \"L
     // more]; the client shows a "load more" control while more is true;
     // Android and iOS page channel history by hand. Until 2026-09-30 the web
     // followed more_pending on its own and drained the whole deferred queue.
-    const c = makePersistent({ channels: ["general"] });
-    c.self.channelPullState = compileMethod("channelPullState(channelName)", c.env)(c.self);
+    const c = await makePersistent({ channels: ["general"] });
+    c.self.channelPullState = compile("channelPullState(channelName)", c.env)(c.self);
     const [row] = c.channelRows;
     const channelHash = Buffer.from(row.channelHash, "hex");
     const page = (n, more) => [true, [Buffer.from(`post-${n}`)], more];
@@ -697,14 +695,14 @@ test("a channel pull is one at a time and one page: its more is recorded for \"L
     const first = c.self.pullChannel("general");
     const second = c.self.pullChannel("general");
     assert.deepEqual(c.self.channelPullState("general"), { inFlight: true, morePending: false });
-    await settle();
+    await c.settle();
     assert.equal(asked.length, 1, "a pull while one is in flight sends nothing");
     assert.equal(asked[0][0], Rfed.PATH.CHANNEL_PULL);
     assert.ok(Buffer.from(asked[0][1]).equals(channelHash), "its data is the channel, bin(16)");
     release();
     assert.equal(await first, true, "the node holds more");
     await second;
-    await settle();
+    await c.settle();
     assert.equal(asked.length, 1, "and nothing pulls it on its own: the next page is the user's");
     assert.deepEqual(handled, ["post-1"]);
     assert.deepEqual(c.self.channelPullState("general"), { inFlight: false, morePending: true }, "what the control shows");
@@ -713,7 +711,7 @@ test("a channel pull is one at a time and one page: its more is recorded for \"L
 
     // "Load earlier messages": the next page, which is the last.
     assert.equal(await c.self.pullChannel("general"), false);
-    await settle();
+    await c.settle();
     assert.equal(asked.length, 2);
     assert.deepEqual(handled, ["post-1", "post-2"]);
     assert.deepEqual(c.self.channelPullState("general"), { inFlight: false, morePending: false });
@@ -734,11 +732,11 @@ test("rfed.link refuses a push larger than a message at LXMF's delivery limit, a
     // a packed LXMF of exactly LXMF's delivery limit, in the propagation form
     // rfed pushes (dest | Identity.encrypt(rest)), inside the request rfed
     // builds (rmpv: fixarray, f64 timestamp, bin(16) path hash, bin(data)).
-    const limit = LXMRouter.DELIVERY_LIMIT * 1000;
+    const limit = DELIVERY_LIMIT_BYTES;
     assert.equal(limit, 1_000_000);
-    const recipient = Identity.create();
+    const recipient = await Identity.create();
     const packed = Buffer.alloc(limit, 7);
-    const blob = Buffer.concat([packed.subarray(0, 16), recipient.encrypt(packed.subarray(16))]);
+    const blob = Buffer.concat([packed.subarray(0, 16), Buffer.from(await recipient.encrypt(packed.subarray(16)))]);
     assert.equal((limit - 16) % 16, 0, "a whole number of blocks: PKCS7 adds a full block, the most it adds");
     assert.equal(blob.length, limit + LXMF_PROPAGATION_FORM_OVERHEAD, "32 key + 16 IV + 32 HMAC + 16 padding");
     const f64 = Buffer.alloc(9); f64[0] = 0xcb; f64.writeDoubleBE(Date.now() / 1000, 1);
@@ -747,15 +745,13 @@ test("rfed.link refuses a push larger than a message at LXMF's delivery limit, a
     assert.equal(request.length, APP_CONSTS.RFED_LINK_MAX_REQUEST_SIZE, "the largest legitimate push, to the byte");
     assert.equal(APP_CONSTS.RFED_LINK_MAX_REQUEST_SIZE, 1_000_129);
 
-    // Every rfed.link carries it from before its first packet. The client's
-    // other links (the propagation link, delivery links) take no requests
-    // and keep the reference default, no limit; in RFed version 3 there is
-    // no other RFed link.
-    const c = makePersistent();
+    // Every rfed.link carries it from before its first packet: it is given
+    // to openLink with the link. In RFed version 3 there is no other RFed
+    // link.
+    const c = await makePersistent();
     c.self._ensureRfedLink();
-    assert.equal(c.links[0].maxRequestSize, 1_000_129);
-    assert.equal(c.links[0].attempt.maxRequestSize, 1_000_129, "set before establish() sends the LINKREQUEST");
-    assert.equal(new Link().maxRequestSize, null, "the reference default");
+    const [link] = c.links;
+    assert.equal(link.maxRequestSize, 1_000_129, "set as the link is opened, before its link request goes");
 });
 
 test("an exchange outage that times out rfed.link: nothing starts while it is down, and its return re-opens the link once, whose hello lists what waits", async () => {
@@ -764,41 +760,40 @@ test("an exchange outage that times out rfed.link: nothing starts while it is do
     // and the failed attempt was parked for an rfed.link announce that comes
     // every 6 h, while the intent expires in 45 min. A visible, idle tab
     // then got no live channel or distro pushes until the user did something.
-    const c = makePersistent({ distro: true });
+    const c = await makePersistent({ distro: true });
     // The exchange as PostInterface presents it: isDown, and "up"/"down" events.
-    const iface = new EventTarget();
-    iface.on = (type, fn) => iface.addEventListener(type, () => fn());
-    c.self._rns.interfaces = [iface];
+    const iface = Object.assign(new EventEmitter(), { isDown: false });
+    c.self._iface = iface;
     const exchange = (up) => {
         iface.isDown = !up;
-        iface.dispatchEvent(new Event(up ? "up" : "down"));
+        iface.emit(up ? "up" : "down");
     };
-    Object.assign(c.self, { _setStatus() {}, _onExchangeRegistered() {}, _onPacketsLost() {}, _sendDistroNeverLeft() {} });
-    compileMethod("_followExchange(iface)", c.env)(c.self)(iface);
+    Object.assign(c.self, { _setStatus() {}, _onExchangeRegistered() {}, _onPacketsLost() {}, _sendDistroNeverLeft() {}, _exchangeIsStopped() {} });
+    compile("_followExchange(iface)", c.env)(c.self)(iface);
     exchange(true); // the connection's first "up"
 
     const first = await c.up();
     c.calls.length = 0;
     exchange(false);
     c.self._onPageResume("visible"); // the link is still up, the exchange is not
-    await settle();
+    await c.settle();
     assert.deepEqual(c.calls, [], "no hello again and no fetch, whose requests the down exchange would lose");
     assert.deepEqual(c.node.on(0), ["identify", "/hello"], "nothing went on the link");
-    await c.closeUnder(first, Link.TIMEOUT); // the keepalive watchdog
+    await c.closeUnder(first, "timeout"); // the keepalive watchdog
     assert.equal(c.links.length, 1, "no LINKREQUEST into a down exchange: it would be lost, and the doomed attempt would swallow the exchange's return");
     assert.equal(c.self._rfedPending.has("link"), false, "and nothing parked for an announce hours away");
     assert.ok(c.log.log.some((l) => /so is the exchange/.test(l)), "it says why");
 
     // The page comes online first; the exchange is still down (its own check() decides).
     c.self._onPageResume("online");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 1, "still nothing while it is down");
 
     exchange(true); // the exchange is back
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "one re-open on the exchange's return");
     exchange(true);
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "an up with no down before it is not a return");
     await c.establish(c.links[1]);
     assert.deepEqual(c.node.on(1), ["identify", "/hello"], "the new link identifies and says hello: its answer lists what the node deferred during the outage,");
@@ -807,27 +802,28 @@ test("an exchange outage that times out rfed.link: nothing starts while it is do
 });
 
 test("a late close of an attempt disconnect() dropped leaves the newer attempt, its state and what it holds alone", async () => {
-    // disconnect() clears _rfedLinks and _rfedLinkPromises but closes only
-    // the links in _rfedLinks: one still establishing fails later, on its
-    // own establishment timeout, possibly after reconnect() started the next.
+    // disconnect() clears _rfedLinks and _rfedLinkPromises; the close of an
+    // attempt it dropped can come later (here its own establishment wait
+    // ends it), possibly after reconnect() started the next.
     const disconnect = (c) => {
         c.self._rfedLinks.clear(); c.self._rfedLinkPromises.clear(); c.self._rfedSubscriptionPromises.clear(); c.self._rfedHello = null;
     };
 
-    const c = makePersistent();
+    const c = await makePersistent();
     c.self._ensureRfedLink().catch(() => {});
+    await c.pair.advance(10); // the dropped attempt is the older: its wait ends first
     disconnect(c);
     const next = c.self._ensureRfedLink();
-    await c.closeUnder(c.links[0], Link.TIMEOUT); // the dropped attempt times out
+    await c.closeUnder(c.links[0], "timeout"); // the dropped attempt times out
     assert.equal(c.self._rfedLinkPromises.get("link"), next, "the newer attempt is still the one in flight");
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_ESTABLISHING, "and its state is its own");
     assert.equal(c.self._redriveRfedLink("link", "online"), false, "so an event starts no second link beside it");
     assert.equal(c.links.length, 2);
     await c.establish(c.links[1]);
-    assert.equal(await next, c.links[1]);
+    assert.equal(await c.result(next, "the newer attempt up"), c.links[1]);
 
     // The newer link is up, with what its hello listed, when the dropped one times out.
-    const b = makePersistent();
+    const b = await makePersistent();
     b.self._ensureRfedLink().catch(() => {});
     disconnect(b);
     const live = await b.up();
@@ -835,7 +831,7 @@ test("a late close of an attempt disconnect() dropped leaves the newer attempt, 
     b.self._rfedSubscriptionPromises.set(channelHash, Promise.resolve()); // what the live link's hello listed
     const liveUpload = b.self._distroUploads.track("a Distro Sync on the live link", live);
     const staleUpload = b.self._distroUploads.track("a Distro Sync on the dropped attempt", b.links[0]);
-    await b.closeUnder(b.links[0], Link.TIMEOUT);
+    await b.closeUnder(b.links[0], "timeout");
     assert.equal(b.self._rfedLinks.get("link"), live);
     assert.equal(b.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_ESTABLISHED);
     assert.ok(b.self._rfedSubscriptionPromises.has(channelHash),
@@ -848,28 +844,28 @@ test("a late close of an attempt disconnect() dropped leaves the newer attempt, 
 
 test("a distro pull that fails on a dead rfed.link parks the link's re-open, and the link that comes back says the hello whose run pulls the distro", async () => {
     const DISTRO = "d4".repeat(16);
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     c.DistroManager.lxmfDeliveryHash = DISTRO;
     withRealRun(c);
     Object.assign(c.self, { _distroPullInFlight: null, _handleDistroBlob: () => true });
-    c.self._pullDistroMessages = compileMethod("async _pullDistroMessages()", c.env)(c.self);
+    c.self._pullDistroMessages = compile("async _pullDistroMessages()", c.env)(c.self);
     // The node holds the registration and its announce, and a message waits under the distro.
     c.node.hello = () => accepted({ distros: [[Buffer.from(DISTRO, "hex"), true]], waiting: [[Buffer.from(DISTRO, "hex"), 1]] });
 
     const pull = c.self._pullDistroMessages();
-    await until(() => c.links.length === 1, "the link the pull opens");
-    await c.closeUnder(c.links[0], Link.TIMEOUT); // the LINKREQUEST or its proof was lost
-    assert.deepEqual(await pull, []);
+    await c.until(() => c.links.length === 1, "the link the pull opens");
+    await c.closeUnder(c.links[0], "timeout"); // the LINKREQUEST or its proof was lost
+    assert.deepEqual(await c.result(pull, "the pull failed"), []);
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_FAILED);
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open",
         "the link's re-open is parked, whose hello lists what waits");
     assert.equal(c.self._rfedPending.has("distro.register"), false, "not a pull parked under a key no request fails on");
 
     c.self._rfedRunPending("link"); // the rfed.link announce
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "one attempt");
     await c.establish(c.links[1]);
-    await until(() => c.node.on(1).includes(Rfed.PATH.DISTRO_PULL), "the distro pulled on the new link");
+    await c.until(() => c.node.on(1).includes(Rfed.PATH.DISTRO_PULL), "the distro pulled on the new link");
     assert.deepEqual(c.node.on(1), ["identify", "/hello", "/distro/pull"],
         "its hello lists a message waiting under the distro, and the run after it pulls the distro on that link");
 });
@@ -892,16 +888,16 @@ const DISTRO_B = "b2".repeat(16);
 const DISTRO_BY_KEY = new Map([[0xa1, DISTRO_A], [0xb2, DISTRO_B]]);
 
 /** A Distro identity of `hash`: its stub public key says which distro it is. */
-const distroIdentity = (hash) => ({ getPublicKey: () => Buffer.alloc(64, parseInt(hash.slice(0, 2), 16)), sign: () => Buffer.alloc(64, 7) });
+const distroIdentity = (hash) => ({ publicKey: Buffer.alloc(64, parseInt(hash.slice(0, 2), 16)), sign: async () => Buffer.alloc(64, 7) });
 
 /**
  * The real _registerDistro on a makePersistent client holding a distro, and
  * a node that keeps what the device is registered under. Each
  * /distro/register travels on rfed.link (opening it if need be) and is
  * answered from `answers`: true (registered), false (refused), or "lost"
- * (the link closes under it, as the keepalive watchdog closes it); a gate in
- * `gates` holds the next answer. The node's hello lists the registrations it
- * holds, and with `waiting` a message waiting under the distro.
+ * (the link closes under it, by the node's close: no answer comes); a gate
+ * in `gates` holds the next answer. The node's hello lists the registrations
+ * it holds, and with `waiting` a message waiting under the distro.
  */
 function withRegistration(c, { hash = DISTRO_A, waiting = false } = {}) {
     const dm = c.DistroManager;
@@ -914,16 +910,16 @@ function withRegistration(c, { hash = DISTRO_A, waiting = false } = {}) {
     const registered = new Set();
     c.self._registerDistroInFlight = null;
     c.self._publishDistroAnnounce = async () => { c.calls.push("distro-announce"); return true; };
-    c.self._registerDistro = compileMethod("async _registerDistro()", c.env)(c.self);
+    c.self._registerDistro = compile("async _registerDistro()", c.env)(c.self);
     const others = c.node.answer;
     c.node.answer = async (entry) => {
         if (entry.what !== Rfed.PATH.DISTRO_REGISTER) return others(entry);
-        const distro = DISTRO_BY_KEY.get(Buffer.from(entry.data[0])[0]);
+        const distro = DISTRO_BY_KEY.get(entry.data[0][0]);
         c.calls.push(`register ${distro.slice(0, 2)} on ${entry.link}`);
         if (gates.length) await gates.shift();
         const answer = answers.shift();
         if (answer === "lost") {
-            await c.closeUnder(c.links[entry.link], Link.TIMEOUT);
+            await c.pair.links.find((l) => l.idHex === c.links[entry.link].idHex).close();
             return undefined;
         }
         if (answer === true) registered.add(distro);
@@ -937,15 +933,15 @@ function withRegistration(c, { hash = DISTRO_A, waiting = false } = {}) {
 }
 
 test("a distro registration lost with a dead rfed.link is not lost for the session: the link's re-open is parked, and each new link's hello registers it while the node lists none", async () => {
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     withRealRun(c);
     const r = withRegistration(c, { waiting: true });
 
     // Startup: the registration opens rfed.link, whose LINKREQUEST is lost.
     const first = c.self._registerDistro();
-    await until(() => c.links.length === 1, "the link the registration opens");
-    await c.closeUnder(c.links[0], Link.TIMEOUT);
-    assert.equal(await first, false);
+    await c.until(() => c.links.length === 1, "the link the registration opens");
+    await c.closeUnder(c.links[0], "timeout");
+    assert.equal(await c.result(first, "the registration failed"), false);
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_FAILED);
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open",
         "the link the request travels on is parked for its announce");
@@ -956,28 +952,28 @@ test("a distro registration lost with a dead rfed.link is not lost for the sessi
     // registration, so the run after it registers; the node refuses.
     r.answers.push(false);
     c.self._rfedRunPending("link");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "one attempt");
     await c.establish(c.links[1]);
-    await until(() => c.calls.includes("distro-pull"), "the run after the hello");
+    await c.until(() => c.calls.includes("distro-pull"), "the run after the hello");
     assert.deepEqual(r.registers(), ["register a1 on 1"], "the hello lists none: registered, once");
     assert.equal(c.calls.includes("distro-announce"), false, "refused: no announce");
-    await settle();
+    await c.settle();
     assert.deepEqual(r.registers(), ["register a1 on 1"], "a refusal is never sent again at once (§3): the next hello that lists none registers it");
 
     // The node closes that link: re-opened once; the registration is lost with the next one.
     r.answers.push("lost");
-    await c.closeUnder(c.links[1], Link.DESTINATION_CLOSED);
+    await c.closeUnder(c.links[1], "node");
     assert.equal(c.links.length, 3);
     await c.establish(c.links[2]);
-    await until(() => c.links.length === 4, "the link the registration was lost with, re-opened");
+    await c.until(() => c.links.length === 4, "the link the registration was lost with, re-opened");
     assert.deepEqual(r.registers(), ["register a1 on 1", "register a1 on 2"]);
 
     // The next link: answered yes, then the announce, and only then the distro pull.
     r.answers.push(true);
     c.calls.length = 0;
     await c.establish(c.links[3]);
-    await until(() => c.calls.includes("distro-pull"), "the distro pulled");
+    await c.until(() => c.calls.includes("distro-pull"), "the distro pulled");
     assert.deepEqual(r.registers(), ["register a1 on 3"]);
     const at = (x) => c.calls.indexOf(x);
     assert.ok(at("register a1 on 3") < at("distro-announce") && at("distro-announce") < at("distro-pull"),
@@ -985,14 +981,14 @@ test("a distro registration lost with a dead rfed.link is not lost for the sessi
 
     // Every later link: its hello lists the registration, so nothing is registered.
     c.calls.length = 0;
-    await c.closeUnder(c.links[3], Link.TIMEOUT);
+    await c.closeUnder(c.links[3], "timeout");
     await c.establish(c.links[4]);
-    await until(() => c.calls.includes("distro-pull"), "the distro pulled");
+    await c.until(() => c.calls.includes("distro-pull"), "the distro pulled");
     assert.deepEqual(r.registers(), [], "registered is registered: the node's hello says so");
 });
 
 test("a registration for another distro, asked for while one is in flight, goes after it; a distro given up is not registered at the next link, and its registration there is removed", async () => {
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     const r = withRegistration(c, { hash: DISTRO_A });
     await c.up();
     c.calls.length = 0;
@@ -1000,17 +996,17 @@ test("a registration for another distro, asked for while one is in flight, goes 
     r.gates.push(new Promise((resolve) => { release = resolve; }));
     r.answers.push(true);
     const a = c.self._registerDistro();
-    await until(() => r.registers().length === 1, "A's registration at the node");
+    await c.until(() => r.registers().length === 1, "A's registration at the node");
     c.DistroManager.hash = DISTRO_B; // imported while A's registration is in flight
     const b = c.self._registerDistro();
     const b2 = c.self._registerDistro(); // a second caller for B
-    await settle();
+    await c.settle();
     assert.deepEqual(r.registers(), ["register a1 on 0"], "never two registrations at once on one link");
     r.answers.push(false); // B is refused
     release();
-    assert.equal(await a, true);
-    assert.equal(await b, false, "B's caller is answered by B's own registration, not told A's yes");
-    assert.equal(await b2, false);
+    assert.equal(await c.result(a, "A answered"), true);
+    assert.equal(await c.result(b, "B answered"), false, "B's caller is answered by B's own registration, not told A's yes");
+    assert.equal(await c.result(b2, "B's second caller answered"), false);
     assert.deepEqual(r.registers(), ["register a1 on 0", "register b2 on 0"], "B goes once A is answered, once for both callers");
 
     // The distro is given up before the next link: its hello lists A's
@@ -1018,10 +1014,10 @@ test("a registration for another distro, asked for while one is in flight, goes 
     withRealRun(c);
     c.DistroManager.has = false;
     c.calls.length = 0;
-    await c.closeUnder(c.links[0], Link.TIMEOUT);
+    await c.closeUnder(c.links[0], "timeout");
     assert.equal(c.links.length, 2, "re-opened once: the link is held while a node is configured");
     await c.establish(c.links[1]);
-    await until(() => c.calls.includes("unregister a1"), "the run after the hello");
+    await c.until(() => c.calls.includes("unregister a1"), "the run after the hello");
     assert.deepEqual(r.registers(), [], "nothing is registered for a distro this device no longer holds");
 });
 
@@ -1031,49 +1027,50 @@ test("a registration for another distro, asked for while one is in flight, goes 
 // over and gave the identity back). Review of 2026-09-30: disconnect() left
 // the stopped connection's registration in flight, so the next connection's
 // own joined it and was never sent. The stopped one waited on an rfed.link
-// attempt of the stopped interface (disconnect() closes only links that are
-// up, and a stopped PostInterface reports nothing lost), failed on that
-// attempt's own timeout, and the next connection did not register.
+// attempt of the stopped interface (disconnect() closed only links that were
+// up then, and a stopped PostInterface reports nothing lost), failed on that
+// attempt's own timeout, and the next connection did not register. Now
+// disconnect() closes every link of the connection's endpoint, an attempt
+// still coming up among them, and each connection has its own endpoint.
 
 /** The real disconnect() over a makePersistent client. */
 function disconnectFor(c) {
     Object.assign(c.self, {
-        _annTimer: null, _unhookPageLifecycle() {}, _pendingTickets: new Map(), _pendingPacketHashes: new Map(),
-        _pendingTimeouts: new Map(), _rfedUnsubscribes: new Map(), _groupLinks: new Map(), _groupLinkPromises: new Map(),
-        _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(), _groupFallbacks: new Map(),
-        _setStatus() {},
+        _annTimer: null, _unhookPageLifecycle() {}, _pendingTickets: new Map(), _pendingTimeouts: new Map(),
+        _rfedUnsubscribes: new Map(), _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(),
+        _groupFallbacks: new Map(), _setStatus() {},
     });
-    return compileMethod("disconnect()", { ...c.env, clearInterval() {}, clearTimeout() {} })(c.self);
+    return compile("disconnect()", { ...c.env, clearInterval() {}, clearTimeout() {} })(c.self);
 }
 
-/** connect() as far as these paths read it: a new exchange, the rfed.link announce heard. */
+/** connect() as far as these paths read it: a new endpoint on a new exchange, the rfed.link announce heard. */
 function connectAgain(c) {
-    c.self._rns = { interfaces: [{ isDown: false }] };
-    c.self._rfedServiceReady.add("link");
+    c.connectAgain();
 }
 
 test("a reconnect while the registration waits for its rfed.link: the new connection sends its own, once", async () => {
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     const r = withRegistration(c);
     // Startup: the registration opens rfed.link, which is still coming up.
     const old = c.self._registerDistro();
-    await until(() => c.links.length === 1, "the link the registration opens");
-    assert.equal(c.links[0].status, Link.PENDING);
+    await c.until(() => c.links.length === 1, "the link the registration opens");
+    await c.settle();
+    assert.equal(c.links[0].state, LinkState.PENDING);
 
     disconnectFor(c)();
     connectAgain(c);
     r.answers.push(true);
     const fresh = c.self._registerDistro(); // the new connection's (its hello's run, or the user's adopt)
     assert.notEqual(fresh, old, "not joined to the stopped connection's registration");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2, "on the new connection's own rfed.link");
     await c.establish(c.links[1]);
-    assert.equal(await fresh, true);
+    assert.equal(await c.result(fresh, "the new connection's registration answered"), true);
     assert.deepEqual(r.registers(), ["register a1 on 1"]);
 
-    // The stopped connection's attempt fails on its own timeout.
-    await c.closeUnder(c.links[0], Link.TIMEOUT);
-    assert.equal(await old, false);
+    // The stopped connection's attempt went with its endpoint's links.
+    assert.equal(c.links[0].state, LinkState.CLOSED, "disconnect() closed the attempt still coming up");
+    assert.equal(await c.result(old, "the stopped connection's registration ended"), false);
     assert.equal(c.self._rfedLinks.get("link"), c.links[1], "the new connection's link is untouched");
     assert.equal(c.self._rfedPending.has("link"), false, "and nothing is parked for it");
     assert.deepEqual(r.registers(), ["register a1 on 1"], "registered once");
@@ -1083,7 +1080,7 @@ test("a stopped connection's registration that ends after the reconnect touches 
     // disconnect() closes the link under the registration: no answer can
     // come, its caller is told it was not registered, and nothing is sent
     // on the new connection, which registers for itself at its own hello.
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     const r = withRegistration(c);
     await c.up();
     c.calls.length = 0;
@@ -1091,54 +1088,56 @@ test("a stopped connection's registration that ends after the reconnect touches 
     r.gates.push(new Promise((resolve) => { release = resolve; }));
     r.answers.push(true);
     const old = c.self._registerDistro();
-    await until(() => r.registers().length === 1, "the registration at the node");
+    await c.until(() => r.registers().length === 1, "the registration at the node");
     disconnectFor(c)();
     connectAgain(c);
-    await settle();
+    await c.settle();
     c.calls.length = 0;
     release(); // the node's yes, after its link closed: it reaches no one
-    assert.equal(await old, false, "the link closed before the node answered");
-    await settle();
+    assert.equal(await c.result(old, "the stopped connection's registration ended"), false, "the link closed before the node answered");
+    await c.settle();
     assert.deepEqual(c.calls, [], "and the new connection is left to say hello, register and announce for itself");
     assert.equal(c.self._registerDistroInFlight, null);
     assert.equal(c.links.length, 1, "no link is opened for it on the new connection");
 
     // A caller for another distro, joined to a registration of the stopped
     // connection: answered false, and nothing is sent for it on the new one.
-    const d = makePersistent({ opened: [], distro: true });
+    const d = await makePersistent({ opened: [], distro: true });
     const s = withRegistration(d);
     await d.up();
     let releaseA;
     s.gates.push(new Promise((resolve) => { releaseA = resolve; }));
     s.answers.push(true);
     const a = d.self._registerDistro();
-    await until(() => s.registers().length === 1, "A's registration at the node");
+    await d.until(() => s.registers().length === 1, "A's registration at the node");
     d.DistroManager.hash = DISTRO_B;
     let b = "unanswered";
     d.self._registerDistro().then((answer) => { b = answer; });
     disconnectFor(d)();
     connectAgain(d);
     releaseA();
-    assert.equal(await a, false);
-    await settle();
+    assert.equal(await d.result(a, "A ended"), false);
+    await d.settle();
     assert.equal(b, false, "the connection it was asked on is gone");
     assert.equal(d.links.length, 1, "no rfed.link is opened for it on the new connection");
     assert.deepEqual(s.registers(), ["register a1 on 0"], "B is the new connection's to register (at its hello)");
     assert.equal(d.self._registerDistroInFlight, null);
 
     // Failed after the reconnect: what it parks is decided by the stopped
-    // connection's link, not by the new connection's rfed.link state.
-    const e = makePersistent({ opened: [], distro: true });
+    // connection, not by the new connection's rfed.link state. (disconnect()
+    // closed the stopped connection's attempt, so its registration ended
+    // then; the new connection's own first attempt fails after it.)
+    const e = await makePersistent({ opened: [], distro: true });
     withRegistration(e);
     const stale = e.self._registerDistro();
-    await until(() => e.links.length === 1, "the link the registration opens");
+    await e.until(() => e.links.length === 1, "the link the registration opens");
     disconnectFor(e)();
     connectAgain(e);
     e.self._ensureRfedLink().catch(() => {}); // the new connection's first attempt (a channel send's)
-    await e.closeUnder(e.links[1], Link.TIMEOUT);       // fails, and its caller fails in front of the user
+    await e.closeUnder(e.links[1], "timeout"); // fails, and its caller fails in front of the user
     assert.equal(e.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_FAILED);
-    await e.closeUnder(e.links[0], Link.TIMEOUT);       // the stopped connection's attempt times out
-    assert.equal(await stale, false);
+    assert.equal(e.links[0].state, LinkState.CLOSED, "the stopped connection's attempt is over");
+    assert.equal(await e.result(stale, "the stopped connection's registration ended"), false);
     assert.equal(e.self._rfedPending.has("link"), false, "the stopped connection's registration parks nothing on the new one");
 });
 
@@ -1149,18 +1148,19 @@ test("a registration whose answer is read after disconnect() tells its caller wh
     // request and no answer comes (the test above); here the answer is held
     // at the seam the request goes through (_rfedAsk), so the branch that
     // reads an answer after the stop is the one run.
-    const c = makePersistent({ opened: [], distro: true });
+    const c = await makePersistent({ opened: [], distro: true });
     withRegistration(c);
     let answer;
     c.self._rfedAsk = (path) => { c.calls.push(`ask ${path}`); return new Promise((resolve) => { answer = resolve; }); };
     const old = c.self._registerDistro();
+    await c.until(() => c.calls.length > 0, "the registration asked, once its signature is made");
     assert.deepEqual(c.calls, ["ask /distro/register"]);
     disconnectFor(c)();
     connectAgain(c);
     c.calls.length = 0;
     answer({ ok: true });
-    assert.equal(await old, true, "the node registered it");
-    await settle();
+    assert.equal(await c.result(old, "the registration answered"), true, "the node registered it");
+    await c.settle();
     assert.deepEqual(c.calls, [], "and nothing is sent on the next connection: no announce");
     assert.equal(c.self._registerDistroInFlight, null);
 });
@@ -1178,19 +1178,19 @@ test("a registration whose answer is read after disconnect() tells its caller wh
 // whose last accepted hello is a day old goes after a new one.
 
 test("a new rfed.link identifies, then says /hello [true, nil]; the node knows the caller when the hello arrives", async () => {
-    const c = makePersistent();
+    const c = await makePersistent();
     const link = await c.up();
     assert.deepEqual(c.node.on(0), ["identify", "/hello"], "Reticulum's identify first, then the hello");
     const hello = c.node.seen.find((x) => x.what === Rfed.PATH.HELLO);
     assert.deepEqual(hello.data, [true, null], "active, and no since: this device asks to be served (§3.2)");
-    assert.equal(hello.caller, c.IdMgr.id.hash.toString("hex"),
+    assert.equal(hello.caller, c.IdMgr.id.hashHex,
         "Reticulum takes in the identify before the request behind it (§3.1 item 4): the hello finds this device known");
     assert.deepEqual(c.destinations, ["link"], "at the node's rfed.link");
     assert.equal(c.self._rfedLinks.get("link"), link);
 });
 
 test("nothing else goes on the link before the hello's answer, and the link is not up before [true, ...]", async () => {
-    const c = makePersistent({ distro: true });
+    const c = await makePersistent({ distro: true });
     const hold = c.holdHello();
     let settled = null;
     const pending = c.self._ensureRfedLink();
@@ -1203,7 +1203,7 @@ test("nothing else goes on the link before the hello's answer, and the link is n
     const ask = c.self._rfedAsk(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(Buffer.alloc(16, 9), false));
     c.self._onPageResume("visible"); // the page coming back
     assert.equal(c.self._redriveRfedLink("link", "announce"), false, "an announce starts no second link beside it");
-    await settle();
+    await c.settle();
     assert.deepEqual(c.node.on(0), ["identify", "/hello"], "only the identify and the hello");
     assert.equal(c.links.length, 1);
     assert.equal(c.self._rfedLinks.has("link"), false, "not up: not in _rfedLinks");
@@ -1215,9 +1215,9 @@ test("nothing else goes on the link before the hello's answer, and the link is n
 
     // [true, ...]: up, and what waited goes after the answer.
     hold.release(accepted({ vipCost: 5 }));
-    assert.equal(await pending, link);
-    assert.equal(await pull, false, "an empty page");
-    assert.equal((await ask).ok, true);
+    assert.equal(await c.result(pending, "rfed.link up"), link);
+    assert.equal(await c.result(pull, "the pull answered"), false, "an empty page");
+    assert.equal((await c.result(ask, "the subscribe answered")).ok, true);
     assert.equal(c.self._rfedLinks.get("link"), link);
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_ESTABLISHED);
     assert.equal(c.self._rfedLinkGeneration, 1, "a new generation");
@@ -1231,17 +1231,17 @@ test("nothing else goes on the link before the hello's answer, and the link is n
 
 test("a refused hello closes the link, ours: nothing re-opens it, nothing else is sent on it, and the attempt has failed", async () => {
     for (const reason of [Rfed.REASON.NO_IDENTITY, Rfed.REASON.IS_DISTRO, Rfed.REASON.INVALID]) {
-        const c = makePersistent();
+        const c = await makePersistent();
         c.node.hello = () => [false, reason];
         const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
         const pull = c.self.pullChannel("general").then(() => "pulled", (e) => e.message);
         const [link] = c.links;
         await c.establish(link);
-        assert.match(await outcome, /closed before the node accepted its hello/, reason);
-        assert.match(await pull, /closed before the node accepted its hello/, `${reason}: a request waiting for it fails with it, unsent`);
-        await settle();
-        assert.equal(link.status, Link.CLOSED);
-        assert.equal(link.closeReason, Link.INITIATOR_CLOSED, `${reason}: the close is ours`);
+        assert.match(await c.result(outcome, "the attempt ended"), /closed before the node accepted its hello/, reason);
+        assert.match(await c.result(pull, "the pull ended"), /closed before the node accepted its hello/, `${reason}: a request waiting for it fails with it, unsent`);
+        await c.settle();
+        assert.equal(link.state, LinkState.CLOSED);
+        assert.equal(link.closeReason?.byThisEnd, true, `${reason}: the close is ours`);
         assert.equal(c.links.length, 1, `${reason}: not re-opened`);
         assert.equal(c.self._rfedReopenArmed.has("link"), false);
         assert.equal(c.self._rfedLinks.has("link"), false);
@@ -1260,34 +1260,39 @@ test("an answer of no form the standard gives is not accepted (today's bare true
         [[true, [], [], [], [], -1, null], "a count of held messages that is no uint"],
         [[true, [[Buffer.alloc(15), false]], [], [], [], 0, null], "a channel that is no address"],
     ]) {
-        const c = makePersistent();
+        const c = await makePersistent();
         c.node.hello = () => answer;
         const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
         const [link] = c.links;
         await c.establish(link);
-        assert.match(await outcome, /closed before the node accepted its hello/, why);
-        await settle();
-        assert.equal(link.closeReason, Link.INITIATOR_CLOSED, why);
+        assert.match(await c.result(outcome, "the attempt ended"), /closed before the node accepted its hello/, why);
+        await c.settle();
+        assert.equal(link.closeReason?.byThisEnd, true, why);
         assert.equal(c.links.length, 1, `${why}: not re-opened`);
         assert.ok(c.log.warn.some((l) => l.includes("the hello was not accepted (unreadable answer")), `${why}: said as unreadable`);
         assert.deepEqual(c.calls, [], why);
     }
 
     // The hello's own request fails by its own event (the exchange reports
-    // its packet lost): no answer, and the link is closed all the same.
-    const c = makePersistent();
+    // its packet lost, PostInterface "lost"): no answer, and the link is
+    // closed all the same.
+    const c = await makePersistent();
     const hold = c.holdHello();
     const outcome = c.self._ensureRfedLink().then(() => "up", (e) => e.message);
     const [link] = c.links;
     await c.establish(link);
-    const [receipt] = link.pendingRequests;
-    link.requestPacketsLost(link.attachedInterface, new Set([receipt.packetHash]), "HTTP 503");
-    assert.match(await outcome, /closed before the node accepted its hello/);
-    await settle();
-    assert.equal(link.closeReason, Link.INITIATOR_CLOSED);
-    assert.ok(c.log.warn.some((l) => l.includes("the hello was not accepted (no answer (its packet was lost (HTTP 503)))")), "said");
+    const sent = c.pair.wire.client.filter((raw) => {
+        const [packet] = packets([raw]);
+        return packet.context === Context.REQUEST && toHex(packet.destination) === link.idHex;
+    });
+    assert.equal(sent.length, 1, "the hello, the one request on the link");
+    await c.pair.lose("client", sent);
+    assert.match(await c.result(outcome, "the attempt ended"), /closed before the node accepted its hello/);
+    await c.settle();
+    assert.equal(link.closeReason?.byThisEnd, true);
+    assert.ok(c.log.warn.some((l) => l.includes("the hello was not accepted (no answer (the request packet was reported lost))")), "said");
     hold.release(); // the node's answer, after the link closed: it reaches no one
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 1);
     assert.deepEqual(c.calls, []);
 });
@@ -1295,44 +1300,44 @@ test("an answer of no form the standard gives is not accepted (today's bare true
 test("§10: the next request on a link whose last accepted hello is a day old goes after a new hello on that link", async () => {
     const day = APP_CONSTS.RFED_HELLO_RENEW_MS;
     assert.equal(day, 24 * 3600 * 1000);
-    const c = makePersistent();
+    const c = await makePersistent();
     const link = await c.up();
     c.calls.length = 0;
 
     // A day less a millisecond after the hello: the request goes at once.
     c.clock.now += day - 1;
-    await c.self.pullChannel("general");
+    await c.result(c.self.pullChannel("general"), "the pull answered");
     assert.deepEqual(c.node.on(0), ["identify", "/hello", "/channel/pull"]);
 
     // A day after it: the hello again first, on the same link, and the request after its answer.
     c.clock.now += 1;
-    await c.self.pullChannel("general");
+    await c.result(c.self.pullChannel("general"), "the pull answered");
     assert.deepEqual(c.node.on(0), ["identify", "/hello", "/channel/pull", "/hello", "/channel/pull"]);
     assert.equal(c.links.length, 1, "on the link that is up: holding a link renews nothing, a hello does");
     assert.equal(c.self._rfedHello.link, link);
     assert.equal(c.self._rfedHello.at, c.clock.now, "the renewal is now the last accepted hello");
     assert.deepEqual(c.calls, ["hello run on 0"], "its answer is taken as any hello's is, on a link not coming up");
-    await c.self.pullChannel("general");
+    await c.result(c.self.pullChannel("general"), "the pull answered");
     assert.deepEqual(c.node.on(0).slice(5), ["/channel/pull"], "and the next request goes at once");
 
     // A renewal the node does not accept closes the link, and the request is not sent.
     c.clock.now += day;
     c.node.hello = () => [false, Rfed.REASON.NO_IDENTITY];
-    await assert.rejects(c.self.pullChannel("general"), /\/channel\/pull: the hello before it was not accepted \(refused: no_identity\)/);
-    await settle();
+    await assert.rejects(c.result(c.self.pullChannel("general"), "the pull refused"), /\/channel\/pull: the hello before it was not accepted \(refused: no_identity\)/);
+    await c.settle();
     assert.deepEqual(c.node.on(0).slice(6), ["/hello"], "nothing after the refused hello");
-    assert.equal(link.status, Link.CLOSED);
-    assert.equal(link.closeReason, Link.INITIATOR_CLOSED, "our close");
+    assert.equal(link.state, LinkState.CLOSED);
+    assert.equal(link.closeReason?.byThisEnd, true, "our close");
     assert.equal(c.links.length, 1, "which re-opens nothing");
 });
 
 test("the page coming back says the hello again on the link that is up, once for events that come together; its answer is taken, and one not accepted closes the link", async () => {
-    const c = makePersistent();
+    const c = await makePersistent();
     const link = await c.up();
     c.calls.length = 0;
     c.self._onPageResume("visible");
     c.self._onPageResume("pageshow"); // while the first is on its way: that one
-    await until(() => c.calls.includes("hello run on 0"), "the hello again answered");
+    await c.until(() => c.calls.includes("hello run on 0"), "the hello again answered");
     assert.deepEqual(c.node.on(0), ["identify", "/hello", "/hello"], "one hello again, on the link that is up, for both events");
     assert.deepEqual(c.calls.filter((x) => !x.startsWith("prop-")), ["hello run on 0"],
         "its answer taken as any hello's is: what it lists waiting is the run's to pull");
@@ -1341,9 +1346,9 @@ test("the page coming back says the hello again on the link that is up, once for
     // Not accepted: the link is closed, ours, which re-opens nothing.
     c.node.hello = () => [false, Rfed.REASON.NO_IDENTITY];
     c.self._onPageResume("visible");
-    await until(() => link.status === Link.CLOSED, "the link closed");
-    await settle();
-    assert.equal(link.closeReason, Link.INITIATOR_CLOSED);
+    await c.until(() => link.state === LinkState.CLOSED, "the link closed");
+    await c.settle();
+    assert.equal(link.closeReason?.byThisEnd, true);
     assert.equal(c.links.length, 1);
     assert.equal(c.self._rfedReopenArmed.has("link"), false);
     assert.ok(c.log.warn.some((l) => l.includes("RFed hello again (visible) not accepted (refused: no_identity)")), "said");
@@ -1351,7 +1356,7 @@ test("the page coming back says the hello again on the link that is up, once for
     // The next event brings the link back, and its own hello lists what waits.
     c.node.hello = () => accepted();
     c.self._onPageResume("online");
-    await settle();
+    await c.settle();
     assert.equal(c.links.length, 2);
     await c.establish(c.links[1]);
     assert.ok(c.calls.includes("hello run on 1, coming up"));
@@ -1360,7 +1365,7 @@ test("the page coming back says the hello again on the link that is up, once for
 test("the persistent-link paths schedule nothing", () => {
     for (const signature of PERSISTENT_METHODS.concat(HELLO_RUN_METHODS, ["_hookPageLifecycle()", "_unhookPageLifecycle()",
         "async _pullDistroMessages()", "async _registerDistro()", "_followExchange(iface)"])) {
-        assert.doesNotMatch(extractMethod(signature), /setTimeout|setInterval/,
+        assert.doesNotMatch(methodBody(signature), /setTimeout|setInterval/,
             `${signature}: a re-open, a hello or a pull follows an event, never a clock (DESIGN_PRINCIPLES §3)`);
     }
 });

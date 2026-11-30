@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
-
-const source = await readFile(new URL("./lib/rns/group_fallback.js", import.meta.url), "utf8");
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const { GroupDeliveryEvidence, GroupFallbackRegistry } = await import(moduleUrl);
+import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
 
 function harness() {
     const timers = new Map();

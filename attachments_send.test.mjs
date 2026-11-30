@@ -1,9 +1,11 @@
 /**
  * SENDING ATTACHMENTS — the paperclip's files go as FIELD_FILE_ATTACHMENTS
  * [[name, bytes], ...] at their original size, by every path a DM takes:
- * direct (one Resource on the peer's delivery link), its propagated copy (a
- * Resource on the propagation link, the same message and hash), and to a
- * distro address (propagated only).
+ * direct (one Resource on the peer's delivery link), its propagated copy
+ * (the same message and hash, uploaded to the node), and to a distro address
+ * (propagated only). app.js hands each to lib/lxmf's client
+ * (`send(message, { method })`), a stand-in here that keeps what it is given
+ * and answers as the test says.
  *
  *   Limits, checked before anything is stored, with a message that says
  *   which (lib/attachment_limits.js): at most 5 attachments (iOS), LXMF's
@@ -20,40 +22,61 @@
  *
  *   Outcome: a moving transfer is never failed by the 30 s send ceiling: the
  *   Resource's own end decides, and a silence of more than 5 s is a logged §1
- *   violation (DESIGN_PRINCIPLES §1, bulk transfers), which the Resource
- *   asserts itself (bulk_transfer_rule.test.mjs). The propagation
- *   fallback counts only time without transfer activity (app-links 07bea51
- *   Timer P), so a photo still moving direct gets no second upload.
+ *   violation (DESIGN_PRINCIPLES §1, bulk transfers), which lib/reticulum's
+ *   Resource asserts itself (Reticulum-post js/test behaviour.test.js).
+ *   SendTransfers keeps no §1 watch of its own. The propagation fallback
+ *   counts only time without transfer activity (app-links 07bea51 Timer P),
+ *   so a photo still moving direct gets no second upload.
  *
  * Run: node --test attachments_send.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
-import Link from "./lib/rns/link.js";
-import Packet from "./lib/rns/packet.js";
-import { FIELD_FILE_ATTACHMENTS, FIELD_IMAGE, attachmentsFromFields, mimeForName, outgoingImage, setAttachmentFields } from "./lib/rns/lxmf/lxmf.js";
+import { createHash } from "node:crypto";
+import { Medium, addClient, introduce } from "./lxmf-tests/helpers.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { Emitter } from "./lib/reticulum/emitter.js";
+import { decode, encode } from "./lib/reticulum/msgpack.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressHexOf, sha256 } from "./lib/hashes.js";
+import { Field, DELIVERY_LIMIT_BYTES, packMessage, newNotificationTicket } from "./lib/lxmf/index.js";
+import { FIELD_FILE_ATTACHMENTS, FIELD_IMAGE, attachmentsFromFields, mimeForName, outgoingImage, setAttachmentFields } from "./lib/message_fields.js";
 import * as DN from "./lib/display_name.js";
 import { AttachmentStore, attachmentKey, memoryBackend } from "./lib/attachment_store.js";
 import {
     MAX_ATTACHMENTS, NAME_FIELD_MAX, PROPAGATION_UPLOAD_OVERHEAD, attachmentRefusal, estimatePackedSize, formatSize,
 } from "./lib/attachment_limits.js";
 import { SendTransfers, transferProgress, propagationFailure, PROGRESS_START } from "./lib/send_progress.js";
-import { linkPair, settle, within } from "./test_link_pair.mjs";
+import { readPropagationAppData } from "./lib/lxmf/index.js";
 import { app, build, compile, constValue, install, memoryStorage, methodBody } from "./test_app_source.mjs";
 import { withoutLocation } from "./lib/photo_metadata.js";
 import { TAG, exifOf, gpsJpeg, numberOf, readTiff, sentinelsIn } from "./test_photos.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
-const LIMIT = LXMRouter.DELIVERY_LIMIT * 1000;
+const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
+const LIMIT = DELIVERY_LIMIT_BYTES;
 const file = (name, n, fill = 1) => ({ name, bytes: Buffer.alloc(n, fill) });
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+/** Every sender a test made: what settle() waits on. */
+const live = [];
+/**
+ * Waits until what a send set going has settled: no method of a sender's
+ * send path still running (packing and signing run on WebCrypto), and its
+ * storage and its client's sends unchanged for a few turns. A failure bound
+ * only.
+ */
+async function settle() {
+    const probe = () => live.map((s) => `${s.lxmf.sent.length}:${s.storageSize()}`).join("|");
+    let last = probe();
+    for (let i = 0, quiet = 0; quiet < 5; i++) {
+        if (i > 5000) throw new Error("the send path never settled");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        const now = probe();
+        quiet = now === last && !live.some((s) => s.busy()) ? quiet + 1 : 0;
+        last = now;
+    }
+}
 
 // ── limits ──────────────────────────────────────────────────────────────────
 
@@ -75,96 +98,136 @@ test("the limits: LXMF's delivery limit for every DM, the node's per-sync limit 
     assert.equal(formatSize(256_000), "256 KB");
 });
 
-test("the composer's estimate never undercounts the message as _sendPacket packs it", () => {
-    const me = Identity.create(), peer = Identity.create();
+test("the composer's estimate never undercounts the message as _sendPacket packs it", async () => {
+    const me = await Identity.create(), peer = await Identity.create();
     const attachments = [file("a.jpg", 400_000, 3), file("b.png", 300_000, 4)];
     const estimate = estimatePackedSize("caption", attachments);
     for (const name of [null, "x".repeat(64), "😀".repeat(64)]) {
-        const m = new LXMessage();
-        m.sourceHash = Buffer.from(lxmfHash(me), "hex");
-        m.destinationHash = Buffer.from(lxmfHash(peer), "hex");
-        m.title = "";
-        m.content = "caption";
-        m.fields = new Map([[0x0C, "0123456789abcdef"]]);
-        DN.applyToFields(m.fields, name === null ? DN.ABSENT : DN.nameState(name));
-        m.fields.set(FIELD_FILE_ATTACHMENTS, attachments.map((a) => [a.name, a.bytes]));
-        const packed = m.pack(me, false);
+        const fields = new Map([[Field.TICKET, "0123456789abcdef"]]);
+        DN.applyToFields(fields, name === null ? DN.ABSENT : DN.nameState(name));
+        setAttachmentFields(fields, attachments.map((a) => [a.name, a.bytes]));
+        const { packed } = await packMessage({ source: me, destinationHash: fromHex(lxmfHash(peer)), sourceHash: fromHex(lxmfHash(me)),
+            timestamp: Date.now() / 1000, content: "caption", fields });
         assert.ok(estimate >= packed.length, `${estimate} >= ${packed.length} (name ${name?.length ?? "none"})`);
         assert.ok(estimate - packed.length <= NAME_FIELD_MAX + 16, "and close: at most the name's room over");
     }
 });
 
 test("the propagation node's announced limits are read from its announce ([3] per-transfer, [4] per-sync)", () => {
-    const parse = compile("_parsePropagationNodeLimits(appData)", { MsgPack, Buffer, Number, Math })({});
-    const announce = (t, s) => MsgPack.pack([false, 1_790_000_000, true, t, s, [16, 3, 18], new Map()]);
+    const parse = compile("_parsePropagationNodeLimits(appData)", { readPropagationAppData, Math })({});
+    const announce = (t, s) => encode([false, 1_790_000_000, true, t, s, [16, 3, 18], new Map()]);
     assert.deepEqual(parse(announce(256, 10_240)), { perTransferKb: 256, perSyncKb: 10_240 });
-    assert.deepEqual(parse(announce(256.0, 10240.7)), { perTransferKb: 256, perSyncKb: 10_240 }, "int() of each, as pn_announce_data_is_valid");
-    for (const bad of [null, Buffer.alloc(0), MsgPack.pack([false, 1, true, 256]), MsgPack.pack([false, 1, true, "x", 2, [1, 2, 3], {}]),
-        MsgPack.pack([false, 1, true, 256, -1, [1, 2, 3], {}]), Buffer.from([0xc1])]) {
+    assert.deepEqual(parse(announce(256.5, 10240.7)), { perTransferKb: 256, perSyncKb: 10_240 }, "int() of each, as pn_announce_data_is_valid");
+    for (const bad of [null, new Uint8Array(0), encode([false, 1, true, 256]), encode([false, 1, true, "x", 2, [1, 2, 3], new Map()]),
+        encode([false, 1, true, 256, -1, [1, 2, 3], new Map()]), Uint8Array.of(0xc1)]) {
         assert.equal(parse(bad), null);
     }
-    const handler = methodBody("async connect()");
-    assert.match(handler, /const limits = this\._parsePropagationNodeLimits\(event\.announce\.appData\);[\s\S]*?sSet\("propagationLimits", limits\)/);
+    assert.match(methodBody("_onPropagationAnnounce(hash, announce)"), /const limits = this\._parsePropagationNodeLimits\(announce\.appData\);[\s\S]*?sSet\("propagationLimits", limits\)/);
 });
 
 // ── the send path ───────────────────────────────────────────────────────────
 
+/**
+ * lib/lxmf's client as app.js sends with it: every message it is given, how,
+ * and its outgoing message, which the test answers. With `auto`, a direct
+ * send stays unanswered and a propagated one is taken by the node at once.
+ */
+function lxmfStandIn({ auto = true } = {}) {
+    const sent = [];
+    const client = {
+        addressHex: null,
+        send(message, { method }) {
+            const outgoing = new Emitter();
+            outgoing.uploading = false;
+            const entry = { message, method, outgoing };
+            entry.prove = () => outgoing.emit("delivered", "proof");
+            entry.fail = (error = new Error("the delivery link closed")) => outgoing.emit("failed", error);
+            entry.uploaded = () => { outgoing.uploading = true; outgoing.emit("sent"); };
+            entry.uploadFailed = (error) => { outgoing.uploading = true; outgoing.emit("failed", error); };
+            sent.push(entry);
+            if (auto && method === "propagated") queueMicrotask(entry.uploaded);
+            return outgoing;
+        },
+    };
+    return { client, sent };
+}
+
 /** A web client's DM send path over the real stores and attachment store. */
-function sender({ backend = memoryBackend({ persistent: true }), perSyncKb = null, initialized = true, strip = withoutLocation } = {}) {
-    const me = Identity.create();
+async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb = null, initialized = true, strip = withoutLocation, auto = true } = {}) {
+    // The store first: a backend that rejects is handled before anything awaits.
+    const Attachments = new AttachmentStore(backend, { warn() {} });
+    const me = await Identity.create();
     const storage = memoryStorage();
     const MsgStore = build("MsgStore", { sGet: storage.sGet, sSet: storage.sSet, Harness: { recordInbound() {} }, Date });
-    const Attachments = new AttachmentStore(backend, { warn() {} });
     const contacts = new Map();
     const timers = [];
+    const lxmf = lxmfStandIn({ auto });
     const env = {
-        MsgStore, Attachments, attachmentKey, Cryptography, Identity, Buffer, Destination, LXMessage, LXMRouter, Link, Packet,
+        MsgStore, Attachments, attachmentKey, Buffer, sha256, toHex, fromHex, Field, packMessage, newNotificationTicket, DELIVERY_LIMIT_BYTES,
         FIELD_FILE_ATTACHMENTS, FIELD_IMAGE, outgoingImage, setAttachmentFields, mimeForName, formatSize, attachmentRefusal, estimatePackedSize, propagationFailure, console: quiet,
-        withoutLocation: strip,
+        withoutLocation: strip, IdMgr: { id: me },
         applyDisplayName: DN.applyToFields, crypto: globalThis.crypto, Harness: { error() {} },
         ContactStore: { allow() {}, touch() {}, setReachable() {}, propagationDelay: (h) => (contacts.get(h)?.isDistro ? 0 : 5), getAll: () => [...contacts.values()] },
         GroupStore: { getAll: () => [] }, GroupMsgStore: { get: () => [] },
         setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; }, clearTimeout() {},
         sGet: () => null,
+        LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
     };
-    const direct = [];
-    const resources = [];
     const self = {
+        ownHash: lxmfHash(me),
         _initialized: initialized, _onMsg: [], _onSendProgress: [], _onAttachmentState: [],
-        _pendingTickets: new Map(), _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
+        _pendingTickets: new Map(), _pendingTimeouts: new Map(),
         _sendTransfers: new SendTransfers(),
         _cfg: { propagationNodeHash: "b".repeat(32), propagationLimits: perSyncKb === null ? null : { perTransferKb: 256, perSyncKb } },
+        _lxmf: lxmf.client,
         _exchangeIsDown: () => false,
         _decideMessageName: () => DN.ABSENT, _recordNameDelivered() {},
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
         _sendDistroSentCopy: async () => {},
-        _rns: { registerDestination: (identity) => ({ hash: Destination.hash(identity, "lxmf", "delivery"), send: (d) => { direct.push(d); return Buffer.alloc(32, 1); } }) },
-        _sendOverPeerLink: (contactHash, key, packed, representation, messageId) => direct.push({ packed, representation, messageId }),
-        _ensurePropagationLink: async () => ({ status: Link.ACTIVE, sendResource: async (data) => { resources.push(data); } }),
-        _buildPropagationPacked: async (packed) => Buffer.concat([Buffer.alloc(Link.MDU + 1), packed]),
+        _rememberLxmfKey: async () => {},
+        _dmPacketLost() {},
     };
     install(self, env, [
-        "sendMessage(contact, content, attachments = [])", "_dispatchMessage(contact, outMsg)",
-        "_sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+        "sendMessage(contact, content, attachments = [])", "async _dispatchMessage(contact, outMsg)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
         "async _propagateMessage(contact, outMsg)", "_signerFor(srcHash)",
+        "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
         "_propagationFailed(contactHash, msgId, why)",
         "_keepAttachments(store, convHash, record, found, fieldsUnreadable = null)",
         "attachmentRefusal(contact, content, attachments)", "_propagationLimits()",
         "_attachmentFieldNow(record)", "async _attachmentField(record)",
-        "_sendWithProgress(link, data, convHash, msgId, label)",
+        "_followTransfer(outgoing, convHash, msgId, leg)",
         "_dispatchQueued()",
     ]);
-    return { me, MsgStore, Attachments, backend, contacts, timers, direct, resources, self };
+    // The send path's own work, so that settle() waits for it.
+    const work = new Set();
+    for (const name of ["_dispatchMessage", "_sendPacket", "_propagateMessage", "_packDM", "_attachmentField", "_dispatchQueued"]) {
+        const f = self[name];
+        self[name] = function (...args) {
+            const result = f.apply(this, args);
+            if (result && typeof result.then === "function") {
+                work.add(result);
+                const done = () => work.delete(result);
+                result.then(done, done);
+            }
+            return result;
+        };
+    }
+    const direct = () => lxmf.sent.filter((x) => x.method !== "propagated");
+    const copies = () => lxmf.sent.filter((x) => x.method === "propagated");
+    const made = { me, MsgStore, Attachments, backend, contacts, timers, lxmf, direct, copies, self,
+        busy: () => work.size > 0, storageSize: () => [...storage.data.values()].reduce((n, v) => n + v.length, 0) };
+    live.push(made);
+    return made;
 }
 
-const contactOf = (identity, extra = {}) => ({ destHash: lxmfHash(identity), publicKey: identity.getPublicKey().toString("hex"), isDistro: false, ...extra });
-const fieldsOf = (packed) => MsgPack.unpack(packed.subarray(96))[3];
+const contactOf = (identity, extra = {}) => ({ destHash: lxmfHash(identity), publicKey: toHex(identity.publicKey), isDistro: false, ...extra });
+const same = (a, b) => Buffer.from(a).equals(Buffer.from(b));
 
 test("a DM with attachments goes direct as one Resource: the photo as 0x06 [type, bytes], the rest as 0x05 [[name, bytes], ...], at original size", async () => {
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     const photo = file("IMG_0001.jpg", 600_000, 7);
     const doc = file("notes.pdf", 1000, 8);
@@ -175,25 +238,25 @@ test("a DM with attachments goes direct as one Resource: the photo as 0x06 [type
         { name: "IMG_0001.jpg", mime: "image/jpeg", size: 600_000, field: 6 },
         { name: "notes.pdf", mime: "application/pdf", size: 1000, field: 5 },
     ], "each kept with the field it leaves in");
-    const [sent] = s.direct;
-    assert.equal(sent.representation, LXMessage.RESOURCE);
-    const fields = fieldsOf(sent.packed);
+    await settle();
+    const [sent] = s.direct();
+    assert.equal(sent.method, "direct");
+    assert.equal(sent.message.representation, "resource", "one Resource");
+    const fields = sent.message.fields;
     assert.deepEqual([...fields.keys()].filter((k) => k === 5 || k === 6), [5, 6]);
     const field = fields.get(FIELD_FILE_ATTACHMENTS);
     assert.deepEqual(field.map(([n, b]) => [n, Buffer.from(b).length]), [["notes.pdf", 1000]]);
     const image = fields.get(FIELD_IMAGE);
     assert.equal(image[0], "jpg", "MeshChat and Sideband's form: the extension, no image/");
-    assert.ok(Buffer.from(image[1]).equals(photo.bytes), "the bytes as picked: nothing downscaled");
-    await settle();
+    assert.ok(same(image[1], photo.bytes), "the bytes as picked: nothing downscaled");
     assert.equal(s.MsgStore.get(c.destHash)[0].attachments[0].stored, "persisted", "kept for the bubble");
 });
 
 test("an attachment's MIME type is ours, from its name: never the browser's guess or a caller's", async () => {
     // A picked .html is text/html to the browser; as an object URL opened in
     // a tab it would run as this page (review of adee619).
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [
         { name: "page.html", bytes: Buffer.alloc(10), mime: "text/html" },
@@ -205,7 +268,7 @@ test("an attachment's MIME type is ours, from its name: never the browser's gues
     const pending = new Map();
     const app = { state: { activeHash: null }, _pendingAttachments: pending, _renderComposerTray() {}, _composerNotice() {} };
     install(app, {
-        LXMRouter, MAX_ATTACHMENTS, formatSize, ContactStore: { get: () => null }, RnsClient: { attachmentRefusal: () => null },
+        DELIVERY_LIMIT_BYTES, MAX_ATTACHMENTS, formatSize, ContactStore: { get: () => null }, RnsClient: { attachmentRefusal: () => null },
         document: { getElementById: () => null }, withoutLocation,
     }, ["async _addAttachments(chatId, files)"]);
     const picked = { name: "page.html", size: 4, type: "text/html", arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
@@ -213,6 +276,7 @@ test("an attachment's MIME type is ours, from its name: never the browser's gues
     const [entry] = pending.get("d".repeat(32));
     assert.deepEqual(Object.keys(entry).sort(), ["bytes", "name"], "the file's own type is not carried");
     assert.deepEqual([...entry.bytes], [1, 2, 3, 4]);
+    await settle();
 });
 
 test("a picked photo is held as it will leave, without where it was taken; one that cannot be made safe is not held, with why", async () => {
@@ -221,7 +285,7 @@ test("a picked photo is held as it will leave, without where it was taken; one t
         const self = { state: { activeHash: chat }, _pendingAttachments: new Map(), notices: [], _renderComposerTray() {} };
         self._composerNotice = (text) => self.notices.push(text);
         return install(self, {
-            LXMRouter, MAX_ATTACHMENTS, formatSize, ContactStore: { get: () => null }, RnsClient: { attachmentRefusal: () => null },
+            DELIVERY_LIMIT_BYTES, MAX_ATTACHMENTS, formatSize, ContactStore: { get: () => null }, RnsClient: { attachmentRefusal: () => null },
             document: { getElementById: () => null }, withoutLocation: strip,
         }, ["async _addAttachments(chatId, files)"]);
     };
@@ -231,7 +295,7 @@ test("a picked photo is held as it will leave, without where it was taken; one t
     const p = picker(withoutLocation);
     await p._addAttachments(chat, [picked]);
     const [held] = p._pendingAttachments.get(chat);
-    assert.ok(Buffer.from(held.bytes).equals(Buffer.from(withoutLocation(photo))), "held as it will leave: the tray and the limits are of what goes");
+    assert.ok(same(held.bytes, withoutLocation(photo)), "held as it will leave: the tray and the limits are of what goes");
     assert.deepEqual(sentinelsIn(held.bytes), []);
     assert.deepEqual(p.notices, [""]);
 
@@ -244,9 +308,8 @@ test("a picked photo is held as it will leave, without where it was taken; one t
 test("a photo leaves without where it was taken: the packed field, the bubble's copy, a queued send and the propagated copy carry withoutLocation's bytes", async () => {
     // James, 2026-10-05: no photo leaves with GPS location, whatever its
     // format (photo_metadata.test.mjs has the formats).
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     const photo = { name: "IMG_0002.jpg", bytes: gpsJpeg() };
     const doc = file("notes.pdf", 1000, 8);
@@ -255,40 +318,40 @@ test("a photo leaves without where it was taken: the packed field, the bubble's 
     assert.ok(cleaned.length < photo.bytes.length);
 
     const rec = s.self.sendMessage(c, "", [photo, doc]);
-    const [sent] = s.direct;
-    const field = fieldsOf(sent.packed).get(FIELD_FILE_ATTACHMENTS);
-    const left = Buffer.from(fieldsOf(sent.packed).get(FIELD_IMAGE)[1]);
+    await settle();
+    const [sent] = s.direct();
+    const field = sent.message.fields.get(FIELD_FILE_ATTACHMENTS);
+    const left = Buffer.from(sent.message.fields.get(FIELD_IMAGE)[1]);
     assert.ok(left.equals(cleaned), "the photo that leaves is withoutLocation's");
     assert.deepEqual(sentinelsIn(left), [], "no GPS, XMP or IPTC in it");
     assert.equal(numberOf(readTiff(exifOf(left)).ifd0.get(TAG.Orientation), true), 6, "and it is upright, as picked");
-    assert.ok(Buffer.from(field[0][1]).equals(doc.bytes), "a file that is no photo goes as picked");
+    assert.ok(same(field[0][1], doc.bytes), "a file that is no photo goes as picked");
     assert.deepEqual(rec.attachments.map(({ size, sha256 }) => ({ size, sha256 })), [
-        { size: cleaned.length, sha256: Cryptography.fullHash(cleaned).toString("hex") },
-        { size: 1000, sha256: Cryptography.fullHash(doc.bytes).toString("hex") },
+        { size: cleaned.length, sha256: sha(cleaned) },
+        { size: 1000, sha256: sha(doc.bytes) },
     ], "the bubble's record is of the bytes that left");
-    await settle();
-    assert.ok(Buffer.from(await s.Attachments.get(rec.attachments[0].key)).equals(cleaned), "the store holds them");
+    assert.ok(same(await s.Attachments.get(rec.attachments[0].key), cleaned), "the store holds them");
     await s.self._propagateMessage(c, s.MsgStore.get(c.destHash)[0]);
-    assert.ok(s.resources[0].subarray(Link.MDU + 1).equals(sent.packed), "the propagated copy is the same message");
+    assert.ok(same(s.copies()[0].message.packed, sent.message.packed), "the propagated copy is the same message");
 
     // Sent before initialization: queued with the same bytes, sent from them.
-    const q = sender({ initialized: false });
+    const q = await sender({ initialized: false });
     q.contacts.set(c.destHash, c);
     const queued = q.self.sendMessage(c, "", [photo]);
     assert.equal(queued.status, "queued");
     await settle();
-    assert.ok(Buffer.from(await q.Attachments.get(queued.attachments[0].key)).equals(cleaned), "a queued send keeps the cleaned bytes");
+    assert.ok(same(await q.Attachments.get(queued.attachments[0].key), cleaned), "a queued send keeps the cleaned bytes");
 });
 
-test("a photo withoutLocation cannot make safe is refused before anything is stored, with why", () => {
-    const s = sender({ strip: () => null });
-    const peer = Identity.create();
-    const c = contactOf(peer);
+test("a photo withoutLocation cannot make safe is refused before anything is stored, with why", async () => {
+    const s = await sender({ strip: () => null });
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     assert.throws(() => s.self.sendMessage(c, "look", [{ name: "IMG_0003.jpg", bytes: gpsJpeg() }]),
         /^Error: IMG_0003\.jpg: where it was taken could not be removed from it, so it is not sent\.$/);
     assert.deepEqual(s.MsgStore.get(c.destHash), [], "nothing stored");
-    assert.equal(s.direct.length, 0, "nothing sent");
+    await settle();
+    assert.equal(s.lxmf.sent.length, 0, "nothing sent");
 });
 
 test("every attachment passes withoutLocation in RnsClient.sendMessage, before its limits and before anything is kept; a picked file as it is read", () => {
@@ -300,16 +363,13 @@ test("every attachment passes withoutLocation in RnsClient.sendMessage, before i
     for (const keep of ["MsgStore.add(", "this._keepAttachments("]) assert.ok(at < body.indexOf(keep), `before ${keep}`);
     assert.match(app, /^import \{ withoutLocation \} from "\.\/lib\/photo_metadata\.js";$/m);
     // Every outgoing attachment field is built from the store (_attachmentFieldNow,
-    // _attachmentField) and written by setAttachmentFields, and the one place an
-    // outgoing message's attachments are kept is this method's.
+    // _attachmentField) and written by setAttachmentFields in _packDM, and the
+    // one place an outgoing message's attachments are kept is this method's.
     assert.equal((app.match(/_keepAttachments\(MsgStore, contact\.destHash,/g) || []).length, 1);
-    assert.deepEqual(app.match(/setAttachmentFields\(msg\.fields, [^;]*;/g), [
-        "setAttachmentFields(msg.fields, this._attachmentFieldNow(record));",        // _sentHashFor: M packed for its Distro Sync's key 12
-        "setAttachmentFields(msg.fields, field);",                                   // _propagateMessage: field = await this._attachmentField(record)
-        "setAttachmentFields(msg.fields, this._attachmentFieldNow(record));",        // _sendPacket
-    ]);
-    assert.equal(app.match(/fields\.set\(FIELD_(FILE_ATTACHMENTS|IMAGE)\b/g), null, "no send writes either field itself");
-    assert.match(methodBody("async _propagateMessage(contact, outMsg)"), /field = await this\._attachmentField\(record\);/);
+    assert.deepEqual(app.match(/setAttachmentFields\([^;]*;/g), ["setAttachmentFields(fields, attachments);"], "_packDM, the one place");
+    assert.equal((app.match(/attachments: this\._attachmentFieldNow\(record\)/g) || []).length, 2, "_sendPacket and _sentHashFor, from the bytes held now");
+    assert.match(methodBody("async _propagateMessage(contact, outMsg)"), /attachments = await this\._attachmentField\(record\);/);
+    assert.equal(app.match(/fields\.set\(FIELD_(FILE_ATTACHMENTS|IMAGE)\b|fields\.set\(Field\.(FILE_ATTACHMENTS|IMAGE)\b/g), null, "no send writes either field itself");
     // The composer holds a picked file as it will leave (the one place a picked file is read).
     assert.match(methodBody("async _addAttachments(chatId, files)"), /const bytes = withoutLocation\(new Uint8Array\(await file\.arrayBuffer\(\)\)\);\s*if \(!bytes\) \{/);
     assert.equal((app.match(/\.arrayBuffer\(\)/g) || []).length, 1);
@@ -332,7 +392,7 @@ test("a photo leaves as 0x06, which MeshChat and Sideband show inline: the last 
     setAttachmentFields(fields, sent);
     assert.deepEqual([...fields.keys()], [0x0C, 5, 6], "0x05 then 0x06, after what was there");
     assert.deepEqual(fields.get(6), ["webp", bytes(4)]);
-    const back = attachmentsFromFields(MsgPack.unpack(MsgPack.pack(fields)));
+    const back = attachmentsFromFields(decode(encode(fields)));
     assert.deepEqual(back.map((a) => [a.field, Buffer.from(a.bytes)[0]]), [[5, 1], [5, 2], [5, 3], [6, 4]]);
     assert.equal(back[3].mime, "image/webp");
 
@@ -345,106 +405,102 @@ test("a photo leaves as 0x06, which MeshChat and Sideband show inline: the last 
 });
 
 test("its propagated copy is the same message, attachments and hash, even read back from the store", async () => {
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     s.self.sendMessage(c, "photo", [file("a.png", 50_000, 2)]);
     await settle();
     const rec = s.MsgStore.get(c.destHash)[0];
     assert.equal(s.Attachments.peek(rec.attachments[0].key) === null, true, "no longer in memory: the copy reads it back");
     await s.self._propagateMessage(c, rec);
-    assert.equal(s.resources.length, 1, "a Resource on the propagation link");
-    const copy = s.resources[0].subarray(Link.MDU + 1);
-    const direct = s.direct[0].packed;
-    assert.ok(copy.equals(direct), "byte for byte the direct message, so the recipient keeps one");
+    assert.equal(s.copies().length, 1, "handed to lib/lxmf to upload");
+    assert.ok(same(s.copies()[0].message.packed, s.direct()[0].message.packed), "byte for byte the direct message, so the recipient keeps one");
+    assert.equal(s.copies()[0].message.hashHex, s.direct()[0].message.hashHex);
 });
 
 test("to a distro address: propagated only, with its attachments", async () => {
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer, { isDistro: true });
+    const s = await sender();
+    const c = contactOf(await Identity.create(), { isDistro: true });
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("x.png", 2000, 5)]);
-    assert.equal(s.direct.length, 0, "no direct attempt");
-    const fallback = s.timers.find((t) => t.ms === 0);
-    await fallback.f();
     await settle();
-    assert.equal(s.resources.length, 1);
-    const fields = fieldsOf(s.resources[0].subarray(Link.MDU + 1));
+    assert.equal(s.direct().length, 0, "no direct attempt");
+    const fallback = s.timers.find((t) => t.ms === 0);
+    fallback.f();
+    await settle();
+    assert.equal(s.copies().length, 1);
+    const fields = s.copies()[0].message.fields;
     assert.deepEqual([fields.get(6)[0], Buffer.from(fields.get(6)[1]).length, fields.has(5)], ["png", 2000, false]);
     assert.equal(s.MsgStore.get(c.destHash).find((m) => m.id === rec.id).status, "propagated");
 });
 
-test("refused before anything is stored: too many, over LXMF's limit, over the node's per-sync limit", () => {
-    const s = sender({ perSyncKb: 256 });
-    const peer = Identity.create();
-    const c = contactOf(peer);
+test("refused before anything is stored: too many, over LXMF's limit, over the node's per-sync limit", async () => {
+    const s = await sender({ perSyncKb: 256 });
+    const c = contactOf(await Identity.create());
     assert.throws(() => s.self.sendMessage(c, "", Array.from({ length: 6 }, (_, i) => file(`${i}.png`, 10))), /At most 5 attachments/);
     assert.throws(() => s.self.sendMessage(c, "", [file("huge.jpg", 1_000_000)]), /An LXMF message can be at most 1\.00 MB/);
     assert.throws(() => s.self.sendMessage(c, "", [file("big.jpg", 300_000)]), /takes at most 256 KB at a time/);
     assert.deepEqual(s.MsgStore.get(c.destHash), [], "nothing stored, nothing sent: the composer keeps it");
-    assert.equal(s.direct.length, 0);
-    const ok = sender({ perSyncKb: 10_240 });
+    await settle();
+    assert.equal(s.lxmf.sent.length, 0);
+    const ok = await sender({ perSyncKb: 10_240 });
     assert.equal(ok.self.sendMessage(c, "", [file("big.jpg", 900_000)]).status, "sending", "900 KB goes with staging's limits");
+    await settle();
 });
 
-test("_sendPacket's own check of the message as built: over LXMF's limit it is failed, with why, never sent", () => {
-    const s = sender();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+test("_sendPacket's own check of the message as built: over LXMF's limit it is failed, with why, never sent", async () => {
+    const s = await sender();
+    const c = contactOf(await Identity.create());
     const rec = s.MsgStore.add(c.destHash, { dir: "out", content: "", status: "sending" });
     s.self._keepAttachments(s.MsgStore, c.destHash, rec, [{ name: "x.bin", mime: "application/octet-stream", bytes: Buffer.alloc(1_000_000), field: 5 }]);
     let failed = null;
-    assert.throws(() => s.self._sendPacket(c.destHash, c.publicKey, "", rec.id, null, (id) => { failed = id; }), /at most 1\.00 MB/);
+    await assert.rejects(s.self._sendPacket(c.destHash, c.publicKey, "", rec.id, null, (id) => { failed = id; }), /at most 1\.00 MB/);
     assert.equal(failed, rec.id);
     assert.match(s.MsgStore.get(c.destHash)[0].sendError, /at most 1\.00 MB/);
-    assert.equal(s.direct.length, 0);
+    assert.equal(s.lxmf.sent.length, 0);
 });
 
 test("the propagated copy over the node's per-sync limit is not uploaded, and the record says why", async () => {
-    const s = sender({ perSyncKb: 10 });
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender({ perSyncKb: 10 });
+    const c = contactOf(await Identity.create());
     const rec = s.MsgStore.add(c.destHash, { dir: "out", content: "", status: "sending", srcHash: lxmfHash(s.me) });
     s.self._keepAttachments(s.MsgStore, c.destHash, rec, [{ name: "p.png", mime: "image/png", bytes: Buffer.alloc(20_000), field: 5 }]);
     await s.self._propagateMessage(c, s.MsgStore.get(c.destHash)[0]);
-    assert.equal(s.resources.length, 0);
+    assert.equal(s.copies().length, 0);
     assert.match(s.MsgStore.get(c.destHash)[0].sendError, /over the 10 KB the propagation node takes/);
 });
 
 test("a DM queued before initialization (or a reload) is sent with its attachments read back from the store", async () => {
     const backend = memoryBackend({ persistent: true });
-    const before = sender({ backend, initialized: false });
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const before = await sender({ backend, initialized: false });
+    const c = contactOf(await Identity.create());
     before.contacts.set(c.destHash, c);
     const queued = before.self.sendMessage(c, "later", [file("q.png", 30_000, 6)]);
     assert.equal(queued.status, "queued");
     await settle();
     assert.equal(before.Attachments.peek(queued.attachments[0].key) === null, true);
     before.self._initialized = true;
-    before.self._dispatchQueued();
+    await before.self._dispatchQueued();
     await settle();
-    const [sent] = before.direct;
+    const [sent] = before.direct();
     assert.ok(sent, "dispatched");
-    assert.equal(Buffer.from(fieldsOf(sent.packed).get(6)[1]).length, 30_000, "the photo, as 0x06");
+    assert.equal(Buffer.from(sent.message.fields.get(6)[1]).length, 30_000, "the photo, as 0x06");
     // A boolean: node's assert runs out of memory describing 30 KB of bytes.
     assert.equal(before.Attachments.peek(queued.attachments[0].key) === null, true, "and let go after");
 
     // Session-only bytes do not survive the reload: the message fails, saying why.
-    const session = sender({ backend: Promise.reject(new Error("no IndexedDB")), initialized: false });
+    const session = await sender({ backend: Promise.reject(new Error("no IndexedDB")), initialized: false });
     session.contacts.set(c.destHash, c);
     const q2 = session.self.sendMessage(c, "", [file("s.png", 100)]);
     await settle();
     session.Attachments._mem.clear();   // what a reload leaves
     session.self._initialized = true;
-    session.self._dispatchQueued();
+    await session.self._dispatchQueued();
     await settle();
     const after = session.MsgStore.get(c.destHash).find((m) => m.id === q2.id);
     assert.equal(after.status, "failed");
     assert.match(after.sendError, /kept for an earlier session only/);
-    assert.equal(session.direct.length, 0, "never sent without its attachment");
+    assert.equal(session.lxmf.sent.length, 0, "never sent without its attachment");
 });
 
 test("queued messages go oldest first, a text queued after a photo after the photo, each once", async () => {
@@ -452,9 +508,8 @@ test("queued messages go oldest first, a text queued after a photo after the pho
     // waited for its bytes, so a later text was sent, and stamped, before it
     // (review of adee619).
     const backend = memoryBackend({ persistent: true });
-    const s = sender({ backend, initialized: false });
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await sender({ backend, initialized: false });
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     s.self.sendMessage(c, "first", []);
     s.self.sendMessage(c, "", [file("q.png", 30_000, 6)]);
@@ -507,14 +562,22 @@ test("progress is 0.10 + 0.90 x fraction, only ever up, across the message's tra
     assert.equal(t.progressOf("m"), null);
 });
 
-test("a real Resource's progress reaches the message through _sendWithProgress, rising to 1.0", async () => {
-    const { a, b } = linkPair();
-    b.setResourceStrategy(Link.ACCEPT_ALL);
+test("a real Resource's progress reaches the message through _followTransfer, rising to 1.0", async () => {
+    // Two lib/lxmf clients joined in process: a direct message too long for a
+    // link packet goes as a Resource, whose steps are the message's
+    // `progress` events (LXMF_BEHAVIOUR.md §6.2).
+    const medium = new Medium();
+    const a = await addClient(medium, "a");
+    const b = await addClient(medium, "b");
+    await introduce(a, b);
     const self = { _onSendProgress: [], _sendTransfers: new SendTransfers() };
-    install(self, {}, ["_sendWithProgress(link, data, convHash, msgId, label)"]);
+    install(self, {}, ["_followTransfer(outgoing, convHash, msgId, leg)"]);
     const seen = [];
     self._onSendProgress.push((conv, id, p) => seen.push([conv, id, p]));
-    await within(self._sendWithProgress(a, Buffer.alloc(100_000, 1), "c".repeat(32), "msg1", "direct"), 20_000, "the Resource");
+    const outgoing = a.client.send(await a.client.compose({ to: b.client.address, content: "x".repeat(100_000), notify: false }), { method: "direct" });
+    self._followTransfer(outgoing, "c".repeat(32), "msg1", "direct");
+    await medium.advance(30);
+    assert.equal(outgoing.state, "delivered");
     assert.ok(seen.length >= 3, `several reports: ${seen.length}`);
     assert.ok(seen.every(([conv, id]) => conv === "c".repeat(32) && id === "msg1"));
     const values = seen.map(([, , p]) => p);
@@ -568,7 +631,7 @@ function dispatcher() {
         _decideMessageName: () => null, _recordNameDelivered() {},
         sendingIdentity: () => ({ hash: "a".repeat(32), isDistro: false }),
     };
-    install(self, env, ["_dispatchMessage(contact, outMsg)", "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)"]);
+    install(self, env, ["async _dispatchMessage(contact, outMsg)", "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)"]);
     const fire = (t) => { t.fired = true; t.f(); };
     const pending = (ms) => timers.filter((t) => t.ms === ms && !t.fired && !t.cleared);
     return { clock, MsgStore, timers, transfers, self, fire, pending };
@@ -602,15 +665,15 @@ test("a text DM with nothing in flight still fails at the ceiling, as before", (
     assert.equal(d.MsgStore.get(conv)[0].status, "failed");
 });
 
-test("the propagation fallback waits while the direct Resource moves, then goes after 5 s of quiet (Timer P)", () => {
+test("the propagation fallback waits while the direct Resource moves, then goes after 5 s of quiet (Timer P)", async () => {
     const d = dispatcher();
     const peer = { destHash: "d".repeat(32), publicKey: "00", isDistro: false };
     const rec = d.MsgStore.add(peer.destHash, { dir: "out", content: "", status: "sending" });
     let transfer;
-    d.self._sendPacket = (hash, key, content, id) => { transfer = d.transfers.begin(id, "direct"); };
+    d.self._sendPacket = async (hash, key, content, id) => { transfer = d.transfers.begin(id, "direct"); };
     const copies = [];
     d.self._propagateMessage = async (contact, msg) => { copies.push(msg.id); };
-    d.self._dispatchMessage(peer, rec);
+    await d.self._dispatchMessage(peer, rec);
     const [fallback, ceiling] = d.timers;
     assert.deepEqual([fallback.ms, ceiling.ms], [5_000, 30_000], "armed as before: the fallback, then the ceiling");
     d.clock.advance(4_000);
@@ -625,14 +688,14 @@ test("the propagation fallback waits while the direct Resource moves, then goes 
     assert.deepEqual(copies, [rec.id], "5 s without activity: the copy goes");
 });
 
-test("a fallback with nothing moving goes at once, as before", () => {
+test("a fallback with nothing moving goes at once, as before", async () => {
     const d = dispatcher();
     const peer = { destHash: "e".repeat(32), publicKey: "00", isDistro: false };
     const rec = d.MsgStore.add(peer.destHash, { dir: "out", content: "text", status: "sending" });
-    d.self._sendPacket = () => {};
+    d.self._sendPacket = async () => {};
     const copies = [];
     d.self._propagateMessage = async (contact, msg) => { copies.push(msg.id); };
-    d.self._dispatchMessage(peer, rec);
+    await d.self._dispatchMessage(peer, rec);
     d.fire(d.timers[0]);
     assert.deepEqual(copies, [rec.id]);
 });
@@ -663,35 +726,24 @@ test("legs: a message fails when the last open way to deliver it fails, not befo
     assert.deepEqual(ended, [[false, "propagated", error]]);
 });
 
-/** The sender with a propagation link whose Resources the test ends, and a
- *  direct attempt whose failure the test reports. */
-function legged(options = {}) {
-    const s = sender(options);
-    const uploads = [];
-    const link = {
-        status: Link.ACTIVE,
-        sendResource: (data, { onProgress } = {}) => new Promise((resolve, reject) => uploads.push({ data, onProgress, resolve, reject })),
-    };
-    s.self._ensurePropagationLink = async () => link;
-    s.self._propLink = link;
-    const directs = [];
-    s.self._sendOverPeerLink = (contactHash, key, packed, representation, messageId, onProof, onError) =>
-        directs.push({ messageId, prove: () => onProof(messageId), fail: () => onError(messageId) });
+/** The sender whose uploads and direct attempts the test ends (lib/lxmf's outgoing messages, answered by hand). */
+async function legged(options = {}) {
+    const s = await sender({ ...options, auto: false });
     const status = (c, id) => s.MsgStore.get(c.destHash).find((m) => m.id === id);
-    return { ...s, link, uploads, directs, status };
+    return { ...s, uploads: s.copies, directs: s.direct, status };
 }
 
 test("to a distro address, its upload failing fails the message at once, saying why; no ceiling decides it", async () => {
-    const s = legged();
-    const peer = Identity.create();
-    const c = contactOf(peer, { isDistro: true });
+    const s = await legged();
+    const c = contactOf(await Identity.create(), { isDistro: true });
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("x.png", 2000, 5)]);
-    await s.timers.find((t) => t.ms === 0).f();
     await settle();
-    assert.equal(s.uploads.length, 1, "the copy is moving");
+    s.timers.find((t) => t.ms === 0).f();
+    await settle();
+    assert.equal(s.uploads().length, 1, "the copy is moving");
     assert.equal(s.status(c, rec.id).status, "sending");
-    s.uploads[0].reject(new Error("the peer rejected the resource"));
+    s.uploads()[0].uploadFailed(new Error("the peer rejected the resource"));
     await settle();
     const after = s.status(c, rec.id);
     assert.equal(after.status, "failed", "the Resource's failure is the outcome, now");
@@ -700,16 +752,18 @@ test("to a distro address, its upload failing fails the message at once, saying 
 });
 
 test("to a distro address, the ceiling ran out while its upload moved: the upload's failure fails it then, with why", async () => {
-    const s = legged();
-    const peer = Identity.create();
-    const c = contactOf(peer, { isDistro: true });
+    const s = await legged();
+    const c = contactOf(await Identity.create(), { isDistro: true });
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("x.png", 2000, 5)]);
-    await s.timers.find((t) => t.ms === 0).f();
     await settle();
+    s.timers.find((t) => t.ms === 0).f();
+    await settle();
+    // Moving: lib/lxmf reports the upload's steps as progress.
+    s.uploads()[0].outgoing.emit("progress", { sent: 1, total: 4, method: "propagated" });
     s.timers.find((t) => t.ms === 30_000).f();
     assert.equal(s.status(c, rec.id).status, "sending", "moving at 30 s: its transfer decides");
-    s.uploads[0].reject(new Error("the link closed"));
+    s.uploads()[0].uploadFailed(new Error("the link closed"));
     await settle();
     assert.equal(s.status(c, rec.id).status, "failed");
     assert.equal(s.status(c, rec.id).sendError, "the upload to the propagation node failed (the link closed)");
@@ -717,79 +771,79 @@ test("to a distro address, the ceiling ran out while its upload moved: the uploa
 });
 
 test("direct failed, then its copy's upload failed: failed at once; while the copy moves it is still sending", async () => {
-    const s = legged();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await legged();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("p.png", 50_000, 3)]);
-    assert.equal(s.directs.length, 1);
-    s.directs[0].fail();
     await settle();
-    assert.equal(s.uploads.length, 1, "the direct failure started the copy");
+    assert.equal(s.directs().length, 1);
+    s.directs()[0].fail();
+    await settle();
+    assert.equal(s.uploads().length, 1, "the direct failure started the copy");
     assert.equal(s.status(c, rec.id).status, "sending", "the copy can still deliver it");
-    s.uploads[0].reject(new Error("the link closed"));
+    s.uploads()[0].uploadFailed(new Error("the link closed"));
     await settle();
     assert.equal(s.status(c, rec.id).status, "failed");
     assert.match(s.status(c, rec.id).sendError, /the upload to the propagation node failed \(the link closed\)/);
 });
 
 test("the copy's upload failed while the direct attempt was still open: the direct decides, and its failure is the outcome at once", async () => {
-    const s = legged();
-    const peer = Identity.create();
-    const c = contactOf(peer);
+    const s = await legged();
+    const c = contactOf(await Identity.create());
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("p.png", 50_000, 3)]);
-    await s.timers.find((t) => t.ms === 5_000).f();   // the propagation delay, nothing moving
     await settle();
-    s.uploads[0].reject(new Error("the peer rejected the resource"));
+    s.timers.find((t) => t.ms === 5_000).f();   // the propagation delay, nothing moving
+    await settle();
+    s.uploads()[0].uploadFailed(new Error("the peer rejected the resource"));
     await settle();
     assert.equal(s.status(c, rec.id).status, "sending", "the direct attempt is still open");
-    s.directs[0].fail();
+    s.directs()[0].fail();
     await settle();
-    assert.equal(s.uploads.length, 1, "no second copy");
+    assert.equal(s.uploads().length, 1, "no second copy");
     assert.equal(s.status(c, rec.id).status, "failed");
     assert.match(s.status(c, rec.id).sendError, /the peer rejected the resource/, "why, from the copy");
 
     // And a direct proof after the copy failed still delivers it.
-    const t = legged();
+    const t = await legged();
     t.contacts.set(c.destHash, c);
     const ok = t.self.sendMessage(c, "", [file("p.png", 50_000, 3)]);
-    await t.timers.find((x) => x.ms === 5_000).f();
     await settle();
-    t.uploads[0].reject(new Error("the peer rejected the resource"));
+    t.timers.find((x) => x.ms === 5_000).f();
     await settle();
-    t.directs[0].prove();
+    t.uploads()[0].uploadFailed(new Error("the peer rejected the resource"));
+    await settle();
+    t.directs()[0].prove();
     assert.equal(t.status(c, ok.id).status, "proved");
 });
 
 test("a parked copy flushed after a reload: its upload failing fails it at once", async () => {
-    const s = legged();
-    const peer = Identity.create();
-    const c = contactOf(peer, { isDistro: true });
+    const s = await legged();
+    const c = contactOf(await Identity.create(), { isDistro: true });
     s.contacts.set(c.destHash, c);
-    install(s.self, { MsgStore: s.MsgStore, ContactStore: { getAll: () => [c] }, Link, console: quiet }, ["async _flushPropagation()"]);
+    install(s.self, { MsgStore: s.MsgStore, ContactStore: { getAll: () => [c] }, console: quiet }, ["async _flushPropagation()"]);
     const rec = s.MsgStore.add(c.destHash, { dir: "out", content: "", status: "queued", waitFor: "propagation", srcHash: lxmfHash(s.me) });
     s.self._keepAttachments(s.MsgStore, c.destHash, rec, [{ name: "q.png", mime: "image/png", bytes: Buffer.alloc(3000, 1), field: 5 }]);
     await settle();
     const flushed = s.self._flushPropagation();
     await settle();
-    assert.equal(s.uploads.length, 1);
-    s.uploads[0].reject(new Error("the peer rejected the resource"));
+    assert.equal(s.uploads().length, 1);
+    s.uploads()[0].uploadFailed(new Error("the peer rejected the resource"));
     await flushed;
     await settle();
     assert.equal(s.status(c, rec.id).status, "failed");
 });
 
 test("the node's per-sync limit refusing the copy, with no direct attempt open: failed at once, with why", async () => {
-    const s = legged({ perSyncKb: 10_240 });
-    const peer = Identity.create();
-    const c = contactOf(peer, { isDistro: true });
+    const s = await legged({ perSyncKb: 10_240 });
+    const c = contactOf(await Identity.create(), { isDistro: true });
     s.contacts.set(c.destHash, c);
     const rec = s.self.sendMessage(c, "", [file("x.png", 30_000, 5)]);
-    s.self._cfg.propagationLimits = { perTransferKb: 256, perSyncKb: 10 };   // the node announced less meanwhile
-    await s.timers.find((t) => t.ms === 0).f();
     await settle();
-    assert.equal(s.uploads.length, 0, "not uploaded");
+    s.self._cfg.propagationLimits = { perTransferKb: 256, perSyncKb: 10 };   // the node announced less meanwhile
+    s.timers.find((t) => t.ms === 0).f();
+    await settle();
+    assert.equal(s.uploads().length, 0, "not uploaded");
     assert.equal(s.status(c, rec.id).status, "failed");
     assert.match(s.status(c, rec.id).sendError, /over the 10 KB the propagation node takes/);
 });

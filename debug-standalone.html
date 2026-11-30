@@ -41,24 +41,18 @@
 <script type="importmap">
 {
     "imports": {
-        "crypto": "./lib/shims/crypto.js",
-        "buffer": "https://esm.sh/buffer@6.0.3",
-        "@noble/curves/": "https://esm.sh/@noble/curves@1.6.0/",
-        "@noble/hashes/": "https://esm.sh/@noble/hashes@1.7.1/",
-        "msgpackr": "https://esm.sh/msgpackr@1.11.2/index-no-eval",
-        "aes-js": "https://esm.sh/aes-js@3.1.2",
-        "net": "./lib/shims/net.js",
-        "ws": "./lib/shims/ws.js"
+        "buffer": "https://esm.sh/buffer@6.0.3"
     }
 }
 </script>
 <script type="module">
-import { Buffer } from 'buffer';
-globalThis.Buffer = Buffer;
-import { Reticulum, Identity, Destination, PostInterface } from './lib/rns/reticulum.js';
-import LXMRouter from './lib/rns/lxmf/lxmf_router.js';
-import LXMessage from './lib/rns/lxmf/lxmf_message.js';
-import LXMF from './lib/rns/lxmf/lxmf.js';
+// The same stack the app runs, on its own: lib/reticulum's endpoint, lib/post's
+// PostInterface to the PHP node, and lib/lxmf's client. The import map is
+// index.html's (content_security_policy.test.mjs); nothing here needs it.
+import { Endpoint, Identity } from './lib/reticulum/index.js';
+import { fromHex, fromUtf8, toHex } from './lib/reticulum/bytes.js';
+import { PostInterface } from './lib/post/post_interface.js';
+import { LxmfClient } from './lib/lxmf/index.js';
 
 var $el = document.getElementById('log');
 function log(msg, cls) {
@@ -68,8 +62,8 @@ function log(msg, cls) {
   $el.scrollTop = $el.scrollHeight;
 }
 
-// A line set as text, never parsed as HTML: for what the exchange reports,
-// whose stop reason can be the PHP node's own message.
+// A line set as text, never parsed as HTML: for what the exchange, the
+// library or a peer reports, which can carry someone else's words.
 function logText(msg, cls) {
   var ts = document.createElement('span');
   ts.className = 'ts';
@@ -81,64 +75,51 @@ function logText(msg, cls) {
   $el.scrollTop = $el.scrollHeight;
 }
 
-var rns = null;
+// The library's own log lines, at info and above.
+function libraryLog(level, message, details) {
+  if (level === 'debug') return;
+  var extra = details && Object.keys(details).length ? ' ' + JSON.stringify(details) : '';
+  logText('[' + level + '] ' + message + extra, level === 'error' ? 'err' : level === 'warn' ? 'warn' : 'info');
+}
+
+var endpoint = null;
+var iface = null;
 var ident = null;
 var identHash = null;
-var lxmfRouter = null;
-var ownLxmfDest = null;
+var lxmf = null;
 var announceTimer = null;
-var contacts = {};  // destHash → { publicKey, identityHash, displayName, lastSeen }
+var contacts = {};  // destHash → { publicKey, displayName, lastSeen }
 
 async function init(exchangeUrl) {
   log('Creating identity...');
-  ident = Identity.create();
-  identHash = ident.hash.toString('hex');
+  ident = await Identity.create();
+  identHash = ident.hashHex;
   log('Identity: <b>' + identHash + '</b>');
 
   log('Exchange: ' + exchangeUrl);
-  rns = new Reticulum();
+  endpoint = new Endpoint({ log: libraryLog });
 
-  rns.on('packet', function(pkt) {
-    var pt = pkt.packet_type || '?';
-    var dh = (pkt.destination_hash_hex || pkt.destinationHash || '?').slice(0,12);
-    if (pt !== 1) log('📦 RX PACKET type=' + pt + ' dest=' + dh, 'rx');
-  });
-
-  // The third argument stays the hash, a string: a lib older than Stage 1
-  // sends it to the PHP node. The identity, which signs the registration
-  // and decrypts its session token (REGISTRATION-STAGE1.md §4, §5), goes in
-  // the options; given only the hash, the interface stops at a PHP node
-  // with Stage 1 ("out of date").
-  var iface = new PostInterface('debug', exchangeUrl, identHash, 1, { identity: ident });
-  // addInterface() connects it; a second connect() would clear the
-  // registration in flight. The interface id arrives with the registration.
-  iface.on('registered', function() { log('Interface: ' + iface._interfaceId); });
+  // The identity signs the registration and decrypts its session token; it
+  // is the one whose destinations this page announces.
+  iface = new PostInterface({ url: exchangeUrl, identity: ident, name: 'debug', log: libraryLog });
+  iface.on('registered', function() { log('Interface: ' + iface.interfaceId); });
   iface.on('up', function() { log('Exchange up', 'ok'); });
   iface.on('down', function(reason) { logText('Exchange down: ' + reason, 'err'); });
   iface.on('stopped', function(reason) { logText('Exchange stopped: ' + reason, 'err'); });
-  rns.addInterface(iface);
+  iface.on('lost', function(lost) { logText('Exchange lost ' + lost.hashes.length + ' packet(s): ' + (lost.reason || ''), 'warn'); });
+  endpoint.attach(iface);
 
-  // Set up LXMF router for receiving messages
-  lxmfRouter = new LXMRouter(rns, ident);
-  ownLxmfDest = lxmfRouter.destination;
-  log('LXMF dest: ' + ownLxmfDest.hash.toString('hex'));
+  // The LXMF client: the user's lxmf.delivery, receiving and sending.
+  lxmf = new LxmfClient({ endpoint: endpoint, identity: ident, displayName: 'Debug-' + identHash.slice(0, 8) });
+  await lxmf.start();
+  log('LXMF dest: ' + lxmf.addressHex);
 
-  lxmfRouter.on('message', function(msg) {
-    var src = msg.sourceHash ? msg.sourceHash.toString('hex') : '?';
-    var content = msg.content ? msg.content.toString() : '';
-    var title = msg.title ? msg.title.toString() : '';
-
-    // Dedup: skip messages we've already seen (PHP re-delivers unacked batches)
-    var msgHash = msg.hash ? msg.hash.toString('hex') : (src + '|' + content);
-    if (Debug._seenMsgs.has(msgHash)) return;
-    Debug._seenMsgs.add(msgHash);
-    // Keep the set bounded
-    if (Debug._seenMsgs.size > 500) {
-      var it = Debug._seenMsgs.values();
-      for (var i = 0; i < 100; i++) Debug._seenMsgs.delete(it.next().value);
-    }
-
-    log('📥 <b>RX LXMF</b> from ' + src.slice(0,12) + '  title="' + title.slice(0,40) + '"  content="' + content.slice(0,80) + '"', 'ok');
+  lxmf.on('message', function(ev) {
+    var msg = ev.message;
+    var src = msg.sourceHashHex;
+    var content = fromUtf8(msg.content);
+    var title = fromUtf8(msg.title);
+    logText('📥 RX LXMF (' + ev.method + ', ' + ev.validity + ') from ' + src.slice(0,12) + '  title="' + title.slice(0,40) + '"  content="' + content.slice(0,80) + '"', 'ok');
     // Auto-reply for testing
     if (content.indexOf('AUTO-REPLY') === -1 && content.indexOf('DEBUG') === 0) {
       setTimeout(function() {
@@ -147,81 +128,51 @@ async function init(exchangeUrl) {
     }
   });
 
-  // Track announces to build contact list
-  // Dedup: skip announces for the same destHash within 5 seconds (PHP echoes
-  // announces back to all PostInterface clients, including the sender).
-  var _announceSeen = {};
-  rns.on('announce', function(ev) {
-    try {
-      var ann = ev.announce || ev;
-      var destHash = ann.destinationHash ? ann.destinationHash.toString('hex') : '?';
-      // Public key is on the identity object, not the announce directly
-      var pubKey = null;
-      if (ann.identity && ann.identity.publicKey) {
-        pubKey = ann.identity.publicKey.toString('hex');
-      } else if (ann.identity && ann.identity.getPublicKey) {
-        pubKey = ann.identity.getPublicKey().toString('hex');
-      }
-      var appData = ann.appData || null;
-      var hops = ev.hops || '?';
-
-      // Skip our own announces echoed back by PHP
-      var own = ownLxmfDest ? ownLxmfDest.hash.toString('hex') : '';
-      if (destHash === own || destHash === identHash) return;
-
-      // Dedup: skip if we saw this destHash in the last 5 seconds
-      var now = Date.now();
-      if (_announceSeen[destHash] && (now - _announceSeen[destHash]) < 5000) return;
-      _announceSeen[destHash] = now;
-
-      if (destHash !== '?' && pubKey) {
-        var isNew = !contacts[destHash];
-        var name = '';
-        try { name = LXMF.displayNameFromAppData(appData) || ''; } catch(e) {}
-        contacts[destHash] = { publicKey: pubKey, displayName: name, lastSeen: now };
-        if (isNew) {
-          log('📢 ANNOUNCE dest=' + destHash.slice(0,12) + ' pk=' + (pubKey||'none').slice(0,12) + ' hops=' + hops, 'rx');
-          log('  ✅ Added contact: ' + destHash.slice(0,12) + ' name=' + name, 'ok');
-          updateContacts();
-        }
-      }
-    } catch(e) {
-      log('Announce error: ' + e.message, 'err');
+  // Every lxmf.delivery address announced builds the contact list; the key
+  // is what the announce taught the endpoint.
+  lxmf.on('peer', function(peer) {
+    var known = endpoint.known(peer.hash);
+    if (!known) return;
+    var isNew = !contacts[peer.hashHex];
+    contacts[peer.hashHex] = { publicKey: toHex(known.identity.publicKey), displayName: peer.displayName || '', lastSeen: Date.now() };
+    if (isNew) {
+      logText('📢 ANNOUNCE dest=' + peer.hashHex.slice(0,12) + ' pk=' + contacts[peer.hashHex].publicKey.slice(0,12) + ' hops=' + (known.hops ?? '?'), 'rx');
+      logText('  ✅ Added contact: ' + peer.hashHex.slice(0,12) + ' name=' + (peer.displayName || ''), 'ok');
+      updateContacts();
     }
   });
 
+  // The client announces each time the exchange registers; the console's
+  // timer repeats it every 15 s.
+  lxmf.announceWith(iface);
+  iface.start();
   log('✅ <b>READY</b>', 'ok');
-  updateStatus(exchangeUrl);
+  updateStatus();
 }
 
-function updateStatus(url) {
-  document.getElementById('status').innerHTML =
-    'Hash: <b>' + (identHash || '?') + '</b>'
-    + ' &nbsp;|&nbsp; LXMF: <b>' + (ownLxmfDest ? ownLxmfDest.hash.toString('hex') : '?') + '</b>'
-    + ' &nbsp;|&nbsp; Contacts: <b>' + Object.keys(contacts).length + '</b>';
+function updateStatus() {
+  var el = document.getElementById('status');
+  el.textContent = 'Hash: ' + (identHash || '?') + '  |  LXMF: ' + (lxmf && lxmf.addressHex ? lxmf.addressHex : '?')
+    + '  |  Contacts: ' + Object.keys(contacts).length;
 }
 
 function updateContacts() {
   var el = document.getElementById('contacts');
   var keys = Object.keys(contacts);
-  if (keys.length === 0) { el.innerHTML = 'No contacts yet — waiting for announces'; return; }
-  var html = 'Contacts: ';
-  for (var i = 0; i < keys.length; i++) {
-    var c = contacts[keys[i]];
-    html += '<b>' + keys[i] + '</b>(' + (c.displayName || '?') + ') ';
-  }
-  el.innerHTML = html;
+  if (keys.length === 0) { el.textContent = 'No contacts yet — waiting for announces'; return; }
+  el.textContent = 'Contacts: ' + keys.map(function(k) { return k + '(' + (contacts[k].displayName || '?') + ')'; }).join(' ');
 }
 
 async function doAnnounce() {
-  if (!lxmfRouter) return log('Not ready', 'err');
+  if (!lxmf) return log('Not ready', 'err');
+  if (!iface.isUp) return log('📢 Not announcing: the exchange is not up', 'warn');
   log('📢 Announcing...', 'tx');
-  lxmfRouter.announce('Debug-' + identHash.slice(0,8));
+  try { await lxmf.announce(); } catch (e) { logText('Announce error: ' + e.message, 'err'); }
   updateStatus();
 }
 
 async function sendMsg(targetHex, content) {
-  if (!rns || !lxmfRouter) return log('Not ready', 'err');
+  if (!lxmf) return log('Not ready', 'err');
   if (!targetHex) {
     targetHex = prompt('Target LXMF destination hash (hex):', '');
     if (!targetHex || targetHex.length < 16) return;
@@ -230,31 +181,22 @@ async function sendMsg(targetHex, content) {
     content = prompt('Message content:', 'DEBUG ' + new Date().toISOString());
     if (!content) return;
   }
-
-  var contact = contacts[targetHex];
-  if (!contact || !contact.publicKey) {
+  targetHex = targetHex.toLowerCase();
+  if (!endpoint.known(fromHex(targetHex))) {
     log('No public key for ' + targetHex.slice(0,12) + ' — waiting for announce', 'warn');
     return;
   }
 
-  log('✉ Sending to ' + targetHex.slice(0,12) + ': "' + content.slice(0,60) + '"', 'tx');
+  logText('✉ Sending to ' + targetHex.slice(0,12) + ': "' + content.slice(0,60) + '"', 'tx');
   try {
-    var peerId = Identity.fromPublicKey(Buffer.from(contact.publicKey, 'hex'));
-    var dest = rns.registerDestination(peerId, Destination.OUT, Destination.SINGLE, 'lxmf', 'delivery');
-    log('  dest=' + dest.hash.toString('hex').slice(0,12) + ' peer=' + peerId.hash.toString('hex').slice(0,12), 'tx');
-
-    var msg = new LXMessage();
-    msg.sourceHash = ownLxmfDest.hash;
-    msg.destinationHash = dest.hash;
-    msg.title = '';
-    msg.content = content;
-    msg.fields = new Map();
-    var packed = msg.pack(ident, true);
-    log('  packed ' + packed.length + 'B', 'tx');
-    dest.send(packed);
-    log('✅ Sent!', 'ok');
+    var message = await lxmf.compose({ to: fromHex(targetHex), content: content });
+    log('  packed ' + message.packed.length + 'B, hash ' + message.hashHex.slice(0,12), 'tx');
+    var outgoing = lxmf.send(message);
+    outgoing.on('sent', function() { log('  sent to the propagation node', 'tx'); });
+    outgoing.on('delivered', function(how) { log('✅ Delivered (' + how + ')', 'ok'); });
+    outgoing.on('failed', function(e) { logText('Send failed: ' + (e && e.message ? e.message : e), 'err'); });
   } catch(e) {
-    log('Send error: ' + e.message, 'err');
+    logText('Send error: ' + e.message, 'err');
     console.error(e);
   }
 }
@@ -266,26 +208,23 @@ function sendToFirst() {
 }
 
 async function pingExchange() {
-  if (!rns) return log('Not ready', 'err');
+  if (!iface) return log('Not ready', 'err');
   log('🔄 Exchange...', 'tx');
-  for (var i = 0; i < rns.interfaces.length; i++) {
-    var iface = rns.interfaces[i];
-    if (typeof iface.processIncoming === 'function') {
-      try { await iface.processIncoming(); } catch(e) {}
-    }
-  }
+  iface.check('debug console');
   updateStatus();
 }
 
 function dumpState() {
-  if (!rns) return log('Not ready', 'err');
+  if (!endpoint) return log('Not ready', 'err');
   log('═══ STATE ═══');
   log('Identity: ' + identHash);
-  log('LXMF dest: ' + (ownLxmfDest ? ownLxmfDest.hash.toString('hex').slice(0,12) : '?'));
+  log('LXMF dest: ' + (lxmf && lxmf.addressHex ? lxmf.addressHex.slice(0,12) : '?'));
+  log('Exchange: registered=' + iface.isRegistered + ' up=' + iface.isUp + ' interface=' + (iface.interfaceId || '?'));
+  logText('Links: ' + endpoint.links().map(function(l) { return l.idHex.slice(0,12) + ' ' + l.state; }).join(', '));
   log('Contacts (' + Object.keys(contacts).length + '):');
   Object.keys(contacts).forEach(function(k) {
     var c = contacts[k];
-    log('  ' + k.slice(0,12) + ' pk=' + (c.publicKey||'?').slice(0,12) + ' name=' + (c.displayName||'?'));
+    logText('  ' + k.slice(0,12) + ' pk=' + (c.publicKey||'?').slice(0,12) + ' name=' + (c.displayName||'?'));
   });
   log('═════════════');
 }
@@ -307,9 +246,8 @@ var exchangeUrl = pageUrl.hostname === 'retichat.com' ? 'https://retichat.com/re
 
 init(exchangeUrl).then(function() {
   announceTimer = setInterval(doAnnounce, 15000);
-  setTimeout(doAnnounce, 2000);
 }).catch(function(e) {
-  log('INIT FAILED: ' + e.message, 'err');
+  logText('INIT FAILED: ' + e.message, 'err');
   console.error(e);
 });
 
@@ -317,10 +255,10 @@ window.Debug = {
   announce: doAnnounce, sendMsg: sendMsg, sendToFirst: sendToFirst,
   pingExchange: pingExchange, dumpState: dumpState, clearLog: clearLog,
   setAnnounceInterval: setAnnounceInterval,
-  get ident() { return ident; }, get rns() { return rns; },
+  get ident() { return ident; }, get endpoint() { return endpoint; }, get iface() { return iface; },
+  get lxmf() { return lxmf; },
   get identHash() { return identHash; }, get contacts() { return contacts; },
-  get ownLxmfDest() { return ownLxmfDest ? ownLxmfDest.hash.toString('hex') : null; },
-  _seenMsgs: new Set(),
+  get ownLxmfDest() { return lxmf ? lxmf.addressHex : null; },
 };
 </script>
 </body>

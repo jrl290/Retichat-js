@@ -212,10 +212,10 @@ test("the Backup RFed node field: empty is none; a node's identity hash otherwis
     assert.equal(nodeHash(42), null);
 });
 
-test("lib/rfed_backup.js touches neither the network nor lib/rns, and nothing at load", async () => {
+test("lib/rfed_backup.js touches neither the network nor the network libraries, and nothing at load", async () => {
     const { readFile } = await import("node:fs/promises");
     const source = await readFile(new URL("./lib/rfed_backup.js", import.meta.url), "utf8");
     const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    assert.doesNotMatch(code, /^import /m, "it imports nothing: no lib/rns call at load, in a browser or under Node (stage 6's boot fault)");
+    assert.doesNotMatch(code, /^import /m, "it imports nothing: no network library call at load, in a browser or under Node (stage 6's boot fault)");
     assert.doesNotMatch(code, /\b(?:localStorage|fetch|setTimeout|setInterval|Buffer)\b/, "no storage, network, clock or Buffer of its own: they are given");
 });

@@ -20,7 +20,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { isImageAttachment } from "./lib/rns/lxmf/lxmf.js";
+import { isImageAttachment } from "./lib/message_fields.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { AttachmentStore, memoryBackend } from "./lib/attachment_store.js";
 import { ObjectUrls, blobType, INLINE_TYPES } from "./lib/object_urls.js";

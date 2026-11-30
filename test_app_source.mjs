@@ -7,12 +7,18 @@
  */
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { Buffer } from "node:buffer";
 import { addInOrder } from "./lib/message_order.js";
-import Cryptography from "./lib/rns/cryptography.js";
 import { statusChangeVerdict, packedMessage, packedHeld } from "./lib/group_status.js";
 import { GROUP_ENTRIES_IN_RETICHAT_FIELD } from "./lib/retichat_field.js";
 import { groupSyncFields, groupSyncDisposition, inviteMembers } from "./lib/group_sync.js";
 import { groupSyncEntryId } from "./lib/distro_outbox.js";
+import { receivedRecord } from "./lib/retichat_message.js";
+import { distroTransferKeyFromFields } from "./lib/message_fields.js";
+import { sentTimeMs } from "./lib/day_markers.js";
+import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { readMessage, PayloadRefused, validityOf, Validity } from "./lib/lxmf/index.js";
+import { addressHexOf, sha256 } from "./lib/hashes.js";
 
 export const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -98,16 +104,25 @@ export function constValue(name, env = {}) {
     return new Function(...names, `return (${app.slice(from, end)});`)(...names.map((n) => env[n]));
 }
 
-/** The body of connect()'s router message handler, compiled over `env`. */
+/**
+ * What connect() does with each `message` event of lib/lxmf's client: the
+ * app's record of it (_recordOf, lib/retichat_message.js receivedRecord),
+ * then _takeLxmfMessage(record), both compiled over `env` (which gives
+ * ContactStore, MsgStore, RnsClient, console, …; receivedRecord,
+ * distroTransferKeyFromFields, sentTimeMs and Buffer are bound unless `env`
+ * names them). Call the result with `self`; the handler takes the event
+ * (`{ message, validity, method, transientId }`, `message` a lib/lxmf
+ * Message) and resolves to the record once the message is taken.
+ */
 export function messageHandler(env) {
-    const marker = `this._lxmfRouter.on("message", (lxmfMsg) => {`;
-    const start = app.indexOf(marker);
-    assert.notEqual(start, -1);
-    const [open, close] = braceMatch(start + marker.length - 1, "message handler");
-    const body = app.slice(open + 1, close).replaceAll("this.", "self.");
-    const names = Object.keys(env);
-    const f = new Function(...names, "self", "lxmfMsg", body);
-    return (self) => (lxmfMsg) => f(...names.map((n) => env[n]), self, lxmfMsg);
+    env = { receivedRecord, distroTransferKeyFromFields, sentTimeMs, Buffer, ...env };
+    const recordOf = compile("_recordOf(event)", env);
+    const take = compile("_takeLxmfMessage(lxmfMsg)", env);
+    return (self) => async (event) => {
+        const record = await recordOf(self)(event);
+        take(self)(record);
+        return record;
+    };
 }
 
 /**
@@ -144,31 +159,6 @@ export function memoryStorage() {
     };
 }
 
-/** A PropagatedHeld of its own, on storage of its own (`storage`, or a
- *  fresh memoryStorage), as the page builds it at load. */
-export function propagatedHeld(storage = memoryStorage()) {
-    const held = build("PropagatedHeld", { sGet: storage.sGet, sSet: storage.sSet });
-    held.init();
-    return held;
-}
-
-/**
- * The shipped propagated-message path on `self`, over `env`:
- * _fetchPropagatedMessages (/get), _onPropagatedPush (a live push on
- * rfed.link) and the _ingestPropagatedBlob both hand each message to. `env`
- * gives what they read from the page (IdMgr, LXMessage, Link, Buffer,
- * MsgPack, console, …); PropagatedHeld is a fresh one unless `env` names
- * one, and Cryptography the real one. Returns `self`.
- */
-export function installPropagated(self, env) {
-    env = { Cryptography, PropagatedHeld: propagatedHeld(), ...env };
-    return install(self, env, [
-        "async _fetchPropagatedMessages()",
-        "_ingestPropagatedBlob(lxmfData, label)",
-        "_onPropagatedPush(lxmfData)",
-    ]);
-}
-
 /**
  * The methods an accept or a leave goes through once the group handler has
  * taken it (RFed-spec Group.md, "Member statuses and keys"): the decision by
@@ -179,11 +169,88 @@ export function installPropagated(self, env) {
 export const GROUP_STATUS_METHODS = [
     "_applyGroupStatusChange(groupId, src, action, event = null, packed = null)",
     "_takeGroupStatusChange(lxmfMsg, groupId, src, action, event = null)",
-    "_takeGroupStatuses(group, statuses)",
-    "_takeGroupStatusElement(groupId, element, mine)",
+    "async _takeGroupStatuses(group, statuses)",
+    "async _takeGroupStatusElement(groupId, element, mine)",
     "_holdGroupStatusChange(lxmfMsg, groupId, src, action)",
     "_decideHeldGroupChanges()",
+    "async _decideHeldGroupChangesNow()",
 ];
+
+/** The body of the method with this exact signature, its brace looked for
+ *  after the whole signature (methodBody looks a few characters into it, so
+ *  a default `= {}` in the signature would read as the body). */
+function wholeMethodBody(signature) {
+    const start = app.indexOf(`\n    ${signature} {`);
+    assert.notEqual(start, -1, `${signature} is missing from app.js`);
+    const [open, close] = braceMatch(start + `\n    ${signature}`.length, signature);
+    return app.slice(open + 1, close);
+}
+
+/** compile, for a method whose parameter defaults read `this.` too
+ *  (`identity = this._knownIdentity(…)`): they read `self.`; and whose
+ *  signature may hold a brace (`{ fresh = true } = {}`). */
+export function compileMethod(signature, env) {
+    const body = wholeMethodBody(signature).replaceAll("this.", "self.");
+    const list = params(signature).join(", ").replaceAll("this.", "self.");
+    const names = Object.keys(env);
+    const f = new Function(...names, "self", ...(list ? [list] : []),
+        signature.startsWith("async ") ? `return (async () => {${body}})();` : body);
+    return (self) => (...args) => f(...names.map((n) => env[n]), self, ...args);
+}
+
+/** install, by compileMethod. */
+export function installMethods(self, env, signatures) {
+    for (const signature of signatures) self[methodName(signature)] = compileMethod(signature, env)(self);
+    return self;
+}
+
+/**
+ * The app's record of a received message and its signature checks, on
+ * RnsClient: _recordOf (lib/retichat_message.js receivedRecord), the record
+ * of a message read off lib/lxmf's paths (a Distro blob, a `status`'s
+ * element), the identity lib/lxmf holds for a source (`self._endpoint`'s
+ * known keys), the check of a held accept or leave, and how a contact's key
+ * reaches the endpoint (_rememberLxmfKey). Install with installMethods over
+ * recordEnv().
+ */
+export const RECORD_METHODS = [
+    "_recordOf(event)",
+    "async _recordOfRead(message, method)",
+    "_knownIdentity(sourceHex)",
+    "async _checkSigned(dest, src, signature, payload, identity = this._knownIdentity(toHex(src)))",
+    "async _rememberLxmfKey(publicKey, endpoint = this._endpoint)",
+];
+
+/**
+ * Every name app.js imports, bound to what its module exports, as the page
+ * has them (`import { a as b }` binds b, `import * as X` the module, a
+ * default import its default): an environment that follows app.js's
+ * imports, for code compiled over many of them. Asynchronous (it imports
+ * the modules); a test spreads it under its own stubs.
+ */
+export async function appImports() {
+    const head = app.slice(0, app.search(/\n(?:const|let|var|function|class) /));
+    const names = {};
+    for (const [, clause, spec] of head.matchAll(/^import\s+([\s\S]*?)\s+from\s+["']([^"']+)["'];/gm)) {
+        const mod = await import(spec === "buffer" ? "node:buffer" : new URL(spec, new URL("./app.js", import.meta.url)).href);
+        const star = clause.trim().match(/^\*\s+as\s+([\w$]+)$/);
+        if (star) { names[star[1]] = mod; continue; }
+        const named = clause.match(/\{([\s\S]*)\}/);
+        const byDefault = clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, "").trim();
+        if (byDefault) names[byDefault] = mod.default;
+        for (const part of named ? named[1].split(",").map((p) => p.trim()).filter(Boolean) : []) {
+            const [from, as = from] = part.split(/\s+as\s+/).map((p) => p.trim());
+            names[as] = mod[from];
+        }
+    }
+    return names;
+}
+
+/** What RECORD_METHODS import from lib/; `PeerRatchets` is the page's
+ *  (none kept unless given). */
+export function recordEnv({ PeerRatchets = { load: () => null } } = {}) {
+    return { receivedRecord, validityOf, Validity, toHex, fromHex, concat, sha256, addressHexOf, PeerRatchets, console };
+}
 
 /**
  * Who the user is in a group, and as whom it sends there
@@ -214,7 +281,7 @@ export const GROUP_DISTRO_METHODS = [
     "_holdGroupArrival(lxmfMsg, groupInfo, srcHash, group, arrival)",
     "_replayHeldGroupArrivals(groupId)",
     "_forgetHeldGroupArrivals(groupId, why)",
-    "_handleDistroGroupMessage(data, destHash, decrypted, srcHex, entries)",
+    "_handleDistroGroupMessage(data, record, srcHex, entries)",
 ];
 
 /**
@@ -237,9 +304,10 @@ export const GROUP_SYNC_METHODS = [
     "_onDistroChangedForGroups()",
 ];
 
-/** What GROUP_SYNC_METHODS import from lib/. */
+/** What GROUP_SYNC_METHODS import from lib/, and REACTION_CONTENT_MAX,
+ *  the app's own bound on a synced reaction. */
 export function groupSyncEnv() {
-    return { groupSyncFields, groupSyncDisposition, inviteMembers, groupSyncEntryId };
+    return { groupSyncFields, groupSyncDisposition, inviteMembers, groupSyncEntryId, REACTION_CONTENT_MAX: constValue("REACTION_CONTENT_MAX") };
 }
 
 /** What GROUP_SELF_METHODS read from the page: the distro this device holds
@@ -255,15 +323,16 @@ export function groupSelfEnv({ DistroManager = { has: false, identity: null, lxm
  *  sendingIdentity, say). `own` is the device's lxmf.delivery hash, `me` its
  *  identity. Returns `self`. */
 export function installGroupSelf(self, { GroupStore, own, me = null, DistroManager, KnownSiblingsStore } = {}) {
-    const IdMgr = { has: true, id: me, pubKey: me ? me.getPublicKey().toString("hex") : null };
+    const IdMgr = { has: true, id: me, pubKey: me ? toHex(me.publicKey) : null };
     const env = { ...groupSelfEnv({ DistroManager, KnownSiblingsStore, IdMgr, own }), GroupStore };
     return install(self, env, GROUP_SELF_METHODS.filter((signature) => !(methodName(signature) in self)));
 }
 
 /** What GROUP_STATUS_METHODS read from the page beside the stores: the
- *  verdict and packing helpers, and the switch (GROUP_ENTRIES_IN_RETICHAT_FIELD,
- *  false until around 2026-10-26; `overrides` {GROUP_ENTRIES_IN_RETICHAT_FIELD:
- *  true} is the page after it). */
+ *  verdict and packing helpers, lib/lxmf's reader of a `status`'s elements,
+ *  and the switch (GROUP_ENTRIES_IN_RETICHAT_FIELD, false until around
+ *  2026-10-26; `overrides` {GROUP_ENTRIES_IN_RETICHAT_FIELD: true} is the
+ *  page after it). */
 export function groupStatusEnv(overrides = {}) {
-    return { statusChangeVerdict, packedMessage, packedHeld, GROUP_ENTRIES_IN_RETICHAT_FIELD, ...overrides };
+    return { statusChangeVerdict, packedMessage, packedHeld, readMessage, PayloadRefused, GROUP_ENTRIES_IN_RETICHAT_FIELD, ...overrides };
 }

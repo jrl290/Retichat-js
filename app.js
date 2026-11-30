@@ -67,7 +67,7 @@ import * as Rfed from "./lib/rfed.js";
 import { BackupState, NodesHeard, OneRunAtATime, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
-import { groupSyncFields, groupSyncDisposition, inviteMembers, readGroupSync, groupEntriesOfPayload } from "./lib/group_sync.js";
+import { groupSyncFields, groupSyncDisposition, inviteMembers, readGroupSync, groupEntriesOf, groupEntriesOfPayload } from "./lib/group_sync.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import { HeldGroupArrivals, FilteredInvites, DistroLeftGroups, KnownSiblings } from "./lib/group_distro.js";
 import { MAX_ATTACHMENTS, attachmentRefusal, estimatePackedSize, formatSize } from "./lib/attachment_limits.js";
@@ -1525,10 +1525,11 @@ DistroSeen.init();
 //  ratchet in memory. Stock RNS also writes every one to disk; here that
 //  would be one entry per announcer heard, in the
 //  localStorage the messages share, whose writes sSet drops silently once it
-//  is full. So only these are kept: a destination this page encrypted to
-//  with its ratchet, a peer ContactStore has a row for (listed or hidden;
-//  a row made after the announce keeps the ratchet then, rowAdded), and one
-//  kept already. One key, {destination hash (hex): [ratchet (hex),
+//  is full. So only these are kept: a peer ContactStore has a row for
+//  (listed or hidden; a row made after the announce keeps the ratchet then,
+//  rowAdded), and one kept already. (Until the switch a destination this
+//  page encrypted to with its ratchet was kept too; lib/lxmf encrypts on
+//  its own, and nearly every destination the page sends to has a row.) One key, {destination hash (hex): [ratchet (hex),
 //  received (s)]}, written only when it changes; an entry received more
 //  than 30 days ago (EXPIRY_S, the age at which a ratchet stops counting)
 //  is dropped when the page loads. Which ones are kept is this page's own
@@ -1582,8 +1583,6 @@ const PeerRatchets = {
         const known = RnsClient._endpoint?.known(fromHex(dest));
         if (known?.ratchet) this._keep(dest, { ratchet: known.ratchet.publicKey, received: known.ratchet.receivedAt });
     },
-    /** This page encrypted to that ratchet. */
-    encryptedTo(dest, entry) { this._keep(dest, entry); },
     _keep(dest, { ratchet, received }) {
         const hex = Buffer.from(ratchet).toString("hex");
         const kept = this._entries.get(dest);
@@ -2223,10 +2222,14 @@ const PrivacyFilter = {
     /** Step 2 as lib/lxmf's client asks it (its `accept`), on the message read. */
     async lxmfAccept({ message, validity, method }) {
         const record = await RnsClient._recordOf({ message, validity, method });
-        // A message whose Group id is not a str of 32 hex characters is
-        // always refused (LXMF_BEHAVIOUR.md §7.4 step 2, RFed SPEC §17.14).
-        const groupId = record.groupInfo?.groupId;
-        if (record.groupInfo && !(typeof groupId === "string" && /^[0-9a-fA-F]{32}$/.test(groupId))) {
+        // A Group message, as the Distro path and the phones tell one: a
+        // GROUP_ID entry in either form, of any type, and no Distro marker
+        // (lib/group_sync.js groupEntriesOf, on the entries as the bytes
+        // hold them). One whose Group id is not a str of 32 hex characters
+        // is always refused, never taken as a direct message
+        // (LXMF_BEHAVIOUR.md §7.4 step 2, RFed SPEC §17.14).
+        const entries = groupEntriesOf(record.groupFields);
+        if (entries.has_group_id && entries.group_id === null) {
             console.log(`[retichat] ${method} message from ${toHex(message.sourceHash).slice(0, 12)}: refused, its group id is not 32 hex`);
             return false;
         }
@@ -2612,6 +2615,12 @@ const RnsClient = {
     _messageChain: Promise.resolve(),
     // Distro blobs are handled one after another (_handleDistroBlob).
     _distroBlobs: Promise.resolve(),
+    // The requests on rfed.link whose packet loss the app decides
+    // (_requestKeptWhenLost): packet hash (hex) → what hears it.
+    _lossWatch: new Map(),
+    // The propagated copies being made ready, by message id: a direct proof
+    // cancels its copy (_propagateMessage).
+    _propagationCopies: new Map(),
     // The held accepts and leaves are decided one run at a time.
     _heldDecisions: Promise.resolve(),
     // The links of their own open now (_rfedVisit), closed by disconnect().
@@ -3302,7 +3311,7 @@ const RnsClient = {
      * first, and only while `iface` is this connection's.
      */
     _exchangeIsBlocked(iface, exchangeUrl, reason, found) {
-        if (this.exchangeBlocked || !this._iface === iface) return;
+        if (this.exchangeBlocked || this._iface !== iface) return;
         this.exchangeBlocked = reason;
         const how = found === "violation" ? "the browser refused a request to it" : "found by reading the policy";
         console.warn(`[retichat] The exchange URL ${exchangeUrl} is blocked by this page's Content-Security-Policy (${how}): its interface is stopped. ${reason}`);
@@ -3323,7 +3332,7 @@ const RnsClient = {
      * Once per connection, and only while `iface` is this connection's.
      */
     _exchangeIsStopped(iface, reason) {
-        if (this.exchangeStopped || this.exchangeBlocked || !this._iface === iface) return;
+        if (this.exchangeStopped || this.exchangeBlocked || this._iface !== iface) return;
         this.exchangeStopped = reason;
         console.warn(`[retichat] The PHP node's answer stopped this connection: ${reason}`);
         Harness.event("exchange-stopped", { reason });
@@ -3340,6 +3349,13 @@ const RnsClient = {
         // Taken over while the config loaded: disconnect() has already run
         // and the lock is gone, so this connection must not start.
         if (!ActiveTab.held) return;
+        // Builds before 2026-10-14 kept the exchange session, its token in
+        // plain text, in localStorage as rns_exchange_creds_<hash16>, and
+        // took it away at each connect. lib/post keeps nothing there, so
+        // what such a build left is removed here, as it was then.
+        try {
+            for (const key of Object.keys(localStorage)) if (key.startsWith("rns_exchange_creds_")) localStorage.removeItem(key);
+        } catch (e) {}
         this.exchangeBlocked = null;
         this.exchangeStopped = null;
 
@@ -3433,7 +3449,6 @@ const RnsClient = {
             accept: (asked) => PrivacyFilter.lxmfAccept(asked),
             displayName: OwnNames.announce,
         });
-        this._lxmf = lxmf;
         await lxmf.start();
         if (this._endpoint !== endpoint) return;
         // In the order lib/lxmf hands them over: a record can wait on a key
@@ -3446,6 +3461,10 @@ const RnsClient = {
         });
         lxmf.on("notification", (event) => this._onDeliveryNotification(event));
         if (this._cfg.propagationNodeHash) await lxmf.setPropagationNode(fromHex(this._cfg.propagationNodeHash));
+        if (this._endpoint !== endpoint) return;
+        // Only now the client counts as there (App._groupActionsReady): it
+        // has its delivery address and its listeners.
+        this._lxmf = lxmf;
         endpoint.on("announce", (announce) => this._onAnnounce(announce));
 
         if (this._cfg.announceIntervalMs > 0) {
@@ -3892,7 +3911,13 @@ const RnsClient = {
      */
     _parsePropagationNodeLimits(appData) {
         const read = appData?.length ? readPropagationAppData(appData) : null;
-        return read ? { perTransferKb: Math.trunc(read.transferLimitKb), perSyncKb: Math.trunc(read.syncLimitKb) } : null;
+        if (!read) return null;
+        const perTransferKb = Math.trunc(read.transferLimitKb);
+        const perSyncKb = Math.trunc(read.syncLimitKb);
+        // A limit that is no number of KB from 0 up is none: the limits heard
+        // before stand (_propagationLimits refuses such a one anyway).
+        if (!(Number.isFinite(perTransferKb) && perTransferKb >= 0 && Number.isFinite(perSyncKb) && perSyncKb >= 0)) return null;
+        return { perTransferKb, perSyncKb };
     },
 
     /** The propagation node's announced limits (_parsePropagationNodeLimits),
@@ -4148,6 +4173,11 @@ const RnsClient = {
                 (msgId) => {
                     // Direct proof callback: the message is DELIVERED, so the
                     // name it carried is now known to the recipient (§4.1).
+                    // A propagated copy still being made ready is not wanted
+                    // any more: it stops before its upload goes (lib/lxmf
+                    // cancel; one already handed on is the same message,
+                    // which the recipient keeps once).
+                    this._propagationCopies.get(msgId)?.cancel("the message was delivered directly");
                     MsgStore.updateStatus(contact.destHash, msgId, "proved");
                     this._sendTransfers.settle(msgId);
                     this._recordNameDelivered(contact.destHash, msgId);
@@ -4392,6 +4422,11 @@ const RnsClient = {
         if (settled(stored())) return;
         await this._rememberLxmfKey(fromHex(contact.publicKey));
         const outgoing = this._lxmf.send(message, { method: "propagated" });
+        // Until it is handed on, a direct proof stops it (_dispatchMessage).
+        this._propagationCopies.set(outMsg.id, outgoing);
+        const forgetCopy = () => { if (this._propagationCopies.get(outMsg.id) === outgoing) this._propagationCopies.delete(outMsg.id); };
+        outgoing.once("sent", forgetCopy);
+        outgoing.once("failed", forgetCopy);
         // Its progress is the message's while it goes as a Resource, and the
         // send ceiling waits for its end.
         this._followTransfer(outgoing, contact.destHash, outMsg.id, "propagated");
@@ -4404,6 +4439,8 @@ const RnsClient = {
             this._onMsg.forEach(fn => fn(null, contact.destHash));
         });
         outgoing.once("failed", (error) => {
+            // Stopped by a direct proof: the message is delivered, nothing to do.
+            if (error?.code === "cancelled") return;
             // Never handed to the node (its key or path is not known yet, its
             // link did not come up): parked for the next event that reaches it
             // (_initPropagation). Refused, or failed on the way: the copy's
@@ -4528,39 +4565,57 @@ const RnsClient = {
     },
 
     /**
-     * PostInterface "lost": an exchange failed (or a check abandoned it) and
-     * took these packets with it, or they were sent while it was down. Until
-     * 2026-09-25 they vanished unseen and a DM among them showed "sending"
-     * until the 30 s ceiling. D3: a DM whose packet was lost fails now, in
-     * front of the user, and nothing sends it again — a failed record is
-     * settled for the propagated copy (_propagateMessage). The proof entry
-     * stays: the node may have taken the batch before the exchange failed,
-     * and a proof that still arrives is the truth and outranks the failure.
-     * A channel post whose publish request went as one packet and was lost
-     * fails now the same way, and rfed's answer or echo, should rfed have
-     * taken the batch after all, outranks that failure
-     * (lib/channel_publish.js); its request stays pending on the link for
-     * that answer (keepWhenLost). Every other request that went as one
-     * packet is failed by its link on the same report
-     * (Link.requestPacketsLost). Link keepalives and proofs are left to the
-     * link protocol.
+     * PostInterface "lost": an exchange failed and took these packets with
+     * it, or they were sent while it was down. Until 2026-09-25 they
+     * vanished unseen and a DM among them showed "sending" until the 30 s
+     * ceiling. D3: a DM whose packet was lost fails now, in front of the
+     * user, and nothing sends it again; lib/lxmf tells its sender
+     * (_sendPacket, _dmPacketLost), and a proof that still arrives is the
+     * truth and outranks the failure.
      *
-     * `unsent` is the part of `packetHashes` the exchange says went into no
-     * request (PostInterface "lost": refused while it was down or blocked,
-     * or still queued when an exchange failed). Only an upload for the
-     * distro reads it: nothing of it was sent, so it is no loss and no
-     * failure (James, 2026-10-06, DESIGN_PRINCIPLES §3, what a device owes
-     * its distro). A DM, a channel post and the rest are lost as ever. An
-     * upload that goes as a Resource is known here by its first
-     * advertisement, and only `unsent` decides it (James, 2026-10-10,
-     * DISTRO-SYNC-PROOF-DESIGN.md §5.3(a)).
+     * Two requests on rfed.link keep waiting for the node's answer after
+     * such a report (_requestKeptWhenLost, lib/reticulum's failOnLost
+     * false), and hear of it here, by their packet's hash: a Distro Sync
+     * (_uploadForDistro) and a channel post's publish (sendChannelMessage).
+     * The node may have taken the batch before the exchange failed, so its
+     * answer, should it still come, is the truth: a Distro Sync proved after
+     * all is owed no more, and a post that failed is "sent"
+     * (lib/distro_upload.js, lib/channel_publish.js). `unsent` is the part
+     * of `hashes` the exchange says went into no request (refused while it
+     * was down or blocked, or still queued when an exchange failed): a
+     * Distro Sync none of which left is no loss and no failure (James,
+     * 2026-10-06, DESIGN_PRINCIPLES §3, what a device owes its distro). A
+     * request sent as a Resource is decided by its Resource, never here.
      */
     _onPacketsLost({ hashes = [], reason, unsent = [] }) {
-        // Each packet's sender hears of its own loss from lib/reticulum: a
-        // DM's or a reaction's (lib/lxmf, _sendPacket), a request's (Distro
-        // Sync, a channel post, _uploadForDistro, sendChannelMessage). Said
-        // here once for the record.
         if (hashes.length) console.warn(`[rns] ${hashes.length} packet(s) lost with the exchange (${reason})${unsent.length ? `, ${unsent.length} of them never left` : ""}`);
+        for (const hash of hashes) {
+            const heardLost = this._lossWatch.get(hash);
+            if (!heardLost) continue;
+            this._lossWatch.delete(hash);
+            heardLost({ unsent: unsent.includes(hash), reason });
+        }
+    },
+
+    /**
+     * A request on rfed.link `link` that keeps waiting for its answer when
+     * the exchange reports its packet lost (lib/reticulum's failOnLost
+     * false): `heardLost({ unsent, reason })` hears that report
+     * (_onPacketsLost), and the answer, should it still come, settles the
+     * request as ever. A request sent as a Resource has no packet of its own
+     * to watch: its Resource decides it.
+     */
+    _requestKeptWhenLost(link, path, data, options, heardLost) {
+        const request = link.request(path, data, { ...options, failOnLost: false });
+        let watched = null;
+        request.once("delivered", () => {
+            if (request.sentAs !== "packet" || !request.packetHash) return;
+            watched = toHex(request.packetHash);
+            this._lossWatch.set(watched, heardLost);
+        });
+        const forget = () => { if (watched && this._lossWatch.get(watched) === heardLost) this._lossWatch.delete(watched); };
+        request.response.then(forget, forget);
+        return request;
     },
 
     /**
@@ -4717,9 +4772,16 @@ const RnsClient = {
      * does not.
      */
     async _oweDistroMessage({ fields, title = "", content = "", label, entry }) {
+        // The distro as it is now, read once: the entry is owed under this
+        // distro's address and key whatever happens while this packs and
+        // seals. A distro changed meanwhile fails only the sealing (said,
+        // _sealForDistroSync), and the entry is encrypted to its own
+        // distro's key when it goes (_distroSealed).
+        const identity = DistroManager.identity;
         const distroHash = DistroManager.lxmfDeliveryHash;
+        const distroKey = DistroManager.pubKey;
         const message = await packMessage({
-            source: DistroManager.identity,
+            source: identity,
             destinationHash: fromHex(distroHash),
             sourceHash: fromHex(distroHash),
             timestamp: Date.now() / 1000,
@@ -4731,7 +4793,7 @@ const RnsClient = {
         const sealed = await this._sealForDistroSync(packed, label);
         this._oweDistro({
             ...entry(message, packed),
-            distro: distroHash, distroKey: DistroManager.pubKey, packed: packed.toString("base64"),
+            distro: distroHash, distroKey, packed: packed.toString("base64"),
             ...sealed,
             label,
         });
@@ -5276,7 +5338,7 @@ const RnsClient = {
             this._askRfedPropagationAnnounce("Distro Sync");
             throw new Error("LXMF's terms at the RFed node are not heard yet (its lxmf.propagation announce): the network is asked for it");
         }
-        const sealed = this._distroSealed(entry, distroKey);
+        const sealed = await this._distroSealed(entry, distroKey);
         const cost = Rfed.propagationAsks(terms);
         const data = await Rfed.distroSyncMessage(sealed, cost, (material, target) => this._computePropagationStamp(material, target));
         console.log(`[retichat] 🔨 Distro Sync stamp at ${cost} made over the mark and the message (${data.length} B)`);
@@ -5289,7 +5351,9 @@ const RnsClient = {
      * distro. Sealed when it was owed (_sealForDistroSync), so every send of
      * it carries the same bytes; an entry owed before entries were sealed,
      * or one whose sealed bytes are broken (which is said), is encrypted to
-     * the distro's key `distroKey` now.
+     * the distro's key `distroKey` now. Gives the kept bytes, or, when they
+     * are encrypted now (lib/reticulum is asynchronous), a promise of them;
+     * its caller awaits either (_buildDistroSync).
      */
     _distroSealed(entry, distroKey) {
         if (typeof entry.sealed === "string" && entry.sealed !== "") {
@@ -5299,8 +5363,9 @@ const RnsClient = {
             Harness.error("distro-sync-proof", new Error(`the sealed message kept with ${entry.label} is broken`));
         }
         const packed = Buffer.from(entry.packed, "base64");
-        const distro = Identity.fromPublicKey(Buffer.from(distroKey, "hex"));
-        return Buffer.concat([packed.subarray(0, 16), distro.encrypt(packed.subarray(16))]);
+        return Identity.fromPublicKey(Uint8Array.from(Buffer.from(distroKey, "hex")))
+            .then((distro) => distro.encrypt(packed.subarray(16)))
+            .then((encrypted) => Buffer.concat([packed.subarray(0, 16), Buffer.from(encrypted)]));
     },
 
     /** Ask the network for the RFed node's lxmf.propagation announce, whose
@@ -5352,7 +5417,12 @@ const RnsClient = {
         // Its §1 watch is lib/distro_upload.js's, which starts when the node
         // holds it: the packet handed on, or the request Resource proved
         // ("delivered"). The link keeps none of its own for it.
-        const request = link.request(Rfed.PATH.DISTRO_SYNC, msgpack.raw(data), { watch: false });
+        // Kept waiting when the exchange reports its packet lost: the node's
+        // [true], should it still come, proves it after all (_onPacketsLost).
+        const request = this._requestKeptWhenLost(link, Rfed.PATH.DISTRO_SYNC, msgpack.raw(data), { watch: false }, ({ unsent, reason }) => {
+            if (unsent) this._distroUploads.neverLeft(upload, `its packet never left: ${reason}`);
+            else this._distroUploads.lost(upload, `its packet was lost (${reason})`);
+        });
         request.once("delivered", () => {
             upload.how = request.sentAs ?? upload.how;
             this._distroUploads.left(upload);
@@ -5369,14 +5439,18 @@ const RnsClient = {
             // cut this upload as "closed before the node answered it".
             this._distroUploads.lost(upload, `the node did not take it (${Rfed.describe(read)})`);
             this._onDistroSyncRefused(entry, read);
-        }, (error) => {
-            // Never left the device (the exchange refused it while down, or
-            // its packet was still queued when an exchange failed): no
-            // failure; it goes when the exchange is back (_sendDistroNeverLeft)
-            // or at the next coming-up. Lost after it left, or failed on the
-            // way: a loss, and it waits for the next coming-up. The node
-            // knows a second send by its id (RFed.md §5.5).
-            if (error?.code === "no-interface" || (error?.code === "lost" && error.unsent)) {
+        }, async (error) => {
+            // Never left the device (the interface refused it): no failure;
+            // it goes when the exchange is back (_sendDistroNeverLeft) or at
+            // the next coming-up. Failed on the way (no answer, the link
+            // closed): a loss, and it waits for the next coming-up. The node
+            // knows a second send by its id (RFed.md §5.5). A request sent as
+            // a Resource fails "failed" whatever stopped it: its Resource's
+            // own failure says which (`request.upload`, as for one whose first
+            // advertisement the interface refused).
+            let cause = error?.code;
+            if (cause === "failed" && request.upload?.done) cause = await request.upload.done.then(() => cause, (e) => e?.code ?? cause);
+            if (cause === "no-interface" || (cause === "lost" && error.unsent)) {
                 this._distroUploads.neverLeft(upload, `its request never left: ${error.message}`);
             } else {
                 this._distroUploads.lost(upload, `its request failed (${error?.message ?? error})`);
@@ -6027,9 +6101,9 @@ const RnsClient = {
             ),
         );
 
-        const doImport = () => {
+        const doImport = async () => {
             try {
-                const hash = DistroManager.importHex(privateKeyHex);
+                const hash = await DistroManager.importHex(privateKeyHex);
                 console.log(`[distro] ✅ Imported identity: ${hash}`);
                 RnsClient._registerDistro();
                 document.body.removeChild(overlay);
@@ -7607,6 +7681,10 @@ const RnsClient = {
                 // (RETICULUM_BEHAVIOUR.md §8.2, per hop); if that expires the
                 // link closes itself and the close handler below rejects.
                 console.log(`[retichat] RFed ${key} link established after ${Date.now() - startedAt}ms (rtt=${rttMs(link)}ms): identify, then hello`);
+                // The connection's speed, which DESIGN_PRINCIPLES §1 goes by:
+                // lib/reticulum's §1 watches log only on a fast connection,
+                // and know it from this round trip (API.md, §2.7).
+                if (Number.isFinite(link.rtt)) this._endpoint?.setConnectionRoundTrip?.(link.rtt);
                 // §3.1 item 4: Reticulum takes in the identify before the
                 // request sent behind it, so the hello finds the caller known.
                 link.identify(IdMgr.id).then(() => this._sayHello(link)).then((hello) => {
@@ -7962,7 +8040,7 @@ const RnsClient = {
             return;
         }
         this._rfedReopenArmed.delete(key);
-        console.log(`[retichat] 🔁 RFed ${key} link ${hex} closed under us (reason ${reason}) — re-opening it once`);
+        console.log(`[retichat] 🔁 RFed ${key} link ${hex} closed under us (${reason ? `${reason.code}: ${reason.reason}` : "no reason"}) — re-opening it once`);
         this._redriveRfedLink(key, "close");
     },
 
@@ -8046,7 +8124,11 @@ const RnsClient = {
      *     were tried, when they had to be); one for neither is not kept.
      */
     /** Answers the node's two pushes on `link` (RFed.md §3.4): each request
-     *  to /channel/delivery or /lxmf/delivery is _onRfedLinkPush's. */
+     *  to /channel/delivery or /lxmf/delivery is _onRfedLinkPush's. A
+     *  request on any other path gets no answer (a link answers only the
+     *  paths it serves, lib/reticulum), which the node reads as not
+     *  delivered (§3.4: "no answer within Reticulum's own request
+     *  timeout"); a node of this standard sends no other. */
     _servePushes(link) {
         for (const path of [Rfed.PATH.CHANNEL_DELIVERY, Rfed.PATH.LXMF_DELIVERY]) {
             link.handle(path, (request) => this._onRfedLinkPush(link, path, request.data))
@@ -8470,7 +8552,7 @@ const RnsClient = {
                     return;
                 }
                 const answered = !!said && said.kind !== "unanswered";
-                if (!homeIsDown({ answered, lostByExchange: !!link.requestLostReason, exchangeDown: this._exchangeIsDown() })) return;
+                if (!homeIsDown({ answered, lostByExchange: link.closeReason?.code === "lost", exchangeDown: this._exchangeIsDown() })) return;
                 // After the close's own task: the switch over opens the next link.
                 Promise.resolve().then(() => this._backupOver(why));
             },
@@ -10319,7 +10401,11 @@ const RnsClient = {
             // starts when rfed holds the post: the packet handed on, or the
             // request Resource proved ("delivered"). The link keeps no watch
             // of its own for it (one line per silence).
-            const request = link.request(CHANNEL_PUBLISH_PATH, msgpack.raw(publish), { watch: false });
+            // Kept waiting when the exchange reports its packet lost: the post
+            // fails then, at once, and rfed's answer, should it still come,
+            // makes it "sent" (_onPacketsLost).
+            const request = this._requestKeptWhenLost(link, CHANNEL_PUBLISH_PATH, msgpack.raw(publish), { watch: false },
+                ({ reason }) => this._channelPublishes.failed(tracked, `its packet was lost (${reason})`));
             request.once("delivered", () => this._channelPublishes.left(tracked));
             request.response.then(
                 ({ data }) => {
@@ -13249,10 +13335,10 @@ const App = {
 
     // ===== DISTRO IDENTITY MANAGEMENT =====
 
-    _generateDistro() {
+    async _generateDistro() {
         if (!confirm("Generate a new distro identity? This will create a new shared identity for receiving messages on multiple devices.")) return;
         try {
-            const hash = DistroManager.generate();
+            const hash = await DistroManager.generate();
             console.log(`[distro] Generated new identity: ${hash}`);
             RnsClient._registerDistro();
             this.render();
@@ -13269,7 +13355,7 @@ const App = {
         this.render();
     },
 
-    _showDistroImport() {
+    async _showDistroImport() {
         const uri = prompt("Paste a rfed-distro-private-key:// URI or a 128-char hex private key:");
         if (!uri) return;
         try {
@@ -13277,8 +13363,8 @@ const App = {
             // called importUri(), which requires a scheme prefix and rejected it.
             const raw = uri.trim();
             const hash = /^[0-9a-fA-F]{128}$/.test(raw)
-                ? DistroManager.importHex(raw.toLowerCase())
-                : DistroManager.importUri(raw);
+                ? await DistroManager.importHex(raw.toLowerCase())
+                : await DistroManager.importUri(raw);
             console.log(`[distro] Imported identity: ${hash}`);
             RnsClient._registerDistro();
             this.render();

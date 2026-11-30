@@ -1,5 +1,5 @@
 /**
- * lib/rns/msgpack_keys.js: a payload Python LXMF refuses whole for its
+ * lib/msgpack_keys.js: a payload Python LXMF refuses whole for its
  * msgpack, judged as Python LXMF's umsgpack judges it (RFed SPEC §17.14
  * "Repeated keys", James, 2026-10-11: parity; "Unhashable keys" and
  * "Nesting", decided 2026-10-11). The vectors (group_sync.test.mjs: refused,
@@ -15,11 +15,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { refusal, refuseAsPython, isRefusal, REFUSED_WHOLE, NESTING_MAX_DEPTH } from "./lib/rns/msgpack_keys.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import { channelIdentity, channelDeliveryHash, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rns/rfed_channel.js";
+import { refusal, refuseAsPython, isRefusal, REFUSED_WHOLE, NESTING_MAX_DEPTH } from "./lib/msgpack_keys.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { addressOf, sha256 } from "./lib/hashes.js";
+import { channelIdentity, channelDeliveryHash, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
 
 const hex = (h) => Buffer.from(h.replace(/\s+/g, ""), "hex");
 /** A map {a: 0, b: 1} of two keys given as msgpack hex. */
@@ -183,38 +182,38 @@ test("refuseAsPython says it once and throws the refusal, in LXMF-rust's words f
 
 /** A channel post on #`name` from `sender` whose LXMF payload is `payload`
  *  (bytes), packed, signed and sealed as channelLxmPack does it. */
-function channelPost(name, sender, payload) {
-    const sourceHash = Destination.hash(sender, "lxmf", "delivery");
-    const hashedPart = Buffer.concat([channelDeliveryHash(name), sourceHash, payload]);
-    const signature = sender.sign(Buffer.concat([hashedPart, Cryptography.fullHash(hashedPart)]));
-    const prelude = Buffer.concat([Buffer.from("RTID"), sender.getPublicKey(), sourceHash, signature, payload]);
-    const { identity, hash } = channelIdentity(name);
-    return Buffer.concat([hash, identity.encrypt(prelude)]);
+async function channelPost(name, sender, payload) {
+    const sourceHash = Buffer.from(addressOf(sender.publicKey, "lxmf.delivery"));
+    const hashedPart = Buffer.concat([await channelDeliveryHash(name), sourceHash, payload]);
+    const signature = await sender.sign(Buffer.concat([hashedPart, sha256(hashedPart)]));
+    const prelude = Buffer.concat([Buffer.from("RTID"), sender.publicKey, sourceHash, signature, payload]);
+    const { identity, hash } = await channelIdentity(name);
+    return Buffer.concat([hash, await identity.encrypt(prelude)]);
 }
 
-test("the channel path refuses with the same walk: a post whose payload repeats a key, has a key Python cannot hash or nests past depth 493 is refused whole with one line (CHANNEL_POST_REFUSED), and one at the limit is read", () => {
-    const sender = Identity.create();
-    const said = (run) => {
+test("the channel path refuses with the same walk: a post whose payload repeats a key, has a key Python cannot hash or nests past depth 493 is refused whole with one line (CHANNEL_POST_REFUSED), and one at the limit is read", async () => {
+    const sender = await Identity.create();
+    const said = async (run) => {
         const lines = [];
         const saved = { log: console.log, warn: console.warn };
         console.log = console.warn = (...a) => lines.push(a.join(" "));
-        try { return { result: run(), lines }; } finally { Object.assign(console, saved); }
+        try { return { result: await run(), lines }; } finally { Object.assign(console, saved); }
     };
     const post = (fields) => channelPost("general", sender, Buffer.concat([hex("94" + "cb41daab8c00000000" + "c400" + "c40178"), fields]));
-    const read = said(() => channelLxmUnpack("general", post(hex("80"))));
+    const read = await said(async () => channelLxmUnpack("general", await post(hex("80"))));
     assert.equal(read.result?.content, "x", `the prelude and signature as channelLxmPack makes them: ${read.lines.join(" | ")}`);
     for (const [fields, why] of [
         [hex("82" + "0101" + "0102"), /repeats a key \(1\)/],
         [hex("81" + "80" + "c0"), /has a key Python cannot hash \(map 80\)/],
         [Buffer.concat([hex("8177"), arrays(493)]), /a value at depth 494 is nested past depth 493/],
     ]) {
-        const { result, lines } = said(() => channelLxmUnpack("general", post(fields)));
+        const { result, lines } = await said(async () => channelLxmUnpack("general", await post(fields)));
         assert.equal(result, CHANNEL_POST_REFUSED, String(why));
         assert.equal(lines.length, 1, lines.join(" | "));
         assert.match(lines[0], /^\[LXMF\] channel post from [0-9a-f]{12} on #general refused whole: /);
         assert.match(lines[0], why);
     }
-    const atTheLimit = said(() => channelLxmUnpack("general", post(Buffer.concat([hex("8177"), arrays(492)]))));
+    const atTheLimit = await said(async () => channelLxmUnpack("general", await post(Buffer.concat([hex("8177"), arrays(492)]))));
     assert.equal(atTheLimit.result?.content, "x", "492 arrays in a field: read");
     assert.deepEqual(atTheLimit.lines, []);
 });

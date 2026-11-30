@@ -2,13 +2,12 @@
  * REGRESSION GUARD — the page says why the PHP node stopped its connection.
  *
  * Reticulum-post REGISTRATION-STAGE1.md §10 and §17.2, §14's page test.
- * app.js gives PostInterface the identity's hash third, a string, as it
- * always did (IdMgr.hash), and the identity itself (IdMgr.id), which signs
- * the registration and decrypts its session token, in the options: a lib
- * older than Stage 1 sends the third argument to the PHP node, so the
- * identity there would carry its private keys (2026-10-14, the review of
- * stage1-sign), and it ignores the options. When the PHP node's answer stops the interface
- * ("stopped": superseded by another tab or device, refused, out of date),
+ * app.js makes lib/post's PostInterface with the identity itself (IdMgr.id)
+ * in its options, which signs the registration and decrypts its session
+ * token; the identity never leaves the page (the interface sends only its
+ * public key, or its hash to a node without Stage 1). When the PHP node's
+ * answer stops the interface ("stopped": superseded by another tab or
+ * device, refused),
  * the page keeps the reason as its own state (RnsClient.exchangeStopped,
  * never exchangeBlocked, which Settings shows as the policy error on the
  * exchange URL), sets the status "stopped", shows the reason under the
@@ -17,20 +16,20 @@
  * Until Stage 1 a "down" only set "offline".
  *
  * The real shipped code from app.js (IdMgr, _followExchange, _setStatus,
- * _exchangeIsStopped, _applyStatusDot, h, clear) over a real PostInterface
- * and the scripted PHP node of test_stage1_node.mjs.
+ * _exchangeIsStopped, _applyStatusDot, h, clear) over lib/post's
+ * PostInterface and the scripted PHP node of test_stage1_node.mjs.
  *
  * Run: node --test exchange_stopped.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
-import { Identity } from "./lib/rns/reticulum.js";
-import EventEmitter from "./lib/rns/utils/events.js";
-import PostInterface from "./lib/rns/interfaces/post_interface.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { equal, fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { Emitter } from "./lib/reticulum/emitter.js";
+import { PostInterface } from "./lib/post/post_interface.js";
 import { build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
-import { captureConsole, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
+import { captureLog, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
 
 class El {
     constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.style = {}; this.className = ""; this.title = ""; }
@@ -67,7 +66,7 @@ function connection(iface) {
     const harness = [];
     const Harness = { event: (kind, detail) => { harness.push({ kind, detail }); if (kind === "status") statuses.push(detail.status); }, markReady() {} };
     const RnsClient = {
-        _rns: { interfaces: [iface] }, _status: "connecting", _connType: "exchange", _onStatus: [], exchangeBlocked: null, exchangeStopped: null,
+        _iface: iface, _status: "connecting", _connType: "exchange", _onStatus: [], exchangeBlocked: null, exchangeStopped: null,
         _onExchangeRegistered() {}, _onPacketsLost() {}, _onPageResume() {}, _sendDistroNeverLeft() {},
     };
     RnsClient._setStatus = compile("_setStatus(s, type)", { Harness })(RnsClient);
@@ -107,53 +106,51 @@ function constructions(text) {
     return calls;
 }
 
-test("every page passes the identity's hash third, a string, and the identity in the options: a lib older than Stage 1 never sends its keys", async (t) => {
-    // A PostInterface older than Stage 1 (f54d7cd) sends its third argument
-    // to the PHP node as metadata.identity_hash, through JSON.stringify: an
-    // Identity there would carry its private keys. So the third argument
-    // stays the hash, a string, on every page, and the identity goes in the
-    // options, which such a lib ignores.
+test("every page makes one PostInterface, given the identity that signs in its options; the one app.js makes signs as IdMgr.id", async (t) => {
+    // lib/post's interface takes one argument, its options; the identity
+    // (with its private key) signs the registration and decrypts the
+    // session token there, and only its public key is sent.
     const pages = {
-        "app.js": { hash: "IdMgr.hash", options: "{ identity: IdMgr.id }" },
-        "debug-standalone.html": { hash: "identHash", options: "{ identity: ident }" },
+        "app.js": /^\{ url: this\._cfg\.exchangeUrl, identity: IdMgr\.id, name: this\._cfg\.interfaceName \}$/,
+        "debug-standalone.html": /^\{ url: exchangeUrl, identity: ident, name: 'debug'(, [^}]*)? \}$/,
     };
     for (const [file, expected] of Object.entries(pages)) {
         const calls = constructions(readFileSync(new URL(`./${file}`, import.meta.url), "utf8"));
         assert.equal(calls.length, 1, `${file} makes one PostInterface`);
         for (const args of calls) {
-            assert.equal(args[2], expected.hash, `${file}: the third argument is the identity's hash, a string, never the identity`);
-            assert.equal(args[4], expected.options, `${file}: the identity goes in the options`);
-            assert.equal(args.length, 5, file);
+            assert.equal(args.length, 1, `${file}: one argument, the options`);
+            assert.match(args[0], expected, `${file}: the identity goes in the options`);
         }
     }
     const debugPage = readFileSync(new URL("./debug-standalone.html", import.meta.url), "utf8");
-    assert.match(debugPage, /identHash = ident\.hash\.toString\('hex'\);/, "the debug page's identHash is the hex string");
+    assert.match(debugPage, /ident = await Identity\.create\(\);\n\s+identHash = ident\.hashHex;/, "the debug page's identity, and its hash in hex");
 
-    // IdMgr.hash is that string, and the interface made as app.js makes it signs as IdMgr.id.
-    captureConsole(t);
+    // IdMgr.hash is the identity's hash in hex, and the interface made as app.js makes it signs as IdMgr.id.
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t, { auto: ["challenge", "exchange"] });
-    const IdMgr = build("IdMgr", { Identity, Buffer, sGet: () => null, sSet: () => {}, ID_KEY: "identity" });
-    IdMgr.create();
+    const IdMgr = build("IdMgr", { Identity, toHex, fromHex, equal, sGet: () => null, sSet: () => {}, ID_KEY: "identity",
+        OwnRatchets: { forget() {} }, PeerRatchets: { forget() {} }, addressHexOf: () => "" });
+    await IdMgr.create();
     assert.equal(typeof IdMgr.hash, "string");
-    assert.equal(IdMgr.hash, IdMgr.id.hash.toString("hex"));
-    const iface = new PostInterface("Retichat Web", "https://node.example/reticulum", IdMgr.hash, undefined, { identity: IdMgr.id });
-    t.after(() => iface.disconnect());
-    iface.connect();
+    assert.equal(IdMgr.hash, IdMgr.id.hashHex);
+    const iface = await signingInterface(IdMgr.id);
+    t.after(() => { iface.disconnect(); });
+    iface.start();
     const registering = await node.pending("register");
     assert.equal(registering.body.registration.public_key, IdMgr.pubKey, "it signs as this identity");
-    assert.equal(node.serve(registering).json.identity_hash, IdMgr.hash);
+    assert.equal((await node.serve(registering)).json.identity_hash, IdMgr.hash);
     await eventually(() => iface.isUp, "up");
     assert.equal(clock.armed().ms, 1000);
 });
 
 test("a stop's reason shows under the status dot, survives a re-render, and is not replaced by a later down or up", async (t) => {
-    captureConsole(t);
+    captureLog(t);
     const clock = fakeTimers(t);
     const node = stage1Node(t, { auto: ["challenge", "register"] });
-    const identity = Identity.create();
-    const iface = signingInterface(identity);
-    t.after(() => iface.disconnect());
+    const identity = await Identity.create();
+    const iface = await signingInterface(identity);
+    t.after(() => { iface.disconnect(); });
     const { RnsClient, statuses, harness } = connection(iface);
 
     // The page applies the status on every change (_wire's onStatus listener) and after every render.
@@ -163,13 +160,13 @@ test("a stop's reason shows under the status dot, survives a re-render, and is n
         EXCHANGE_BLOCKED_NOTICE: constValue("EXCHANGE_BLOCKED_NOTICE") })(App);
     RnsClient._onStatus.push(() => apply());
 
-    iface.connect();
+    iface.start();
     await node.serveNext("exchange");
     await eventually(() => RnsClient._status === "online", "online");
     assert.deepEqual([page.dot.className, page.line.children.length], ["status-dot online", 0], "nothing under the dot while all is well");
 
     // Another tab or device of this identity connects: newest wins, and this one stops.
-    node.supersede(identity.hash.toString("hex"));
+    node.supersede(identity.hashHex);
     clock.fire(clock.armed());
     await node.serveNext("exchange");
     await eventually(() => RnsClient._status === "stopped", "stopped");
@@ -206,9 +203,9 @@ test("a stop's reason shows under the status dot, survives a re-render, and is n
 });
 
 test("a stop heard from an interface that is no longer this connection's changes nothing; a disconnect or a reconnect starts again", async () => {
-    const iface = new EventEmitter();
+    const iface = new Emitter();
     const { RnsClient, statuses } = connection(iface);
-    RnsClient._rns = { interfaces: [] }; // disconnect() replaced it
+    RnsClient._iface = null; // disconnect() replaced it
     iface.emit("stopped", PostInterface.STOP_SUPERSEDED);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(RnsClient.exchangeStopped, null);

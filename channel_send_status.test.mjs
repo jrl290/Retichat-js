@@ -26,62 +26,71 @@
  * the node's announce, whose cost may have changed.
  *
  * These run the shipped sendChannelMessage, _setChannelPostStatus,
- * _handleChannelPacket, _onRfedLinkPush, _onPacketsLost, _rfedLinkFor,
- * _rfedPostCost, _askRfedAnnounce, _rfedRefusalClosesLink and disconnect
- * over the real ChannelMsgStore, the real channel envelope, the real
- * ChannelPublishes and two real Links joined in-process (test_link_pair.mjs):
- * the client's rfed.link and rfed's end of it, which the test drives as rfed
- * does (the request, its answer, its Channel Fanout pushed back as
- * `/channel/delivery [channel, post]`, §4.3). All on virtual time
- * (test_virtual_time.mjs), so a delay on the wire is a delay, however loaded
- * the machine. channel_send_status_page.test.mjs runs the real page.
+ * _handleChannelPacket, _servePushes, _onRfedLinkPush, _onPacketsLost,
+ * _rfedLinkFor, _rfedPostCost, _askRfedAnnounce, _requestPath,
+ * _rfedRefusalClosesLink and disconnect over the real ChannelMsgStore, the
+ * real channel envelope (lib/rfed_channel.js), the real ChannelPublishes
+ * and a real lib/reticulum link between two endpoints joined in process
+ * (test_link_pair.mjs): the client's rfed.link and rfed's end of it, which
+ * the test drives as rfed does (the request, its answer, its Channel Fanout
+ * pushed back as `/channel/delivery [channel, post]`, §4.3). All on the
+ * pair's virtual clock (lib/reticulum VirtualClock): the library's timers
+ * move only with pair.advance(), and the app's own clock (Date.now, and
+ * ChannelPublishes' §1 watch) is put on it, so a delay on the wire is a
+ * delay, however loaded the machine. channel_send_status_page.test.mjs runs
+ * the real page.
+ *
+ * From link_mdu and request_response_rule: the post goes as the link's
+ * `/channel/publish` request whatever its size (one packet, or a request
+ * Resource over the link MDU: the link sizes it), with `watch: false`, since
+ * lib/channel_publish.js keeps the §1 watch on its answer (one line per
+ * silence).
  *
  * Run: node --test channel_send_status.test.mjs
  */
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, test } from "node:test";
+import { test } from "node:test";
 import { Buffer } from "node:buffer";
-import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha256";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import Link from "./lib/rns/link.js";
-import Packet from "./lib/rns/packet.js";
-import Resource from "./lib/rns/resource.js";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import { channelLxmPack, channelLxmUnpack, channelIdentity } from "./lib/rns/rfed_channel.js";
+import { createHash, hkdfSync } from "node:crypto";
+import { Context, Identity, LinkState } from "./lib/reticulum/index.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { packetHash } from "./lib/reticulum/packet.js";
+import { addressHexOf } from "./lib/hashes.js";
+import { channelHash, channelLxmPack, channelLxmUnpack } from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { app, build, constValue, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
-import { linkPair, within } from "./test_link_pair.mjs";
-import { installVirtualTime } from "./test_virtual_time.mjs";
+import { packets, rfedPair, within } from "./test_link_pair.mjs";
 
 const CHANNEL = "public.indicator";
-const CEILING = 14_500;
-const NODE = "ab".repeat(16);
 const quiet = { log() {}, warn() {}, error() {} };
 const RFED_HELLO_RENEW_MS = constValue("RFED_HELLO_RENEW_MS");
-const PUBLISH_PATH_HASH = Cryptography.truncatedHash(Buffer.from("/channel/publish", "utf8")).toString("hex");
-/** A value as the link hands it over: packed by one end, decoded by msgpackr. */
-const asSent = (value) => MsgPack.unpack(MsgPack.pack(value));
+/** What _ensureRfedLink opens rfed.link with: app.js RFED_LINK_MAX_REQUEST_SIZE. */
+const RFED_LINK_MAX_REQUEST_SIZE = 1_000_129;
+/** Real milliseconds: a failure bound only, never a wait. */
+const BOUND_MS = 60_000;
+/** A value as the link hands it over: packed by one end, decoded by lib/reticulum's msgpack. */
+const asSent = (value) => msgpack.decode(msgpack.encode(value));
+const sha256 = (...parts) => createHash("sha256").update(Buffer.concat(parts)).digest();
 
 // LXMF's stamp worth, recomputed here from LXStamper's definition (the
 // workblock: `rounds` HKDF-SHA256 expansions of 256 bytes over the
 // material's hash, salted with SHA-256(hash | msgpack uint n); the worth:
 // the leading zero bits of SHA-256(workblock | stamp)), to check a post's
 // stamp as a node checks it (RFed.md §4.2; rfed.test.mjs has the same).
+// Node's own HKDF (RFC 5869), not the stamper's code.
 function worth(material, stamp, rounds) {
     const hash = sha256(material);
     const parts = [];
     for (let n = 0; n < rounds; n++) {
-        const salt = sha256(Buffer.concat([hash, MsgPack.pack(n)]));
-        parts.push(Buffer.from(hkdf(sha256, hash, salt, "", 256)));
+        const salt = sha256(hash, msgpack.encode(n));
+        parts.push(Buffer.from(hkdfSync("sha256", hash, salt, Buffer.alloc(0), 256)));
     }
-    const result = sha256(Buffer.concat([...parts, stamp]));
+    const result = sha256(...parts, stamp);
     let zeros = 0;
     for (const byte of result) {
         if (byte === 0) { zeros += 8; continue; }
@@ -91,192 +100,255 @@ function worth(material, stamp, rounds) {
     return zeros;
 }
 
-let clock = null;
-let bulkLog = null;
-const bulkLines = [];
-beforeEach(() => {
-    clock = installVirtualTime();
-    bulkLog = Resource.bulkLog;
-    bulkLines.length = 0;
-    Resource.bulkLog = { error: (l) => bulkLines.push(l), warn: (l) => bulkLines.push(l), log() {} };
-});
-afterEach(() => {
-    Resource.bulkLog = bulkLog;
-    clock.uninstall();
-    clock = null;
-});
+/** The packets of `raws` (one side's wire) with `context`. */
+const sentWith = (raws, context) => packets(raws).filter((p) => p.context === context);
+
+/** Settle `pair` until `probe()` holds; its clock does not move. */
+async function eventually(pair, probe, what) {
+    const bound = Date.now() + BOUND_MS;
+    for (;;) {
+        if (probe()) return;
+        if (Date.now() > bound) assert.fail(`never happened: ${what}`);
+        await pair.settle();
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+}
+
+/** Move `pair`'s clock `step` seconds at a time until `probe()` holds, for at most `limit` seconds of it. */
+async function advanceUntil(pair, probe, what, { step = 0.25, limit = 300 } = {}) {
+    const end = pair.clock.now() + limit;
+    const bound = Date.now() + 2 * BOUND_MS;
+    await pair.settle();
+    while (!probe()) {
+        if (pair.clock.now() >= end || Date.now() > bound) assert.fail(`never happened: ${what}`);
+        await pair.advance(step);
+    }
+}
+
+/** The library's §1 lines in a side's log (lib/reticulum watch.js). */
+const violations = (log) => log.lines.filter((l) => /DESIGN_PRINCIPLES §1 violation/.test(l.message)).map((l) => l.message);
 
 /**
- * A client that holds #public.indicator, with its rfed.link (`a`) joined to
- * rfed's end (`b`). `rfed.publishes` holds each /channel/publish request rfed
- * took (its data as the link decoded it: `[channel, post, stamp | nil]`);
- * `rfed.answer(i, value)` answers one, `rfed.push(i)` is rfed's Channel
+ * A client that holds #public.indicator, with its rfed.link (`link`) up to
+ * rfed's end, a node of a pair (test_link_pair.mjs), opened as
+ * _ensureRfedLink opens it and served by the shipped _servePushes.
+ * `rfed.publishes` holds each /channel/publish request rfed took (`data` as
+ * the link decoded it: `[channel, post, stamp | nil]`, and the node's end of
+ * the link); `rfed.answer(i, value)` answers one, resolving once the answer
+ * is on the wire and the pair has settled; `rfed.push(i)` is rfed's Channel
  * Fanout of it back to this device (a `/channel/delivery [channel, post]`
- * request on the link), resolving with the device's answer. `events` holds
- * every event the client gives the UI, with the post's stored status then.
- * `cost` is the post cost the node's announce gives (RFed.md §2), `vipCost`
- * the hello's position 6 when a hello was accepted (§3.2); `pathRequests`
- * the announces asked of the network.
+ * request on the link), resolving with the device's answer (its PendingRequest
+ * is `.request`). `requests` holds each request the client made on the
+ * link, with the options it gave. `events` holds every event the client
+ * gives the UI, with the post's stored status then. `cost` is the post cost
+ * the node's announce gives (RFed.md §2), `vipCost` the hello's position 6
+ * when a hello was accepted (§3.2); `pathRequests` the announces asked of
+ * the network. The app's Date and ChannelPublishes' timers are the pair's
+ * clock.
  */
-function client({ subscribe = async () => null, pair = {}, cost = null, vipCost = undefined } = {}) {
-    const me = Identity.create();
+async function client({ subscribe = async () => null, drop = null, delay = null, cost = null, vipCost = undefined } = {}) {
+    const pair = await rfedPair({ drop, delay });
+    const now = () => Math.round(pair.clock.now() * 1000);
+    const AppDate = { now };
+    const me = await Identity.create();
     const storage = memoryStorage();
-    const ChannelMsgStore = build("ChannelMsgStore", { sGet: storage.sGet, sSet: storage.sSet });
+    const ChannelMsgStore = build("ChannelMsgStore", { sGet: storage.sGet, sSet: storage.sSet, Date: AppDate });
     const names = { get: storage.sGet, set: storage.sSet };
-    const channel = { channelName: CHANNEL, channelHash: channelIdentity(CHANNEL).hash.toString("hex"), isSubscribed: true };
+    const channel = { channelName: CHANNEL, channelHash: toHex(await channelHash(CHANNEL)), isSubscribed: true };
     const ChannelStore = { get: (n) => (n === CHANNEL ? channel : null), getByHash: (h) => (h === channel.channelHash ? channel : null), touch() {} };
-    const own = Destination.hash(me, "lxmf", "delivery").toString("hex");
+    const own = addressHexOf(me.publicKey, "lxmf.delivery");
+    const node = pair.nodeIdentity.hashHex;
 
-    const { a, b, wire } = linkPair({ rttMs: 50, ...pair });
+    // The device's rfed.link, opened as _ensureRfedLink opens it.
+    const link = pair.client.openLink(pair.destination.hash, { resources: "all", maxRequestSize: RFED_LINK_MAX_REQUEST_SIZE });
+    await eventually(pair, () => link.state === LinkState.ACTIVE, "rfed.link up");
+    // The round trip of the link to its RFed node, reported as API.md
+    // (§2.7) has the application report it each time that link comes up,
+    // so that the library's §1 watches are on, as on a fast connection
+    // (app.js reports none today: the switch session has that finding).
+    pair.client.setConnectionRoundTrip(link.rtt);
+    const requests = [];
+    const request = link.request.bind(link);
+    link.request = (path, data, options) => {
+        const pending = request(path, data, options);
+        requests.push({ path, options, request: pending });
+        return pending;
+    };
+    const pathRequests = [];
+    pair.client.requestPath = async (hash) => { pathRequests.push(toHex(hash)); };
+
     const lines = [];
-    const publishes = new ChannelPublishes({ log: { error: (line) => lines.push(line) } });
+    const publishes = new ChannelPublishes({
+        now, setTimer: (fn, ms) => pair.clock.after(ms / 1000, fn), clearTimer: (t) => t.cancel(),
+        log: { error: (line) => lines.push(line) },
+    });
 
     const env = {
-        IdMgr: { has: true, id: me, hash: me.hash.toString("hex") }, Destination, Link, Buffer, MsgPack, Rfed, console: quiet,
+        IdMgr: { has: true, id: me, hash: me.hashHex }, Buffer, msgpack, Rfed, console: quiet, Date: AppDate, addressHexOf, fromHex,
         ChannelMsgStore, ChannelStore, channelLxmPack, channelLxmUnpack, CHANNEL_PUBLISH_PATH,
         ChannelPostNamesStore: new ChannelPostNames(names), ChannelSenderNamesStore: new ChannelSenderNames(names),
-        OwnNames: { channel: null }, rfedRequestTimeoutMs: () => CEILING, RFED_HELLO_RENEW_MS,
+        OwnNames: { channel: null }, RFED_HELLO_RENEW_MS,
         DistroManager: { has: false }, Harness: { event() {} }, ContactStore: { keep: () => null },
         ownLxmfDestinationHash: () => own, sentTimeMs, MsgStore: { get: () => [] },
     };
     const events = [];
     const linksAsked = [];
-    const pathRequests = [];
     const self = {
         ...withoutBackup(),
-        _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
+        _endpoint: pair.client, ownHash: own,
+        _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingTimeouts: new Map(),
         _channelPublishes: publishes, channelOnScreen: () => null,
-        _rfedLinks: new Map([["link", a]]), _rfedReopenArmed: new Set(["link"]),
+        _rfedLinks: new Map([["link", link]]), _rfedReopenArmed: new Set(["link"]),
         _exchangeIsDown: () => false,
         _ensureChannelSubscribed: subscribe,
         _rfedLinkAvailable: () => true,
         _waitForRfedService: async () => assert.fail("rfed.link is known"),
-        _ensureRfedLink: async () => { linksAsked.push("link"); return a; },
+        _ensureRfedLink: async () => { linksAsked.push("link"); return link; },
         _rfedHelloAgain: async () => assert.fail("the hello on the link is fresh"),
+        _heardOn() {},
         // The node's rfed.link announce as read (RFed.md §2), and the hello
         // the node accepted on the link (§3.2), when one is given.
         _rfedNode: { name: "the node", cost, version: Rfed.VERSION, backup: false },
         _rfedHello: vipCost === undefined ? null
-            : { link: a, answer: Rfed.readHello(asSent([true, [], [], [], [], 0, vipCost])), at: Date.now() },
-        _rns: { transport: { requestPath: (hash) => pathRequests.push(hash) } },
-        _cfg: { rfedNodeHash: NODE },
+            : { link, answer: Rfed.readHello(asSent([true, [], [], [], [], 0, vipCost])), at: now() },
+        _cfg: { rfedNodeHash: node },
     };
     install(self, env, [
         "sendingIdentity()",
         "async sendChannelMessage(channelName, content)",
         "_setChannelPostStatus(channelName, msgId, status)",
-        "_handleChannelPacket(packetData)",
-        "_onPacketsLost({ packetHashes, reason, unsent = [] })",
-        "_onRfedLinkPush(link, requestId, pathHash, data)",
+        "async _handleChannelPacket(packetData)",
+        "_onPacketsLost({ hashes = [], reason, unsent = [] })",
+        "_servePushes(link)",
+        "_onRfedLinkPush(link, path, data)",
         "async _rfedLinkFor(path)",
         "_rfedPostCost()",
         "_askRfedAnnounce(why)",
+        "_requestPath(hex, what = hex.slice(0, 12))",
         "_rfedRefusalClosesLink(read, what)",
         "_closeRefusedRfedLink(key, what)",
     ]);
     // _ensureRfedLink's own wiring of rfed.link: the node's pushes.
-    a.on("request", ({ requestId, path, data }) => self._onRfedLinkPush(a, requestId, path, data));
+    self._servePushes(link);
 
     const record = () => ChannelMsgStore.get(CHANNEL).find((m) => m.dir === "out");
     self._onMsg.push((msg, name) => events.push({ kind: msg?.kind ?? "status", name, status: record()?.status ?? null }));
 
-    const rfed = { publishes: [], waiting: [] };
-    b.on("request", (r) => {
-        if (Buffer.from(r.path).toString("hex") !== PUBLISH_PATH_HASH) return;
-        rfed.publishes.push(r);
-        rfed.waiting.splice(0).forEach((w) => w());
-    });
-    /** rfed has taken publish `i`. */
-    rfed.took = (i = 0) => (rfed.publishes.length > i ? Promise.resolve()
-        : within(new Promise((resolve) => rfed.waiting.push(() => rfed.publishes.length > i && resolve())), 60_000, `rfed takes publish ${i}`));
-    rfed.answer = (i = 0, value = [true]) => b.sendResponse(rfed.publishes[i].requestId, value);
+    const rfed = { publishes: [] };
+    await pair.rfed.handle(CHANNEL_PUBLISH_PATH, (r) => new Promise((resolve) => rfed.publishes.push({ ...r, answer: resolve })));
+    /** rfed has taken publish `i`; `step` moves the pair's clock meanwhile (a request Resource on a slow wire). */
+    rfed.took = (i = 0, { step = 0 } = {}) => (step > 0
+        ? advanceUntil(pair, () => rfed.publishes.length > i, `rfed takes publish ${i}`, { step })
+        : eventually(pair, () => rfed.publishes.length > i, `rfed takes publish ${i}`));
+    const responses = () => sentWith(pair.wire.node, Context.RESPONSE).length;
+    rfed.answer = async (i = 0, value = [true]) => {
+        const before = responses();
+        rfed.publishes[i].answer(value);
+        await eventually(pair, () => responses() > before, `rfed's answer to publish ${i} on the wire`);
+        await pair.settle();
+    };
     /** rfed's Channel Fanout of publish `i` to this subscriber on rfed.link,
      *  `/channel/delivery [channel, post]`: resolves with the device's answer. */
     rfed.push = (i = 0) => {
-        const [channel, post] = rfed.publishes[i].data;
-        const answer = b.responseFor(b.sendRequest("/channel/delivery", [channel, post]));
+        const { link: end, data: [channel, post] } = rfed.publishes[i];
+        const pushed = end.request("/channel/delivery", [channel, post]);
+        const answer = pushed.response.then(({ data }) => data);
         answer.catch(() => {});
+        answer.request = pushed;
         return answer;
     };
     /** The channel's wire form, `channel | post`, of publish `i`. */
     rfed.wire = (i = 0) => Buffer.concat(rfed.publishes[i].data.slice(0, 2));
 
-    /** Resolve once the post's record says `status`. */
-    const recordSays = (status, label = status) => within(new Promise((resolve) => {
-        const check = () => (record()?.status === status ? resolve() : setTimeout(check, 1));
-        check();
-    }), 60_000, `the record says ${label}`);
-    return { self, a, b, wire, rfed, events, record, recordSays, lines, own, linksAsked, pathRequests };
+    /** Settle once the post's record says `status`. */
+    const recordSays = (status, label = status) => eventually(pair, () => record()?.status === status, `the record says ${label}`);
+    return { pair, self, link, channel, node, rfed, events, record, recordSays, lines, own, linksAsked, pathRequests, requests };
 }
 
-const outcome = (promise) => promise.then(() => "sent", (e) => `failed: ${e.message}`);
+/** "sent", or "failed: <why>", once the post has its outcome (`.done` then). */
+function outcome(promise) {
+    const result = promise.then(() => "sent", (e) => `failed: ${e.message}`);
+    result.done = false;
+    result.then(() => { result.done = true; });
+    return result;
+}
+/** The outcome, which must come without the pair's clock moving. */
+const decided = (sending) => within(sending, BOUND_MS, "the post's outcome");
 const statusEvents = (c) => c.events.map((e) => [e.kind, e.status]);
+/** Each request the client made on rfed.link: path, options, how the link sent it. */
+const madeRequests = (c) => c.requests.map((r) => [r.path, r.options, r.request.sentAs]);
 
 test("a post is one /channel/publish request on rfed.link; rfed pushes it back and answers, and the bubble says sent at once", async () => {
-    const c = client();
+    const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "hello channel"));
     await c.rfed.took(0);
     assert.deepEqual(c.linksAsked, ["link"], "on rfed.link, the device's one link at its node");
-    assert.equal(c.wire.a.filter((p) => p.context === Packet.REQUEST).length, 1, "one REQUEST packet");
+    assert.equal(sentWith(c.pair.wire.client, Context.REQUEST).length, 1, "one REQUEST packet");
+    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false }, "packet"]],
+        "the link's request, which fits one packet; its §1 watch is lib/channel_publish.js's, not the link's");
     const [channel, post, stamp] = c.rfed.publishes[0].data;
-    assert.equal(Buffer.from(channel).toString("hex"), channelIdentity(CHANNEL).hash.toString("hex"),
+    assert.equal(toHex(channel), c.channel.channelHash,
         "`/channel/publish [channel, post, stamp | nil]`: the channel, the first 16 bytes of its wire form");
-    assert.equal(channelLxmUnpack(CHANNEL, Buffer.concat([channel, post]))?.content, "hello channel", "then the post, the rest of it");
+    assert.equal((await channelLxmUnpack(CHANNEL, Buffer.concat([channel, post])))?.content, "hello channel", "then the post, the rest of it");
     assert.equal(stamp, null, "the node's announce asks no stamp: nil");
     assert.equal(c.record().status, "sending");
 
     // rfed's ingest: it stores the post, fans it out (this device too), and answers.
     const echo = c.rfed.push(0);
-    c.rfed.answer(0);
-    assert.equal(await sending, "sent");
-    assert.deepEqual(await echo, [true], "the echo is held: the device's answer is the node's proof of delivery (RFed.md §3.4)");
+    await c.rfed.answer(0);
+    assert.equal(await decided(sending), "sent");
+    assert.deepEqual(await within(echo, BOUND_MS, "the echo's answer"), [true],
+        "the echo is held: the device's answer is the node's proof of delivery (RFed.md §3.4)");
     assert.equal(c.record().status, "sent");
     const sentAt = c.events.findIndex((e) => e.kind === "status");
     assert.deepEqual(c.events[sentAt], { kind: "status", name: CHANNEL, status: "sent" }, "the status event comes with the change");
     assert.deepEqual(statusEvents(c), [["channel-send-pending", "sending"], ["status", "sent"], ["channel-send-complete", "sent"]]);
-    assert.equal(c.self._pendingPacketHashes.size, 0, "nothing is left waiting");
+    assert.equal(c.requests[0].request.state, "answered", "nothing is left waiting: the request is answered");
+    assert.equal(c.self._channelPublishes.echoed(`${c.own}:${c.record().timestamp}`), false, "and the post is no longer tracked");
     assert.deepEqual(c.lines, []);
-    c.a.close();
+    c.link.close();
 });
 
 test("rfed's answer alone makes it sent: no echo is needed", async () => {
-    const c = client();
+    const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "no echo"));
     await c.rfed.took(0);
-    c.rfed.answer(0, [true]);
-    assert.equal(await sending, "sent");
+    await c.rfed.answer(0, [true]);
+    assert.equal(await decided(sending), "sent");
     assert.equal(c.record().status, "sent");
     assert.deepEqual(c.lines, []);
-    c.a.close();
+    c.link.close();
 });
 
 test("rfed's refusal fails the post at once with rfed's reason, and the bubble is told", async () => {
-    const c = client();
+    const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "bad stamp"));
     await c.rfed.took(0);
-    const before = Date.now();
-    c.rfed.answer(0, [false, "stamp_invalid"]);
-    assert.equal(await sending, "failed: rfed refused it (stamp_invalid)");
-    assert.ok(Date.now() - before < 1_000, "at the answer, not at a ceiling");
+    const before = c.pair.clock.now();
+    await c.rfed.answer(0, [false, "stamp_invalid"]);
+    assert.equal(await decided(sending), "failed: rfed refused it (stamp_invalid)");
+    assert.equal(c.pair.clock.now(), before, "at the answer, not at a ceiling: no time passed");
     assert.equal(c.record().status, "failed");
     assert.deepEqual(statusEvents(c), [["channel-send-pending", "sending"], ["status", "failed"], ["channel-send-complete", "failed"]]);
-    assert.deepEqual(c.pathRequests, [Rfed.linkAddress(NODE)],
+    assert.deepEqual(c.pathRequests, [Rfed.linkAddress(c.node)],
         "stamp_invalid asks the network for the node's rfed.link announce: the cost may have changed (RFed.md §4.2)");
-    assert.equal(c.a.status, Link.ACTIVE, "the link stays");
-    c.a.close();
+    await c.pair.settle();
+    assert.equal(c.link.state, LinkState.ACTIVE, "the link stays");
+    c.link.close();
 });
 
 test("a refusal no_hello or no_identity closes rfed.link; any other leaves it up; only stamp_invalid asks for the announce", async () => {
     for (const [reason, closes] of [["no_hello", true], ["no_identity", true], ["not_allowed", false], ["too_large", false]]) {
-        const c = client();
+        const c = await client();
         const sending = outcome(c.self.sendChannelMessage(CHANNEL, `refused ${reason}`));
         await c.rfed.took(0);
-        c.rfed.answer(0, [false, reason]);
-        assert.equal(await sending, `failed: rfed refused it (${reason})`);
-        assert.equal(c.a.status === Link.CLOSED, closes, `${reason}: ${closes ? "the next link identifies and says hello (§3.1)" : "the link stays up"}`);
+        await c.rfed.answer(0, [false, reason]);
+        assert.equal(await decided(sending), `failed: rfed refused it (${reason})`);
+        await c.pair.settle();
+        assert.equal(c.link.state === LinkState.CLOSED, closes, `${reason}: ${closes ? "the next link identifies and says hello (§3.1)" : "the link stays up"}`);
         assert.equal(c.self._rfedReopenArmed.has("link"), !closes, `${reason}: ${closes ? "its re-open disarmed" : "its re-open still armed"}`);
         assert.deepEqual(c.pathRequests, [], `${reason}: no announce asked`);
-        c.a.close();
+        c.link.close();
     }
 });
 
@@ -291,7 +363,7 @@ test("a post is stamped at the cost the node's announce gives, at a VIP's own wh
         { label: "no cost said", cost: null, vipCost: undefined, worth: null },
     ];
     for (const k of cases) {
-        const c = client({ cost: k.cost, vipCost: k.vipCost });
+        const c = await client({ cost: k.cost, vipCost: k.vipCost });
         const sending = outcome(c.self.sendChannelMessage(CHANNEL, `stamped: ${k.label}`));
         await c.rfed.took(0);
         const [channel, post, stamp] = c.rfed.publishes[0].data;
@@ -302,131 +374,151 @@ test("a post is stamped at the cost the node's announce gives, at a VIP's own wh
             assert.ok(worth(Buffer.concat([channel, post]), stamp, Rfed.POST_EXPAND_ROUNDS) >= k.worth,
                 `${k.label}: worth ${k.worth} or more over SHA-256(channel | post), ${Rfed.POST_EXPAND_ROUNDS} rounds, as the node checks it`);
         }
-        c.rfed.answer(0);
-        assert.equal(await sending, "sent", k.label);
-        c.a.close();
+        await c.rfed.answer(0);
+        assert.equal(await decided(sending), "sent", k.label);
+        c.link.close();
     }
 });
 
 test("a large post: its request Resource takes seconds, rfed answers as it ingests, and the bubble says sent while rfed's echo of it is still arriving; no §1 line", async () => {
     // Every Resource part takes 1.8 s on the wire, both ways: the request
-    // Resource and rfed's echo of it (a /delivery request Resource) each
-    // take several seconds. The answer is one packet.
-    const c = client({ pair: { rttMs: 2_000, delay: (p) => (p.context === Packet.RESOURCE ? 1_800 : 0) } });
+    // Resource and rfed's echo of it (a /channel/delivery request Resource)
+    // each take several seconds. The answer is one packet.
+    const c = await client({ delay: (raw) => (packets([raw])[0].context === Context.RESOURCE_PART ? 1.8 : 0) });
     const text = "long post ".repeat(800);
-    const startedAt = Date.now();
+    const startedAt = c.pair.clock.now();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, text));
-    await c.rfed.took(0);
-    const tookAt = Date.now();
-    assert.ok(tookAt - startedAt > 5_000, `the request Resource took ${tookAt - startedAt} ms: over 5 s, and not a §1 matter (bulk transfers)`);
-    assert.equal(c.wire.a.filter((p) => p.context === Packet.REQUEST).length, 0, "no REQUEST packet: a request Resource");
-    assert.equal(channelLxmUnpack(CHANNEL, c.rfed.wire(0))?.content, text);
+    await c.rfed.took(0, { step: 0.25 });
+    const tookAt = c.pair.clock.now();
+    assert.ok(tookAt - startedAt > 5, `the request Resource took ${tookAt - startedAt} s: over 5 s, and not a §1 matter (bulk transfers)`);
+    assert.equal(sentWith(c.pair.wire.client, Context.REQUEST).length, 0, "no REQUEST packet: a request Resource");
+    assert.deepEqual(madeRequests(c), [[CHANNEL_PUBLISH_PATH, { watch: false }, "resource"]],
+        "the same request, which the link sizes: over the link MDU it goes as a request Resource");
+    assert.equal((await channelLxmUnpack(CHANNEL, c.rfed.wire(0)))?.content, text);
 
     // rfed's ingest: the fan-out first (a Resource back to this device), then the answer.
-    c.rfed.push(0);
-    c.rfed.answer(0);
-    assert.equal(await sending, "sent");
-    const sentAt = Date.now();
-    assert.ok(sentAt - tookAt < 1_000, `sent ${sentAt - tookAt} ms after rfed took it`);
-    assert.ok(c.a.incomingResources.length > 0, "rfed's echo of it is still a transfer in progress");
+    const echo = c.rfed.push(0);
+    let echoed = null;
+    echo.then((answer) => { echoed = answer; });
+    await c.rfed.answer(0);
+    assert.equal(await decided(sending), "sent");
+    const sentAt = c.pair.clock.now();
+    assert.ok(sentAt - tookAt < 1, `sent ${sentAt - tookAt} s after rfed took it`);
+    assert.equal(echo.request.state, "uploading", "rfed's echo of it is still a transfer in progress");
     assert.equal(c.record().status, "sent");
 
     // The echo concludes later and changes nothing.
-    await within(new Promise((resolve) => {
-        const check = () => (c.a.incomingResources.length === 0 ? resolve() : setTimeout(check, 50));
-        check();
-    }), 60_000, "the echo's Resource ends");
-    assert.ok(Date.now() - sentAt > 2_000, "the echo came seconds after the answer");
+    await advanceUntil(c.pair, () => echoed !== null, "the echo's Resource ends, and the device answers it");
+    assert.deepEqual(echoed, [true], "held: the device's answer to the echo");
+    assert.ok(c.pair.clock.now() - sentAt > 2, "the echo came seconds after the answer");
     assert.equal(c.record().status, "sent");
     assert.deepEqual(statusEvents(c).filter(([k]) => k === "status"), [["status", "sent"]], "shown once");
     assert.deepEqual(c.lines, [], "no §1 line: the request was held when its Resource was proved, and answered at once");
-    assert.deepEqual(bulkLines.filter((l) => /VIOLATION/.test(l)), [], "each transfer kept moving");
-    c.a.close();
+    assert.deepEqual(violations(c.pair.clientLog), [], "each transfer kept moving");
+    c.link.close();
 });
 
 test("an exchange that lost the request packet fails the post at once; rfed's answer, should rfed have taken it, makes it sent", async () => {
-    const c = client();
+    const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "into a failing exchange"));
     await c.rfed.took(0);
-    const request = c.wire.a.find((p) => p.context === Packet.REQUEST);
-    c.self._onPacketsLost({ packetHashes: [request.getHash().toString("hex")], reason: "HTTP 502" });
-    // Reticulum hands the link the same report (Link.requestPacketsLost),
-    // which fails any other request it names: the publish, sent with
-    // keepWhenLost, waits on there for rfed's answer.
-    c.a.requestPacketsLost(c.a.attachedInterface, new Set([request.getHash().toString("hex")]), "HTTP 502");
+    const request = c.pair.wire.client.find((raw) => packets([raw])[0].context === Context.REQUEST);
+    // PostInterface's "lost" (an exchange that failed, HTTP 502): the
+    // endpoint is told first, then the app (_onPacketsLost).
+    await c.pair.lose("client", [request]);
+    c.self._onPacketsLost({ hashes: [toHex(await packetHash(request))], reason: "HTTP 502" });
+    assert.equal(await decided(sending), "failed: the request packet was reported lost");
     assert.equal(c.record().status, "failed", "a definite failure: not the ceiling");
-    assert.equal(c.events.at(-1).kind, "status", "the failure is shown");
-    assert.equal(await sending, "failed: its packet was lost (HTTP 502)");
-    c.rfed.answer(0);
-    await c.recordSays("sent");
+    assert.deepEqual(statusEvents(c), [["channel-send-pending", "sending"], ["status", "failed"], ["channel-send-complete", "failed"]],
+        "the failure is shown");
+    await c.rfed.answer(0);
+    assert.equal(c.record().status, "sent", "rfed's answer, should rfed have taken the batch after all, makes it sent");
     assert.deepEqual(c.events.filter((e) => e.kind === "status").map((e) => e.status), ["failed", "sent"]);
     assert.deepEqual(c.lines, []);
-    c.a.close();
+    c.link.close();
 });
 
 test("no answer: the §1 watch says so at 5 s, the request's own budget fails the post, and rfed's echo after that makes it sent", async () => {
-    const c = client();
-    const startedAt = Date.now();
+    const c = await client();
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "silent node"));
     await c.rfed.took(0);
-    assert.equal(await sending, `failed: no response within ${CEILING} ms`);
-    assert.ok(Date.now() - startedAt >= CEILING, "the budget, from the moment rfed held the request");
-    assert.equal(c.record().status, "failed");
+    // rfed holds it: the request packet went (the pair has no latency).
+    const heldAt = c.pair.clock.now();
+    const { request } = c.requests[0];
+    assert.equal(request.state, "delivered");
+    await c.pair.advance(5);
+    assert.deepEqual(c.lines, [], "exactly 5 s is within the rule");
+    await c.pair.advance(0.01);
     assert.equal(c.lines.length, 1);
     assert.match(c.lines[0], /§1 VIOLATION: rfed has not answered the publish of channel post .* within 5 s of holding it \(the post is still sending\)/);
+    assert.deepEqual(violations(c.pair.clientLog), [], "one line per silence: the link keeps no watch of its own on the publish");
+    assert.equal(c.record().status, "sending", "the line decides nothing");
 
-    c.self._handleChannelPacket(c.rfed.wire(0));
+    // The request's own wait (lib/reticulum, RETICULUM_BEHAVIOUR.md §9.3),
+    // from the moment rfed held the request.
+    await c.pair.advance(heldAt + request.wait - c.pair.clock.now() - 0.01);
+    assert.equal(c.record().status, "sending", "not before the request's own wait");
+    await c.pair.advance(0.02);
+    assert.equal(await decided(sending), `failed: no response to ${CHANNEL_PUBLISH_PATH} within ${request.wait.toFixed(2)} s`);
+    assert.equal(c.record().status, "failed");
+    assert.equal(c.lines.length, 1);
+
+    await c.self._handleChannelPacket(c.rfed.wire(0));
     assert.equal(c.record().status, "sent", "rfed has it after all: the truth outranks the failure");
     assert.equal(c.events.at(-1).status, "sent");
-    c.a.close();
+    c.link.close();
 });
 
 test("a request Resource that fails fails the post on that event, and no §1 clock ran", async () => {
-    const c = client({ pair: { drop: (p, from) => from === "a" && p.context === Packet.RESOURCE_ADV } });
+    const c = await client({ drop: (raw, from) => from === "client" && packets([raw])[0].context === Context.RESOURCE_ADVERTISEMENT });
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "unreachable ".repeat(100)));
-    assert.match(await sending, /^failed: sending the request as a Resource failed: /);
+    // Its advertisement never arrives: the Resource's own waits run out.
+    await advanceUntil(c.pair, () => sending.done, "the post's outcome", { step: 1 });
+    assert.match(await sending, /^failed: the request could not be delivered: /);
+    assert.equal(c.requests[0].request.sentAs, "resource");
     assert.equal(c.record().status, "failed");
     assert.equal(c.rfed.publishes.length, 0);
     assert.deepEqual(c.lines, [], "rfed never held it");
-    c.a.close();
+    c.link.close();
 });
 
 test("disconnect(): the shipped stop closes rfed.link, which fails the post; rfed's echo on the next connection makes it sent", async () => {
-    const c = client();
+    const c = await client();
     Object.assign(c.self, {
         _annTimer: null, _unhookPageLifecycle() {}, _rfedReopenArmed: new Set(), _pendingTickets: new Map(),
         _rfedLinkPromises: new Map(), _rfedServiceReady: new Set(["link"]), _rfedServiceWaiters: new Map(),
         _rfedOpenedChannelHashes: new Set(), _rfedPullState: new Map(),
-        _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(), _groupLinks: new Map(),
-        _groupLinkPromises: new Map(), _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),
+        _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(),
+        _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),
         _groupPathsRequested: new Set(), _groupFallbacks: new Map(), _setStatus() {},
-        _distroUploads: new DistroUploads(), _distroOutboxInFlight: new Map(),
+        _distroUploads: new DistroUploads(),
     });
     const disconnect = compile("disconnect()", { clearInterval() {}, clearTimeout() {}, console: quiet })(c.self);
     const sending = outcome(c.self.sendChannelMessage(CHANNEL, "posted as the tab was taken over"));
     await c.rfed.took(0);
     disconnect();
-    assert.equal(c.a.status, Link.CLOSED);
-    assert.equal(await sending, "failed: the link closed before a response");
+    await c.pair.settle();
+    assert.equal(c.link.state, LinkState.CLOSED);
+    assert.equal(await decided(sending), "failed: the link closed: closed by this end");
     assert.equal(c.record().status, "failed");
     assert.equal(c.events.at(-1).kind === "status" || c.events.at(-1).kind === "channel-send-complete", true);
     assert.ok(c.events.some((e) => e.kind === "status" && e.status === "failed"), "the failure is shown");
 
     // rfed had it, and the next connection's push (or pull) brings it back.
-    assert.equal(c.self._handleChannelPacket(c.rfed.wire(0)), true, "held, never shown twice");
+    assert.equal(await c.self._handleChannelPacket(c.rfed.wire(0)), true, "held, never shown twice");
     assert.equal(c.record().status, "sent");
     assert.equal(c.events.at(-1).status, "sent");
     assert.deepEqual(c.lines, []);
 });
 
 test("a post that fails before it is published (the subscription is refused) is failed, and the bubble is told", async () => {
-    const c = client({ subscribe: async () => { throw new Error("RFed refused subscription"); } });
-    assert.equal(await outcome(c.self.sendChannelMessage(CHANNEL, "refused")), "failed: RFed refused subscription");
+    const c = await client({ subscribe: async () => { throw new Error("RFed refused subscription"); } });
+    assert.equal(await decided(outcome(c.self.sendChannelMessage(CHANNEL, "refused"))), "failed: RFed refused subscription");
     assert.equal(c.record().status, "failed");
     assert.deepEqual(statusEvents(c), [["channel-send-pending", "sending"], ["status", "failed"], ["channel-send-complete", "failed"]]);
     assert.equal(c.rfed.publishes.length, 0);
     assert.deepEqual(c.linksAsked, []);
-    c.a.close();
+    c.link.close();
 });
 
 test("app.js changes a channel post's status only through _setChannelPostStatus, which tells the UI", () => {

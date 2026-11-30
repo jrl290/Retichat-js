@@ -29,7 +29,7 @@
  * stranger is checked too.
  *
  * The clients are test_group_net.mjs's: the real shipped code extracted
- * from app.js, stubbed at the edge only.
+ * from app.js over lib/lxmf's client, stubbed at the edge only.
  *
  * Run: node --test control_messages_no_chat.test.mjs
  */
@@ -38,7 +38,8 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import { install, methodBody } from "./test_app_source.mjs";
 import { groupClient, network, settle, lxmfHash, lxm, quiet, Identity } from "./test_group_net.mjs";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
+import { Field } from "./lib/lxmf/index.js";
+import * as LXMF from "./lib/message_fields.js";
 import { DISTRO_CHANNEL_TYPE } from "./lib/channel_sync.js";
 import { DISTRO_GROUP_TYPE } from "./lib/group_sync.js";
 import { applyReaction } from "./lib/reactions.js";
@@ -71,9 +72,9 @@ test("these tests read the chat list's rule: its direct-message rows are Contact
 
 for (const filter of [false, true]) {
     test(`Group actions on the direct path, statuses included, make no chat row and no contact (privacy filter ${filter ? "on" : "off"})`, async () => {
-        const c = named("the creator", groupClient({ filter, name: "Cee" }));
-        const m = named("a member", groupClient({ filter, name: "Emm" }));
-        const n = named("one who declines", groupClient({ filter, name: "Enn" }));
+        const c = named("the creator", await groupClient({ filter, name: "Cee" }));
+        const m = named("a member", await groupClient({ filter, name: "Emm" }));
+        const n = named("one who declines", await groupClient({ filter, name: "Enn" }));
         const all = [c, m, n];
         acquaint(all);
         // With the filter on, an invite counts only from an allowlisted
@@ -113,12 +114,12 @@ for (const filter of [false, true]) {
 }
 
 test("as the Distro on two devices: Group actions, their Distro Syncs and the Distro Fanout make no chat row and no contact", async () => {
-    const Did = Identity.create();
+    const Did = await Identity.create();
     const D = lxmfHash(Did);
-    const u1 = named("Distro Device 1", groupClient({ distro: Did, name: "You" }));
-    const u2 = named("Distro Device 2", groupClient({ distro: Did, name: "You" }));
-    const c = named("the creator", groupClient({ name: "Cee" }));
-    const m = named("a member", groupClient({ name: "Emm" }));
+    const u1 = named("Distro Device 1", await groupClient({ distro: Did, name: "You" }));
+    const u2 = named("Distro Device 2", await groupClient({ distro: Did, name: "You" }));
+    const c = named("the creator", await groupClient({ name: "Cee" }));
+    const m = named("a member", await groupClient({ name: "Emm" }));
     const all = [u1, u2, c, m];
     acquaint(all, [D]);
     c.know(Did);
@@ -163,12 +164,12 @@ test("as the Distro on two devices: Group actions, their Distro Syncs and the Di
  *  (test_group_net.mjs leaves it out), a peer that knows it, and the Distro
  *  Sync of a channel join or leave recorded where the path hands it on
  *  (distro_channels.test.mjs runs that handler itself). */
-function distroDevice() {
-    const Did = Identity.create();
+async function distroDevice() {
+    const Did = await Identity.create();
     const D = lxmfHash(Did);
-    const u = named("the Distro Device", groupClient({ distro: Did, name: "You" }));
-    const sibling = Identity.create();
-    const peer = Identity.create();
+    const u = named("the Distro Device", await groupClient({ distro: Did, name: "You" }));
+    const sibling = await Identity.create();
+    const peer = await Identity.create();
     u.know(peer);
     install(u.self, { Buffer, console: quiet, Harness: u.Harness, applyReaction }, [
         "_applyReaction(store, convHash, record, reactor, emoji, at)",
@@ -180,11 +181,11 @@ function distroDevice() {
 }
 
 test("one-off control messages on the Distro path make no chat row and no contact", async () => {
-    const { u, Did, D, siblingHex, peer, P, channelSyncs } = distroDevice();
+    const { u, Did, D, siblingHex, peer, P, channelSyncs } = await distroDevice();
     const name = (fields) => { fields.set(0xD1, new Map([[0x00, Buffer.from("Pea")]])); return fields; };
     const reaction = () => LXMF.reactionField(Buffer.alloc(32, 7), "👍");
     const cases = [
-        ["a delivery notification nobody waits on", peer, new Map([[LXMF.FIELD_TICKET, Buffer.alloc(8, 9)]])],
+        ["a delivery notification nobody waits on", peer, new Map([[Field.TICKET, Buffer.alloc(8, 9)]])],
         ["a reaction to a message not held", peer, new Map([[LXMF.FIELD_REACTION, reaction()]])],
         ["a Distro Sync of a send carrying only a reaction", Did, new Map([
             [LXMF.FIELD_CUSTOM_TYPE, LXMF.DISTRO_SENT_TYPE], [LXMF.FIELD_CUSTOM_DATA, P], [LXMF.FIELD_CUSTOM_META, siblingHex],
@@ -207,7 +208,7 @@ test("one-off control messages on the Distro path make no chat row and no contac
             [LXMF.FIELD_CUSTOM_TYPE, LXMF.DISTRO_TRANSFER_TYPE], [LXMF.FIELD_CUSTOM_DATA, "00".repeat(64)]])],
     ];
     for (const [what, from, fields] of cases) {
-        await u.receiveDistro(lxm(from, D, "", name(fields)));
+        await u.receiveDistro(await lxm(from, D, "", name(fields)));
         await settle();
         noChat([u], `after ${what}`);
     }
@@ -215,34 +216,34 @@ test("one-off control messages on the Distro path make no chat row and no contac
 });
 
 test("a Distro control message that reached the Device Address instead of the Distro Address makes no chat row", async () => {
-    const Did = Identity.create();
+    const Did = await Identity.create();
     const D = lxmfHash(Did);
-    const u = named("the device", groupClient({ name: "You" }));
-    const sibling = lxmfHash(Identity.create());
+    const u = named("the device", await groupClient({ name: "You" }));
+    const sibling = lxmfHash(await Identity.create());
     u.know(Did);
     for (const [type, data] of [
-        [LXMF.DISTRO_SENT_TYPE, lxmfHash(Identity.create())],
+        [LXMF.DISTRO_SENT_TYPE, lxmfHash(await Identity.create())],
         [DISTRO_CHANNEL_TYPE, ["join", "public.tea", Date.now()]],
         [DISTRO_GROUP_TYPE, ["post", "00".repeat(16), Date.now()]],
         ["rfed.distro.newer", null],
     ]) {
         const fields = new Map([[LXMF.FIELD_CUSTOM_TYPE, type], [LXMF.FIELD_CUSTOM_META, sibling]]);
         if (data !== null) fields.set(LXMF.FIELD_CUSTOM_DATA, data);
-        await u.receive(lxm(Did, u.own, "", fields));
+        await u.receive(await lxm(Did, u.own, "", fields));
         noChat([u], `after a ${type} message from the Distro Address`);
     }
     // ... while a message from it is a message, as ever.
-    await u.receive(lxm(Did, u.own, "a real message"));
+    await u.receive(await lxm(Did, u.own, "a real message"));
     assert.deepEqual(chatRows(u), [D]);
 });
 
-test("an announce from a stranger makes no row at all, and one from a known peer lists nobody", () => {
-    const u = named("the device", groupClient({ name: "You" }));
-    const stranger = Identity.create();
-    u.ContactStore.updateFromAnnounce(lxmfHash(stranger), { appData: null, identity: stranger });
+test("an announce from a stranger makes no row at all, and one from a known peer lists nobody", async () => {
+    const u = named("the device", await groupClient({ name: "You" }));
+    const stranger = await Identity.create();
+    u.ContactStore.updateFromAnnounce(lxmfHash(stranger), { appData: null, publicKey: stranger.publicKey });
     assert.equal(u.ContactStore.known(lxmfHash(stranger)), false);
-    const peer = Identity.create();
+    const peer = await Identity.create();
     u.know(peer);
-    u.ContactStore.updateFromAnnounce(lxmfHash(peer), { appData: null, identity: peer });
+    u.ContactStore.updateFromAnnounce(lxmfHash(peer), { appData: null, publicKey: peer.publicKey });
     noChat([u], "after the announces");
 });

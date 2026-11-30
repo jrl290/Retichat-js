@@ -7,19 +7,20 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { hkdf } from "@noble/hashes/hkdf";
-import { sha256 } from "@noble/hashes/sha256";
-import MsgPack from "./lib/rns/msgpack.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import Cryptography from "./lib/rns/cryptography.js";
+import { createHash, hkdfSync } from "node:crypto";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { destinationHashFor } from "./lib/reticulum/names.js";
+import { buildAnnounce } from "./lib/reticulum/announce.js";
+import { decodePacket } from "./lib/reticulum/packet.js";
 import * as Rfed from "./lib/rfed.js";
 
 const a = (byte) => Buffer.alloc(16, byte);
 const hex = (b) => Buffer.from(b).toString("hex");
-const pack = (v) => MsgPack.pack(v);
+const pack = (v) => Buffer.from(msgpack.encode(v));
 const bytes = (...b) => Buffer.from(b);
+const sha256 = (data) => createHash("sha256").update(data).digest();
+const hkdf = (ikm, salt, length) => Buffer.from(hkdfSync("sha256", ikm, salt, Buffer.alloc(0), length));
 
 // LXMF's stamp worth, recomputed here from LXStamper's definition (the
 // workblock: `rounds` HKDF-SHA256 expansions of 256 bytes over the
@@ -31,7 +32,7 @@ function worth(material, stamp, rounds) {
     const parts = [];
     for (let n = 0; n < rounds; n++) {
         const salt = sha256(Buffer.concat([hash, pack(n)]));
-        parts.push(Buffer.from(hkdf(sha256, hash, salt, "", 256)));
+        parts.push(hkdf(hash, salt, 256));
     }
     const result = sha256(Buffer.concat([...parts, stamp]));
     let zeros = 0;
@@ -74,7 +75,7 @@ test("an announce that says 3 in another form is not read (rfed.rs an_announce_t
 
 test("the requests are the standard's forms (rfed.rs the_requests_are_the_standards_forms)", () => {
     const ch = a(1);
-    const value = (b) => MsgPack.unpack(b);
+    const value = (b) => msgpack.decode(b);
     assert.deepEqual(value(Rfed.hello(true, null)), [true, null]);
     assert.deepEqual(value(Rfed.hello(false, 3600)), [false, 3600]);
     assert.deepEqual(value(Rfed.channelSubscribe(ch, true)), [ch, true]);
@@ -105,7 +106,7 @@ test("bytes are bin, never a packed value inside a bin (rfed.rs bytes_are_bin_ne
 
 test("answers are accepted or refused with their reason (rfed.rs answers_are_accepted_or_refused_with_their_reason)", () => {
     const read = (b) => Rfed.readAccepted(Rfed.decode(b));
-    assert.equal(read(MsgPack.pack(Rfed.pushAnswer(true))).ok, true);
+    assert.equal(read(pack(Rfed.pushAnswer(true))).ok, true);
     assert.equal(read(pack([true])).ok, true);
     const refused = read(pack([false, "no_hello"]));
     assert.equal(Rfed.isRefused(refused, Rfed.REASON.NO_HELLO), true);
@@ -181,13 +182,13 @@ test("the pushes are read and answered (rfed.rs the_pushes_are_read_and_answered
     const message = Buffer.alloc(40, 9);
     assert.deepEqual(Rfed.readLxmfDelivery(Rfed.decode(pack(message))), message);
     assert.equal(Rfed.readLxmfDelivery(Buffer.alloc(16, 9)), null, "no more than an address");
-    assert.deepEqual(MsgPack.pack(Rfed.pushAnswer(true)), bytes(0x91, 0xc3));
-    assert.deepEqual(Rfed.decode(MsgPack.pack(Rfed.pushAnswer(false))), [false, "failed"]);
-    assert.deepEqual(Rfed.decode(MsgPack.pack(Rfed.PUSH_INVALID)), [false, "invalid"]);
+    assert.deepEqual(pack(Rfed.pushAnswer(true)), bytes(0x91, 0xc3));
+    assert.deepEqual(Rfed.decode(pack(Rfed.pushAnswer(false))), [false, "failed"]);
+    assert.deepEqual(Rfed.decode(pack(Rfed.PUSH_INVALID)), [false, "invalid"]);
 });
 
 test("a push's path is told from the path hash its request carries", () => {
-    const hashOf = (path) => Cryptography.truncatedHash(Buffer.from(path, "utf8"));
+    const hashOf = (path) => sha256(Buffer.from(path, "utf8")).subarray(0, 16);
     assert.equal(Rfed.pushPath(hashOf("/channel/delivery")), Rfed.PATH.CHANNEL_DELIVERY);
     assert.equal(Rfed.pushPath(hashOf("/lxmf/delivery")), Rfed.PATH.LXMF_DELIVERY);
     // Today's pushes are no push of the standard's.
@@ -199,7 +200,7 @@ test("a push is answered as the standard has it (rfed.rs the_hello_opening_accep
     const keeps = () => true;
     const fails = () => false;
     const message = Buffer.alloc(40, 9);
-    assert.deepEqual(MsgPack.pack(Rfed.answerPush("/lxmf/delivery", message, keeps)), bytes(0x91, 0xc3));
+    assert.deepEqual(pack(Rfed.answerPush("/lxmf/delivery", message, keeps)), bytes(0x91, 0xc3));
     assert.deepEqual(Rfed.answerPush("/lxmf/delivery", message, fails), [false, "failed"]);
     let asked = false;
     const sees = () => { asked = true; return true; };
@@ -282,22 +283,30 @@ test("the web's own registrations: every channel with wake false, its Distro, no
     assert.deepEqual(Rfed.afterHello({ channels: [[hex(a(1)).toUpperCase(), false]] }, { ...none, channels: [[hex(a(1)), false]] }).subscribe, []);
 });
 
-test("the addresses are the standard's (rfed.rs the_addresses_are_the_standards, the_link_address_is_rfed_link_under_the_nodes_identity)", () => {
-    const identity = Identity.create();
+test("the addresses are the standard's (rfed.rs the_addresses_are_the_standards, the_link_address_is_rfed_link_under_the_nodes_identity)", async () => {
+    const identity = await Identity.create();
     const hash = identity.hash;
-    assert.equal(Rfed.linkAddress(hash), Destination.hash({ hash }, "rfed", "link").toString("hex"));
+    // A destination's address: the first 16 bytes of the SHA-256 of its
+    // name hash (the first 10 bytes of the SHA-256 of the name) and the
+    // identity hash; and lib/reticulum's own, which the endpoint looks up.
+    const address = async (name) => {
+        const own = hex(sha256(Buffer.concat([sha256(name).subarray(0, 10), hash])).subarray(0, 16));
+        assert.equal(hex(await destinationHashFor(name, identity)), own, `${name}: lib/reticulum's address`);
+        return own;
+    };
+    assert.equal(Rfed.linkAddress(hash), await address("rfed.link"));
     assert.equal(Rfed.linkAddress(hex(hash)), Rfed.linkAddress(hash), "the identity hash as hex");
-    assert.equal(Rfed.distroAddress(hash), Destination.hash({ hash }, "lxmf", "delivery").toString("hex"));
-    assert.equal(Rfed.propagationAddress(hash), Destination.hash({ hash }, "lxmf", "propagation").toString("hex"));
+    assert.equal(Rfed.distroAddress(hash), await address("lxmf.delivery"));
+    assert.equal(Rfed.propagationAddress(hash), await address("lxmf.propagation"));
 });
 
-test("a Distro's announce is laid out and signed as Reticulum does (rfed.rs a_distros_announce_is_laid_out_and_signed_as_reticulum_does)", () => {
-    const distro = Identity.create();
+test("a Distro's announce is laid out and signed as Reticulum does (rfed.rs a_distros_announce_is_laid_out_and_signed_as_reticulum_does)", async () => {
+    const distro = await Identity.create();
     const address = Buffer.from(Rfed.distroAddress(distro.hash), "hex");
-    const key = distro.getPublicKey();
+    const key = Buffer.from(distro.publicKey);
     const appData = pack([null, null, [0xd0]]);
     for (const ratchet of [null, Buffer.alloc(32, 5)]) {
-        const announce = Rfed.distroAnnounceData(distro, { ratchet, appData });
+        const announce = await Rfed.distroAnnounceData(distro, { ratchet, appData });
         const r = ratchet ? 32 : 0;
         assert.equal(announce.length, 64 + 10 + 10 + r + 64 + appData.length);
         assert.deepEqual(announce.subarray(0, 64), key);
@@ -308,33 +317,36 @@ test("a Distro's announce is laid out and signed as Reticulum does (rfed.rs a_di
         const signature = announce.subarray(84 + r, 148 + r);
         assert.deepEqual(announce.subarray(148 + r), appData);
         const signed = Buffer.concat([address, announce.subarray(0, 84 + r), appData]);
-        assert.equal(distro.validate(signature, signed), true, "signed as Reticulum signs an announce");
+        assert.equal(await distro.verify(signed, signature), true, "signed as Reticulum signs an announce");
     }
     assert.deepEqual(Rfed.lxmfDeliveryNameHash(), createHash("sha256").update("lxmf.delivery").digest().subarray(0, 10));
 });
 
-test("a Distro's announce is what Reticulum's own Destination makes of the same parts", () => {
+test("a Distro's announce is what Reticulum's own announce makes of the same parts", async () => {
     // The web's Reticulum stack builds an announce the same way
-    // (Destination.buildAnnounceData): with the same random hash and the
-    // same second, the two are byte for byte the same.
-    const distro = Identity.create();
+    // (lib/reticulum announce.js buildAnnounce): with the same random bytes
+    // and the same second, the two are byte for byte the same.
+    const distro = await Identity.create();
     const appData = pack([Buffer.from("name"), null, [0xd0]]);
     const random = Buffer.from([1, 2, 3, 4, 5]);
     const nowMs = 1_800_000_000_000;
-    const time = Buffer.alloc(5);
-    time.writeUIntBE(Math.floor(nowMs / 1000), 0, 5);
-    const destination = new Destination(null, distro, Destination.OUT, Destination.SINGLE, "lxmf", "delivery");
-    const { announceData } = destination.buildAnnounceData(appData, { randomHash: Buffer.concat([random, time]) });
-    assert.deepEqual(Rfed.distroAnnounceData(distro, { appData, nowMs, random }), announceData);
+    for (const ratchet of [null, Buffer.alloc(32, 9)]) {
+        const raw = await buildAnnounce({
+            identity: distro, nameHash: Rfed.lxmfDeliveryNameHash(), destinationHash: Buffer.from(Rfed.distroAddress(distro.hash), "hex"),
+            ratchet, appData, random5: random, emittedAt: nowMs / 1000,
+        });
+        assert.deepEqual(await Rfed.distroAnnounceData(distro, { ratchet, appData, nowMs, random }), Buffer.from(decodePacket(raw).data));
+    }
 });
 
-test("a Distro registration is signed by the Distro over the device's key (rfed.rs a_distro_registration_is_signed_by_the_distro_over_the_devices_key)", () => {
-    const distro = Identity.create();
-    const device = Identity.create();
-    const key = device.getPublicKey();
-    const signature = Rfed.distroRegistrationSignature(distro, key);
+test("a Distro registration is signed by the Distro over the device's key (rfed.rs a_distro_registration_is_signed_by_the_distro_over_the_devices_key)", async () => {
+    const distro = await Identity.create();
+    const device = await Identity.create();
+    const key = device.publicKey;
+    const signature = await Rfed.distroRegistrationSignature(distro, key);
     assert.equal(signature.length, 64);
-    assert.equal(distro.validate(signature, key), true);
+    assert.equal(await distro.verify(key, signature), true);
+    assert.equal(await device.verify(key, signature), false, "the Distro's signature, not the device's");
 });
 
 test("LXMF's terms are read from its announce (rfed.rs lxmfs_terms_are_read_from_its_announce)", () => {

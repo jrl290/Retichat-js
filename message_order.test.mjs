@@ -8,7 +8,8 @@
  *
  *   - lib/message_order.js addInOrder, the one rule the three stores use;
  *   - the real MsgStore, GroupMsgStore and ChannelMsgStore (app.js);
- *   - connect()'s router message handler storing a DM pulled late;
+ *   - connect()'s handling of a lib/lxmf `message` event (_recordOf, then
+ *     _takeLxmfMessage) storing a DM pulled late;
  *   - _syncOpenChatMessages and _holdView (app.js) over a fake DOM with a
  *     layout: a late row goes in at its place under its own date marker, the
  *     reader's view stays put (at the bottom it stays at the bottom), only a
@@ -19,19 +20,17 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Buffer } from "node:buffer";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import * as DN from "./lib/display_name.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { fromHex } from "./lib/reticulum/bytes.js";
+import { packMessage, readMessage, validityOf } from "./lib/lxmf/index.js";
+import { addressHexOf } from "./lib/hashes.js";
 import { addInOrder } from "./lib/message_order.js";
-import { dayMarkers, sentTimeMs } from "./lib/day_markers.js";
-import { build, fn, install, memoryStorage, messageHandler, methodBody } from "./test_app_source.mjs";
+import { dayMarkers } from "./lib/day_markers.js";
+import { appImports, build, fn, install, memoryStorage, messageHandler, methodBody } from "./test_app_source.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
+const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const HOUR = 3_600_000;
 const NOON = Date.UTC(2026, 8, 30, 12);          // Wednesday 2026-09-30 12:00 UTC
 const CTX = { now: NOON, timeZone: "UTC", locale: "en-US" };
@@ -140,39 +139,34 @@ test("the 500 cap drops what arrived first, and its attachments (onDiscard); a l
     }
 });
 
-test("a DM pulled late (router handler) is stored at its sent time, among the messages of its time", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("a DM pulled late (connect()'s message handler) is stored at its sent time, among the messages of its time", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const storage = memoryStorage();
+    // The real ContactStore over the names app.js imports.
     const ContactStore = build("ContactStore", {
-        sGet: storage.sGet, sSet: storage.sSet, LXMF, Date,
-        migrateContact: DN.migrateContact, contactName: DN.contactName, shortHash: DN.shortHash,
-        cleanDisplayName: DN.clean, acceptMessageNameAt: DN.acceptMessageNameAt,
-        PeerRatchets: { rowAdded() {} },
+        ...(await appImports()), sGet: storage.sGet, sSet: storage.sSet, Date, PeerRatchets: { rowAdded() {} },
     });
     ContactStore.init();
     const MsgStore = build("MsgStore", { sGet: storage.sGet, sSet: storage.sSet, Harness, Date });
     const self = { _onMsg: [], _pendingTickets: new Map(), _handleGroupMessage() {}, _handleDistroIdentityTransfer() {} };
     const handle = messageHandler({
-        Buffer, LxmfSeen: { check: () => false }, Harness, console: quiet,
-        RnsClient: { ownHash: lxmfHash(me) }, LXMF, LXMessage, ContactStore, MsgStore,
-        decodeDisplayName: DN.decodePayload, sentTimeMs,
+        Harness, console: quiet, RnsClient: { ownHash: lxmfHash(me) }, ContactStore, MsgStore,
     })(self);
-    const deliver = (content, seconds) => {
-        const m = new LXMessage();
-        m.timestamp = seconds;
-        m.sourceHash = Buffer.from(lxmfHash(alice), "hex");
-        m.destinationHash = Buffer.from(lxmfHash(me), "hex");
-        m.title = "";
-        m.content = content;
-        m.fields = new Map();
-        const packed = m.pack(alice, false);
-        handle(LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16)));
+    // alice's message sent at `seconds`, as lib/lxmf's client hands it over
+    // once fetched from the node: read from its packing, alice's key not held.
+    const deliver = async (content, seconds) => {
+        const sent = await packMessage({
+            source: alice, destinationHash: fromHex(lxmfHash(me)), sourceHash: fromHex(lxmfHash(alice)),
+            timestamp: seconds, title: "", content, fields: new Map(),
+        });
+        const message = await readMessage(sent.packed);
+        await handle({ message, validity: await validityOf(message, null), method: "propagated" });
     };
     const now = Date.now() / 1000;
-    deliver("an hour ago", now - 3600);
-    deliver("just now", now);
-    deliver("two days ago, pulled late", now - 2 * 86400);
-    deliver("ten minutes ago, pulled late", now - 600);
+    await deliver("an hour ago", now - 3600);
+    await deliver("just now", now);
+    await deliver("two days ago, pulled late", now - 2 * 86400);
+    await deliver("ten minutes ago, pulled late", now - 600);
     assert.deepEqual(MsgStore.get(lxmfHash(alice)).map((m) => m.content),
         ["two days ago, pulled late", "an hour ago", "ten minutes ago, pulled late", "just now"]);
 });

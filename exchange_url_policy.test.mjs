@@ -88,9 +88,9 @@ test("a page served with no policy refuses nothing: a local server and its local
 });
 
 test("the requests checked are the ones PostInterface makes: the base without a trailing \"/\", then each path", () => {
-    const iface = readFileSync(new URL("./lib/rns/interfaces/post_interface.js", import.meta.url), "utf8");
-    assert.match(iface, /this\._baseUrl = baseUrl\.replace\(\/\\\/\$\/, ""\);/);
-    const used = [...iface.matchAll(/'(\/v1\/interfaces\/[a-z]+)'/g)].map((m) => m[1]);
+    const iface = readFileSync(new URL("./lib/post/post_interface.js", import.meta.url), "utf8");
+    assert.match(iface, /this\.url = String\(url\)\.replace\(\/\\\/\$\/, ''\);/);
+    const used = [...iface.matchAll(/['`](?:\$\{this\.url\})?(\/v1\/interfaces\/[a-z]+)['`]/g)].map((m) => m[1]);
     assert.deepEqual([...new Set(used)].sort(), [...EXCHANGE_PATHS].sort(), "every path PostInterface requests, and only those");
     // An exact path source allows the one URL it names: no exchange fits it.
     assert.match(exchangeUrlRefusal("https://n.example/reticulum", "connect-src https://n.example/reticulum", "https://p.example/") ?? "", /not among/);

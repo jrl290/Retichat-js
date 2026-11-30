@@ -27,10 +27,11 @@
  *    makes it up and hands it on; nothing is re-bound on it
  *    (rfed_link_recovery.test.mjs runs the hello on the link).
  *
- * The client's link is the client's end of a real Link pair
- * (test_link_pair.mjs), made and listened on by the shipped _ensureRfedLink;
- * the node's end says the hello's answer and sends each push as a request,
- * and reads the device's answer as rfed does.
+ * The client's link is a real lib/reticulum link to the node's rfed.link,
+ * two endpoints joined in process (test_link_pair.mjs), made and listened
+ * on by the shipped _ensureRfedLink (its pushes served by _servePushes); the
+ * node's end says the hello's answer and sends each push as a request, and
+ * reads the device's answer as rfed does.
  *
  * Run: node --test rfed_link_push_contract.test.mjs
  */
@@ -38,38 +39,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import * as Rfed from "./lib/rfed.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Link from "./lib/rns/link.js";
-import MsgPack from "./lib/rns/msgpack.js";
+import { Identity, LinkState } from "./lib/reticulum/index.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { linkPair } from "./test_link_pair.mjs";
+import { rfedPair, until } from "./test_link_pair.mjs";
 import { app, constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
 
-const HELLO_HASH = Cryptography.truncatedHash(Buffer.from(Rfed.PATH.HELLO, "utf8"));
 const DISTRO = "d1".repeat(16);
 const OWN = "e2".repeat(16);
 const hex = (b) => Buffer.from(b).toString("hex");
 const bytes = (n, k = 7) => Buffer.from(Array.from({ length: n }, (_, i) => (i * k) % 251));
 const quiet = { log() {}, warn() {}, error() {} };
-const rfedRequestTimeoutMs = fn("rfedRequestTimeoutMs", "link", {
-    TRAFFIC_TIMEOUT_FACTOR: constValue("TRAFFIC_TIMEOUT_FACTOR"), RESPONSE_MAX_GRACE_MS: constValue("RESPONSE_MAX_GRACE_MS"),
-});
-
-/** One round of the event loop's timers (the links' events) and deliveries (the wire's). */
-const round = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setImmediate(resolve));
-};
-const settle = async (rounds = 4) => { for (let i = 0; i < rounds; i++) await round(); };
-/** Wait, a round at a time, for `probe` (a failure bound only). */
-async function until(probe, what) {
-    for (let i = 0; i < 200; i++) {
-        if (probe()) return;
-        await round();
-    }
-    assert.fail(`never happened: ${what}`);
-}
+const rttMs = fn("rttMs", "link", {});
+const NO_ANSWER = "no answer: the request is still waiting";
 
 /**
  * A client of the shipped _ensureRfedLink and _onRfedLinkPush, with what
@@ -78,27 +60,13 @@ async function until(probe, what) {
  * brings rfed.link up (the node accepts its hello) and returns the link and
  * the node's end of it.
  */
-function client(keep = {}) {
-    const links = [];
-    const ends = [];
+async function client(keep = {}) {
+    const pair = await rfedPair();
     const handed = [];
     let pulls = 0;
-    class PairLink extends Link {
-        constructor() {
-            super();
-            const { a, b } = linkPair();
-            a.status = Link.PENDING;
-            a.establish = () => {};
-            b.on("request", ({ requestId, path }) => {
-                if (Buffer.from(path).equals(HELLO_HASH)) b.sendResponse(requestId, [true, [], [], [], [], 0, null]);
-            });
-            links.push(a);
-            ends.push(b);
-            return a;
-        }
-    }
+    await pair.rfed.handle(Rfed.PATH.HELLO, () => [true, [], [], [], [], 0, null]);
     const env = {
-        Link: PairLink, IdMgr: { id: Identity.create() }, Rfed, rfedRequestTimeoutMs, Buffer, Date, console: quiet,
+        IdMgr: { id: await Identity.create() }, Rfed, rttMs, LinkState, msgpack, Buffer, Date, console: quiet,
         Harness: { event() {} }, DistroManager: { has: true, lxmfDeliveryHash: DISTRO },
         RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"), RFED_LINK_MAX_REQUEST_SIZE: 1_000_129,
         RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"), RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"),
@@ -106,39 +74,48 @@ function client(keep = {}) {
     };
     const self = {
         ...withoutBackup(),
-        _cfg: { rfedNodeHash: "c".repeat(32) },
+        _endpoint: pair.client,
+        _cfg: { rfedNodeHash: pair.nodeIdentity.hashHex },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(),
         _rfedServiceReady: new Set(["link"]), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
         _rfedSubscriptionPromises: new Map(), _rfedHello: null, _distroUploads: new DistroUploads(),
-        _lxmfRouter: { destination: { hash: Buffer.from(OWN, "hex") } },
-        _getRfedDest: () => ({}),
+        // lib/lxmf's client: the device's own address, and its answer to a
+        // message pushed to it ([held, ...]).
+        _lxmf: {
+            addressHex: OWN,
+            answerPush: async (message) => { handed.push(["own", hex(message)]); return [await (keep.own ?? (() => true))(message)]; },
+        },
+        _getRfedDest: () => pair.destination,
         _takeHello: (link, hello) => { self._rfedHello = { link, answer: hello, at: Date.now() }; },
-        _onRfedLinkClosed() {}, _rfedCarrier: () => null, _sendDistroOutbox() {},
-        _handleChannelPacket: (data) => { handed.push(["channel", hex(data)]); return (keep.channel ?? (() => true))(data); },
+        _onRfedLinkClosed() {}, _rfedCarrier: () => null, _sendDistroOutbox() {}, _heardOn() {},
+        _handleChannelPacket: async (data) => { handed.push(["channel", hex(data)]); return (keep.channel ?? (() => true))(data); },
         _handleDistroBlob: (dest, message) => { handed.push(["distro", hex(dest), hex(message)]); return (keep.distro ?? (() => true))(message); },
-        _onPropagatedPush: (message) => { handed.push(["own", hex(message)]); return (keep.own ?? (() => true))(message); },
         _pullDistroMessages: async () => { pulls++; return []; },
     };
     install(self, env, ["_ensureRfedLink()", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)",
-        "_onRfedLinkPush(link, requestId, pathHash, data)"]);
+        "_servePushes(link)", "_onRfedLinkPush(link, path, data)"]);
     const open = async () => {
-        const pending = self._ensureRfedLink();
-        const link = links.at(-1);
-        link.status = Link.ACTIVE;
-        link.emit("established");
-        assert.equal(await pending, link);
-        return { link, node: ends.at(-1) };
+        const link = await self._ensureRfedLink();
+        await pair.settle();
+        return { link, node: pair.links.at(-1) };
     };
     /** The node pushes `value` on `path` (RFed.md §3.4): resolves with the device's answer. */
-    const push = (node, path, value) => node.responseFor(node.sendRequestPacked(path, MsgPack.pack(value), { timeoutMs: 20_000 }));
-    return { self, open, push, handed, pulls: () => pulls };
+    const push = (node, path, value) => node.request(path, value).response.then(({ data }) => data);
+    /** The answer to a push once nothing more happens, or NO_ANSWER. */
+    const answerOf = async (node, path, value) => {
+        let answer = NO_ANSWER;
+        push(node, path, value).then((data) => { answer = data; }, (e) => { answer = `failed: ${e.message}`; });
+        await pair.settle();
+        return answer;
+    };
+    return { pair, self, open, push, answerOf, handed, pulls: () => pulls };
 }
 
 const message = (dest, body = "an encrypted LXMF message") => Buffer.concat([Buffer.from(dest, "hex"), Buffer.from(body)]);
 
 test("a /channel/delivery push is answered with what happened to the post: [true] when it is kept, [false, \"failed\"] when it is dropped", async () => {
     const verdicts = [true, false, true];
-    const c = client({ channel: () => verdicts.shift() });
+    const c = await client({ channel: () => verdicts.shift() });
     const { node } = await c.open();
     const channel = Buffer.alloc(16, 0x11);
     const post = Buffer.from("a post in its wire form");
@@ -157,7 +134,7 @@ test("a /channel/delivery push is answered with what happened to the post: [true
 test("an /lxmf/delivery push goes by the address it starts with: the Distro's, the device's own (answered once its keep settles), or neither (not kept)", async () => {
     let distroKeeps = true;
     const own = [];
-    const c = client({
+    const c = await client({
         distro: () => distroKeeps,
         own: () => new Promise((resolve, reject) => own.push({ resolve, reject })),
     });
@@ -173,13 +150,13 @@ test("an /lxmf/delivery push goes by the address it starts with: the Distro's, t
     // answered when its keep settles, and not before.
     let answered = null;
     const kept = c.push(node, Rfed.PATH.LXMF_DELIVERY, message(OWN)).then((a) => { answered = a; return a; });
-    await until(() => own.length === 1, "handed to _onPropagatedPush");
-    await settle();
+    await until(c.pair, () => own.length === 1, "handed to lib/lxmf's answerPush");
+    await c.pair.settle();
     assert.equal(answered, null, "no answer before its keep settles");
     own[0].resolve(true);
     assert.deepEqual(await kept, [true]);
     const lost = c.push(node, Rfed.PATH.LXMF_DELIVERY, message(OWN, "no key opens it"));
-    await until(() => own.length === 2, "the next handed to _onPropagatedPush");
+    await until(c.pair, () => own.length === 2, "the next handed to lib/lxmf's answerPush");
     own[1].reject(new Error("no ratchet opens it"));
     assert.deepEqual(await lost, [false, "failed"], "a keep that rejects did not keep it");
 
@@ -190,7 +167,7 @@ test("an /lxmf/delivery push goes by the address it starts with: the Distro's, t
 });
 
 test("a push not in the standard's form is answered [false, \"invalid\"] and handed to no one", async () => {
-    const c = client();
+    const c = await client();
     const { node } = await c.open();
     for (const [path, value, why] of [
         [Rfed.PATH.CHANNEL_DELIVERY, Buffer.from("a post"), "a bin, not [channel, post]"],
@@ -206,17 +183,20 @@ test("a push not in the standard's form is answered [false, \"invalid\"] and han
 });
 
 test("today's pushes (/delivery, /notify) and any path no push has are answered [false, \"invalid\"]; a /notify wake pulls nothing", async () => {
-    const c = client();
+    const c = await client();
     const { node } = await c.open();
     for (const path of ["/delivery", "/notify", "/lxmf/deliver", Rfed.PATH.CHANNEL_PUBLISH]) {
-        assert.deepEqual(await c.push(node, path, message(DISTRO)), [false, "invalid"], path);
+        assert.deepEqual(await c.answerOf(node, path, message(DISTRO)), [false, "invalid"], path);
     }
     assert.deepEqual(c.handed, []);
     assert.equal(c.pulls(), 0, "no /distro/pull on a wake: the node pushes what arrives (§3.4), and a hello lists what waits (§3.2)");
 });
 
 test("the push handlers report whether the blob was kept", () => {
-    for (const name of ["_handleChannelPacket(packetData)", "_handleDistroBlob(distroHash, blob)"]) {
+    // _handleDistroBlob takes the blobs one at a time, in order, and hands
+    // back the verdict of _handleDistroBlobNow, which decides.
+    assert.match(methodBody("_handleDistroBlob(distroHash, blob)"), /const turn = this\._distroBlobs\.then\(\(\) => this\._handleDistroBlobNow\(distroHash, blob\)\);[\s\S]*return turn;/);
+    for (const name of ["async _handleChannelPacket(packetData)", "async _handleDistroBlobNow(distroHash, blob)"]) {
         const body = methodBody(name);
         assert.doesNotMatch(body, /\n\s+return;\n/, `${name}: a bare return hides the verdict`);
         assert.match(body, /return true/, `${name}: must report a kept blob`);
@@ -226,7 +206,7 @@ test("the push handlers report whether the blob was kept", () => {
 
 /** pullChannel and _rfedAsk on a client whose rfed.link is up, each request answered `answer`. */
 async function refusing(answer) {
-    const c = client();
+    const c = await client();
     const { link } = await c.open();
     c.self._rfedReopenArmed.add("link");
     const asked = [];
@@ -247,23 +227,26 @@ test("a request refused no_identity or no_hello closes the link it came on, ours
         const pulled = await refusing([false, reason]);
         await assert.rejects(pulled.c.self.pullChannel("general"), new RegExp(`channel pull: refused: ${reason}`));
         assert.deepEqual(pulled.asked, [Rfed.PATH.CHANNEL_PULL]);
-        assert.equal(pulled.link.status, Link.CLOSED, `${reason}: the link is torn down`);
-        assert.equal(pulled.link.closeReason, Link.INITIATOR_CLOSED, "by this client, which re-opens nothing");
+        await pulled.c.pair.settle();
+        assert.equal(pulled.link.state, LinkState.CLOSED, `${reason}: the link is torn down`);
+        assert.equal(pulled.link.closeReason?.byThisEnd, true, "by this client, which re-opens nothing");
         assert.equal(pulled.c.self._rfedReopenArmed.has("link"), false, "and its re-open is disarmed: no establish, refuse, close loop");
 
         // Any request read as accepted or not (_rfedAsk: a subscription, the Distro's requests, /forget).
         const asked = await refusing([false, reason]);
         const read = await asked.c.self._rfedAsk(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.channelSubscribe(Buffer.alloc(16, 2), false));
         assert.equal(Rfed.isRefused(read, reason), true, "its caller is told the refusal");
-        assert.equal(asked.link.status, Link.CLOSED);
-        assert.equal(asked.link.closeReason, Link.INITIATOR_CLOSED);
+        await asked.c.pair.settle();
+        assert.equal(asked.link.state, LinkState.CLOSED);
+        assert.equal(asked.link.closeReason?.byThisEnd, true);
     }
 
     // Another refusal is the request's own: the link stays.
     const other = await refusing([false, Rfed.REASON.INVALID]);
     await assert.rejects(other.c.self.pullChannel("general"), /channel pull: refused: invalid/);
     assert.equal((await other.c.self._rfedAsk(Rfed.PATH.CHANNEL_UNSUBSCRIBE, Rfed.channelUnsubscribe(Buffer.alloc(16, 2)))).reason, "invalid");
-    assert.equal(other.link.status, Link.ACTIVE);
+    await other.c.pair.settle();
+    assert.equal(other.link.state, LinkState.ACTIVE);
     assert.equal(other.c.self._rfedReopenArmed.has("link"), true);
 });
 
@@ -292,12 +275,13 @@ test("every request's answer is checked for the refusals that end the link", () 
 });
 
 test("what the link held at the node dies with it: its hello, the subscriptions it listed or asked, and the Distro Syncs still waiting on it", () => {
-    // The rfed.link close handler is the one with the janitor comment.
-    const start = app.indexOf("The janitor, mirroring LXMRouter.jobs()");
+    // The rfed.link close handler: _ensureRfedLink's "closed" listener.
+    const ensure = methodBody("_ensureRfedLink()");
+    const start = ensure.indexOf('link.on("closed", () => {');
     assert.notEqual(start, -1);
-    const end = app.indexOf("this._rfedLinkPromises.set(key, promise);", start);
+    const end = ensure.indexOf("this._rfedLinkPromises.set(key, promise);", start);
     assert.notEqual(end, -1);
-    const closeHandler = app.slice(start, end);
+    const closeHandler = ensure.slice(start, end);
     assert.match(closeHandler, /if \(this\._rfedHello\?\.link === link\) this\._rfedHello = null;/, "its hello, when the hello is this link's");
     // The link's own attempt only: a late close of a link disconnect()
     // dropped must not drop what the link that replaced it holds
@@ -309,12 +293,12 @@ test("what the link held at the node dies with it: its hello, the subscriptions 
 
 test("a new rfed.link identifies, then says its hello, and is handed on only once the hello is accepted; nothing is re-bound on it", () => {
     const ensure = methodBody("_ensureRfedLink()");
-    assert.match(ensure, /link\.identify\(IdMgr\.id\);\s*(\/\/[^\n]*\n\s*)*this\._sayHello\(link\)\.then\(\(hello\) => \{/,
+    assert.match(ensure, /link\.identify\(IdMgr\.id\)\.then\(\(\) => this\._sayHello\(link\)\)\.then\(\(hello\) => \{/,
         "identify first, then the hello (§3.1)");
     // In the hello's answer, in this order: not accepted, closed; else up, and handed on.
     const order = ["if (!hello.ok) {", "link.close();", "ready = true;", "this._rfedLinks.set(key, link);",
         "this._rfedLinkState.set(key, RFED_LINK_ESTABLISHED);", "resolve(link);", "this._onRfedLinkEstablished(key, link, hello);"]
-        .map((statement) => [statement, ensure.indexOf(statement, ensure.indexOf("this._sayHello(link).then("))]);
+        .map((statement) => [statement, ensure.indexOf(statement, ensure.indexOf("this._sayHello(link)).then("))]);
     for (const [statement, at] of order) assert.notEqual(at, -1, `${statement} is not in the hello's answer`);
     assert.deepEqual(order.map(([, at]) => at), order.map(([, at]) => at).sort((x, y) => x - y),
         "up only on an accepted hello, which is handed on");

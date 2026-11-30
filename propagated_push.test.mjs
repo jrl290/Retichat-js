@@ -9,338 +9,298 @@
  * Nothing binds it (version 3 has no /propagation/stream/open). The
  * device's answer is the node's proof of delivery, so it says what
  * happened: `[true]` when the device holds the message, `[false,
- * "failed"]` when it could not keep it, sent once any older ratchet was
- * tried; `[false, "invalid"]` for data not in the standard's form, which is
- * not handed on. Until 2026-10-01 every such push went to _handleDistroBlob,
- * which refused anything not addressed to the distro: on round 3 staging
- * every propagated message to the web (photos up to ~921 KB, ~27 s each)
- * crossed the relay twice, the refused push and then the /get, and was
- * delivered only when something triggered a /get.
+ * "failed"]` when it could not keep it; `[false, "invalid"]` for data not
+ * in the standard's form, which is not handed on. Until 2026-10-01 every
+ * such push went to _handleDistroBlob, which refused anything not addressed
+ * to the distro: on round 3 staging every propagated message to the web
+ * (photos up to ~921 KB, ~27 s each) crossed the relay twice, the refused
+ * push and then the /get, and was delivered only when something triggered
+ * a /get.
  *
- * Now (app.js _onRfedLinkPush → _onPropagatedPush → _ingestPropagatedBlob,
- * as Android's and iOS's hand such a push to LXMF-rust
- * ingest_propagated_lxmf, the path a /get result takes): decrypted with the
- * device identity, the privacy filter as on /get, the router. The message
- * stays in LXMF's store at the node whatever the answer (§8), so its
- * transient id is recorded (PropagatedHeld, LXMF's
- * locally_delivered_transient_ids) and the next /get puts it in its haves
- * without downloading it (LXMRouter.py message_list_response).
+ * Now app.js _onRfedLinkPush sends a push by its address: the device's to
+ * lib/lxmf's client (answerPush, which takes it as a fetched message), the
+ * Distro's to _handleDistroBlob. The message stays in LXMF's store at the
+ * node whatever the answer (§8), so its transient id is held (lib/lxmf,
+ * kept by app.js's lxmfStore in "propagated_held", as before the switch),
+ * and the next /get purges it without downloading it (LXMF_BEHAVIOUR.md
+ * §7.5). The answers themselves are lxmf-tests/client.test.js's push test.
  *
- * The shipped methods cut out of app.js (test_app_source.mjs), the real
- * LXMRouter, LXMessage, MsgStore, LxmfSeen and message handler, real
- * identities and encryption, and a real request over two in-process Links
- * (test_link_pair.mjs): rfed is one end, the page the other.
+ * The shipped _onRfedLinkPush, lxmfStore and PrivacyFilter.lxmfAccept cut
+ * out of app.js (test_app_source.mjs) over lib/lxmf's clients and a
+ * propagation node on endpoints joined in process (lxmf-tests/helpers.js).
  *
  * Run: node --test propagated_push.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
-import Link from "./lib/rns/link.js";
-import EventEmitter from "./lib/rns/utils/events.js";
-import * as DN from "./lib/display_name.js";
-import { sentTimeMs } from "./lib/day_markers.js";
+import { Medium, addClient, addNode, introduce } from "./lxmf-tests/helpers.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { encode, float64 } from "./lib/reticulum/msgpack.js";
+import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { destinationHashFor } from "./lib/reticulum/names.js";
+import { lxmfData, transientIdOf } from "./lib/lxmf/index.js";
+import { addressOf, sha256 } from "./lib/hashes.js";
+import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
+import { receivedRecord } from "./lib/retichat_message.js";
+import { groupEntriesOf } from "./lib/group_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { linkPair, settle, within } from "./test_link_pair.mjs";
-import { app, build, install, installPropagated, memoryStorage, messageHandler, propagatedHeld } from "./test_app_source.mjs";
+import { app, compile, fn, install, memoryStorage } from "./test_app_source.mjs";
 
 const hex = (b) => Buffer.from(b).toString("hex");
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery");
 const Harness = { recordInbound() {}, event() {}, error() {} };
 /** The device's answers to a push (RFed.md §3.4). */
 const HELD = [true];
 const NOT_KEPT = [false, "failed"];
 const INVALID = [false, "invalid"];
 
-let clock = 1_790_000_000;
-/** The full packing (destination | source | signature | payload), signed by `from`. */
-function lxm(from, toHash, content) {
-    const m = new LXMessage();
-    m.timestamp = (clock += 1);
-    m.sourceHash = lxmfHash(from);
-    m.destinationHash = Buffer.from(toHash);
-    m.title = "";
-    m.content = content;
-    m.fields = new Map();
-    return m.pack(from, false);
+/** app.js's lxmfStore over `storage` (the ratchets are ratchets_app's, so a store that holds none). */
+function appStore(storage) {
+    const OwnRatchets = { store: () => ({ load: () => null, save: () => true }) };
+    return fn("lxmfStore", "ownDest", { sGet: storage.sGet, sSet: storage.sSet, OwnRatchets, asLibraryRatchetStore, asStockRatchetFile, toHex, fromHex })("");
 }
 
-/** What a propagation node stores, returns on /get and pushes: destination | encrypted(rest). */
-const stored = (encryptTo, packed) => Buffer.concat([packed.subarray(0, 16), encryptTo.encrypt(packed.subarray(16))]);
-/** Its transient id, the SHA-256 of those bytes (LXMF validate_pn_stamp; rfed lists it on /get). */
-const tidOf = (blob) => hex(Cryptography.fullHash(blob));
+/** The propagation node's /get, with `onDownload(id)` awaited before a message is handed over (as the node in lxmf-tests/helpers.js answers it). */
+async function hookDownloads(node, hooks) {
+    await node.dest.handle("/get", async (request) => {
+        node.requests.push(request.data);
+        if (!request.remoteIdentity) return 0xf0;
+        const mine = node.held.get(toHex(await destinationHashFor("lxmf.delivery", request.remoteIdentity))) || new Map();
+        const [wants, haves] = request.data;
+        if (wants === null && haves === null) return [...mine.keys()].map(fromHex);
+        for (const id of haves || []) mine.delete(toHex(id));
+        for (const id of wants || []) await hooks.onDownload?.(toHex(id));
+        return (wants || []).filter((id) => mine.has(toHex(id))).map((id) => mine.get(toHex(id)));
+    });
+}
 
 /**
- * A page holding identity `me` over `storage` (a reload is a second page on
- * the same storage), with the propagation node (`node`) behind its /get and
- * rfed at the far end of its rfed.link. `filter` is the router's privacy
- * filter (none: everything passes); `distro` an identity the page holds as
- * its distro.
+ * A network with a propagation node and a sender. `page()` adds a page
+ * holding identity `me` over `storage` (a reload is a second page on the
+ * same storage and identity): lib/lxmf's client with app.js's lxmfStore,
+ * the node as its propagation node, and app.js's _onRfedLinkPush in front
+ * of it. `filter` is the client's privacy filter (none: everything is kept
+ * for its source); the client's `accept` is the app's lxmfAccept, its rules
+ * of step 2 past the Group id stubbed to accept; `distro` an identity the
+ * page holds as its distro.
  */
-function page({ me = Identity.create(), storage = memoryStorage(), node = propagationNode(), filter = null, distro = null } = {}) {
-    const logs = [];
-    const log = { log: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) };
-    const MsgStore = build("MsgStore", { sGet: storage.sGet, sSet: storage.sSet, Harness, Date });
-    const LxmfSeen = build("LxmfSeen", { sGet: storage.sGet, sSet: storage.sSet });
-    LxmfSeen.init();
-    const contacts = new Map();
-    const ContactStore = {
-        known: (h) => contacts.has(h), keep: (h) => { if (!contacts.has(h)) contacts.set(h, { destHash: h, hidden: true }); return contacts.get(h); },
-        get: (h) => contacts.get(h) ?? null, touch() {}, setReachable() {}, _save() {},
-        acceptMessageName() { return false; },
-    };
-    const destination = new EventEmitter();
-    destination.hash = lxmfHash(me);
-    const router = new LXMRouter({ registerDestination: () => destination }, me, { filter });
-    const emitted = [];
-    router.on("message", (m) => emitted.push(m.content));
-    const self = { _onMsg: [], _pendingTickets: new Map(), _lxmfRouter: router, _handleDistroIdentityTransfer() {}, _handleGroupMessage() {} };
-    router.on("message", messageHandler({
-        Buffer, LxmfSeen, Harness, console: log, RnsClient: { ownHash: hex(destination.hash) },
-        LXMF, LXMessage, ContactStore, MsgStore, decodeDisplayName: DN.decodePayload, sentTimeMs,
-    })(self));
+async function network() {
+    const medium = new Medium();
+    const node = await addNode(medium, { stampCost: 1, flexibility: 0 });
+    const hooks = { onDownload: null };
+    await hookDownloads(node, hooks);
+    const sender = await addClient(medium, "sender");
+    const downloads = () => node.requests.filter(([wants]) => Array.isArray(wants)).map(([wants]) => toHex(wants[0]));
+    const purged = () => node.requests.filter(([wants, haves]) => wants === null && Array.isArray(haves)).flatMap(([, haves]) => haves.map(toHex));
+    const run = async (promise) => { const done = promise.then((v) => v, (e) => { throw e; }); await medium.advance(5); return done; };
 
-    // /get over the propagation link: list, download one at a time, purge.
-    self._propLink = { status: Link.ACTIVE, sendRequest: (path, data) => data };
-    self._waitForResponse = (link, request) => node.answer(request);
-    let decrypts = 0;
-    let parses = 0;
-    // the delivery destination decrypts (LXMRouter.decryptPropagated)
-    destination.decryptSoon = (b) => { decrypts++; return me.decrypt(b); };
-    const counted = new Proxy(LXMessage, { get: (t, k) => (k === "unpackFromBytes" ? (...a) => { parses++; return LXMessage.unpackFromBytes(...a); } : t[k]) });
-    installPropagated(self, { Link, Buffer, LXMessage: counted, MsgPack, console: log, PropagatedHeld: propagatedHeld(storage) });
-
-    // rfed.link, as _ensureRfedLink wires it: rfed is `a`, this page `b`.
-    const distroBlobs = [];
-    self._handleDistroBlob = (hash, blob) => {
-        assert.equal(hex(hash), hex(Buffer.from(blob).subarray(0, 16)), "under the Distro Address it starts with");
-        distroBlobs.push(hex(blob));
-        return true;
-    };
-    self._handleChannelPacket = () => assert.fail("no /channel/delivery here");
-    const DistroManager = distro ? { has: true, lxmfDeliveryHash: hex(lxmfHash(distro)) } : { has: false };
-    install(self, { Rfed, DistroManager, Harness, Buffer, console: log }, ["_onRfedLinkPush(link, requestId, pathHash, data)"]);
-    const { a: rfed, b } = linkPair();
-    b.on("request", ({ requestId, path, data }) => self._onRfedLinkPush(b, requestId, path, data));
-
-    return {
-        me, self, node, logs, emitted, distroBlobs, myHash: destination.hash,
-        decrypts: () => decrypts, parses: () => parses,
-        /** rfed pushes `blob` as `/lxmf/delivery bin` and resolves with the page's answer. */
-        push: (blob) => within(rfed.responseFor(rfed.sendRequest("/lxmf/delivery", blob)), 60_000, "the push's answer"),
-        /** rfed sends `data` on `path` (a push's form or not) and resolves with the page's answer. */
-        send: (path, data) => within(rfed.responseFor(rfed.sendRequest(path, data)), 60_000, "the answer"),
-        fetch: async () => { await self._fetchPropagatedMessages(); await settle(); },
-        inbox: (from) => MsgStore.get(hex(lxmfHash(from))).filter((m) => m.dir === "in").map((m) => m.content),
-    };
-}
-
-/** The node's messagestore, by transient id, and what /get asked of it. */
-function propagationNode() {
-    const node = {
-        store: new Map(), downloads: [], purged: [], onDownload: null,
-        hold(blob) { node.store.set(tidOf(blob), blob); return tidOf(blob); },
-        async answer([wants, haves]) {
-            if (haves) {
-                for (const id of haves) { node.purged.push(hex(id)); node.store.delete(hex(id)); }
+    async function page({ me = null, storage = memoryStorage(), filter = undefined, distro = null } = {}) {
+        me ??= await Identity.create();
+        const logs = [];
+        const log = { log: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) };
+        const accepter = install({ acceptsMessage: () => true }, { RnsClient: { _recordOf: receivedRecord }, groupEntriesOf, toHex, console: log },
+            ["async lxmfAccept({ message, validity, method })"]);
+        const side = await addClient(medium, "page", { identity: me, store: appStore(storage), accept: (asked) => accepter.lxmfAccept(asked), ...(filter ? { filter } : {}) });
+        await introduce(side, sender);
+        await side.client.setPropagationNode(node.dest.hash);
+        await side.endpoint.remember({ publicKey: node.identity.publicKey, name: "lxmf.propagation" });
+        const emitted = [];
+        side.client.on("message", (event) => emitted.push(Buffer.from(event.message.content).toString()));
+        const distroBlobs = [];
+        const DistroManager = distro ? { has: true, lxmfDeliveryHash: hex(addressOf(distro.publicKey, "lxmf.delivery")) } : { has: false };
+        const self = install({
+            _heardOn() {},
+            _lxmf: side.client,
+            _handleDistroBlob: async (hash, blob) => {
+                assert.equal(hex(hash), hex(Buffer.from(blob).subarray(0, 16)), "under the Distro Address it starts with");
+                distroBlobs.push(hex(blob));
                 return true;
-            }
-            if (wants) {
-                const id = hex(wants[0]);
-                node.downloads.push(id);
-                const blob = node.store.get(id);
-                await node.onDownload?.(id);
-                return blob ? [blob] : [];
-            }
-            return [...node.store.keys()].map((k) => Buffer.from(k, "hex"));
-        },
-    };
-    return node;
+            },
+            _handleChannelPacket: () => assert.fail("no /channel/delivery here"),
+        }, { Rfed, DistroManager, Harness, Buffer, console: log }, ["_onRfedLinkPush(link, path, data)"]);
+        return {
+            me, storage, side, logs, emitted, distroBlobs, address: side.client.address,
+            /** rfed pushes `blob` as `/lxmf/delivery bin`: the page's answer. */
+            push: (blob) => run(Promise.resolve(self._onRfedLinkPush(null, "/lxmf/delivery", blob))),
+            /** The same while the network is busy (a push landing inside a /get): nothing moved here. */
+            pushNow: (blob) => Promise.resolve(self._onRfedLinkPush(null, "/lxmf/delivery", blob)),
+            /** rfed sends `data` on `path` (a push's form or not): the page's answer. */
+            send: (path, data) => run(Promise.resolve(self._onRfedLinkPush(null, path, data))),
+            fetch: () => run(side.client.fetch()),
+        };
+    }
+
+    /** `content` from the sender to `to`, as the node stores it, returns on /get and pushes (destination | encrypted); held at the node. */
+    async function held(to, content, { encryptTo = to.me, store = true } = {}) {
+        const message = await sender.client.compose({ to: to.address, content, notify: false });
+        const data = await lxmfData(message, encryptTo, { random: sender.endpoint.random });
+        if (store) hold(data);
+        return data;
+    }
+    function hold(data) {
+        const recipient = toHex(data.subarray(0, 16));
+        if (!node.held.has(recipient)) node.held.set(recipient, new Map());
+        return (async () => {
+            const tid = toHex(await transientIdOf(data));
+            node.held.get(recipient).set(tid, data);
+            return tid;
+        })();
+    }
+    return { medium, node, sender, hooks, downloads, purged, page, held, hold };
 }
 
-test("a live push of this device's own message is stored once and answered true; the next /get purges it without downloading it", async () => {
-    const p = page();
-    const sender = Identity.create();
+test("a live push of this device's own message is taken once and answered true; the next /get purges it without downloading it", async () => {
+    const net = await network();
+    const p = await net.page();
     const content = "a photo's worth of text ".repeat(1_250);     // 30 KB: a request Resource on rfed.link
-    const blob = stored(p.me, lxm(sender, p.myHash, content));
-    assert.ok(blob.length > Link.MDU * 50);
-    const tid = p.node.hold(blob);                                 // rfed stores it, then pushes it
-
+    const blob = await net.held(p, content, { store: false });
+    const tid = await net.hold(blob);                             // rfed stores it, then pushes it
     assert.deepEqual(await p.push(blob), HELD, "the node is told the page holds it: its proof of delivery");
-    await settle();
-    assert.deepEqual(p.inbox(sender), [content], "stored, once");
+    assert.deepEqual(p.emitted, [content], "handed to the page, once");
+    assert.ok(p.storage.sGet("propagated_held").includes(tid), "held, in lxmfStore's \"propagated_held\"");
 
-    await p.fetch();
-    assert.deepEqual(p.node.downloads, [], "never fetched again");
-    assert.deepEqual(p.node.purged, [tid], "but purged from the node, which listed it");
-    assert.deepEqual(p.inbox(sender), [content], "and not stored again");
-    assert.deepEqual(p.emitted, [content], "the router saw it once");
-    assert.ok(p.logs.some((l) => l.includes("[1/4] 1 already held here (received live, or by an earlier fetch): purged without downloading")));
-
-    await p.fetch();
-    assert.ok(p.logs.some((l) => l.includes("[1/4] No pending messages")), "nothing left on the node");
+    assert.deepEqual(await p.fetch(), { listed: 1, downloaded: 0, purged: 1 });
+    assert.deepEqual(net.downloads(), [], "never fetched again");
+    assert.deepEqual(net.purged(), [tid], "but purged from the node, which listed it");
+    assert.deepEqual(p.emitted, [content], "and not handed on again");
+    assert.deepEqual(await p.fetch(), { listed: 0, downloaded: 0, purged: 0 }, "nothing left on the node");
 });
 
 test("a message taken live is still held after a reload: the /get after it purges it without downloading it", async () => {
+    const net = await network();
     const storage = memoryStorage();
-    const me = Identity.create();
-    const node = propagationNode();
-    const sender = Identity.create();
-    const before = page({ me, storage, node });
-    const blob = stored(me, lxm(sender, before.myHash, "taken live, then the tab reloaded"));
-    const tid = node.hold(blob);
+    const me = await Identity.create();
+    const before = await net.page({ me, storage });
+    const blob = await net.held(before, "taken live, then the tab reloaded");
+    const tid = toHex(await transientIdOf(blob));
     assert.deepEqual(await before.push(blob), HELD);
-    await settle();
 
-    const after = page({ me, storage, node });
-    await after.fetch();
-    assert.deepEqual(node.downloads, []);
-    assert.deepEqual(node.purged, [tid]);
-    assert.deepEqual(after.inbox(sender), ["taken live, then the tab reloaded"], "one record, kept over the reload");
+    const after = await net.page({ me, storage });
+    assert.deepEqual(await after.fetch(), { listed: 1, downloaded: 0, purged: 1 });
+    assert.deepEqual(net.downloads(), []);
+    assert.deepEqual(net.purged(), [tid]);
+    assert.deepEqual(after.emitted, [], "the reloaded page is not handed it again");
 });
 
 test("a push that lands while /get downloads the same message: the copy /get returns is purged and not read", async () => {
-    const p = page();
-    const sender = Identity.create();
-    const blob = stored(p.me, lxm(sender, p.myHash, "both at once"));
-    const tid = p.node.hold(blob);
+    const net = await network();
+    const p = await net.page();
+    const blob = await net.held(p, "both at once");
+    const tid = toHex(await transientIdOf(blob));
     const answers = [];
-    p.node.onDownload = async (id) => { if (id === tid) answers.push(await p.push(blob)); };
-
-    await p.fetch();
+    net.hooks.onDownload = async (id) => { if (id === tid) answers.push(await p.pushNow(blob)); };
+    assert.deepEqual(await p.fetch(), { listed: 1, downloaded: 0, purged: 1 });
     assert.deepEqual(answers, [HELD]);
-    assert.deepEqual(p.node.downloads, [tid], "it was on its way when the push landed");
-    assert.deepEqual(p.node.purged, [tid]);
-    assert.deepEqual(p.emitted, ["both at once"], "the returned copy never reached the router");
-    assert.equal(p.parses(), 1, "nor was it parsed");
-    assert.deepEqual(p.inbox(sender), ["both at once"]);
-    assert.ok(p.logs.some((l) => l.includes("arrived live while it downloaded: this copy is ignored, purged")));
+    assert.deepEqual(net.downloads(), [tid], "it was on its way when the push landed");
+    assert.deepEqual(net.purged(), [tid]);
+    assert.deepEqual(p.emitted, ["both at once"], "the returned copy never reached the page");
 });
 
 test("a push that lands between the listing and that message's download is not downloaded", async () => {
-    const p = page();
-    const sender = Identity.create();
-    const first = stored(p.me, lxm(sender, p.myHash, "first, by /get"));
-    const second = stored(p.me, lxm(sender, p.myHash, "second, live"));
-    const t1 = p.node.hold(first);
-    const t2 = p.node.hold(second);
-    p.node.onDownload = async (id) => { if (id === t1) assert.deepEqual(await p.push(second), HELD); };
-
+    const net = await network();
+    const p = await net.page();
+    const first = await net.held(p, "first, by /get");
+    const second = await net.held(p, "second, live");
+    const [t1, t2] = [toHex(await transientIdOf(first)), toHex(await transientIdOf(second))];
+    const listed = [...net.node.held.get(toHex(p.address)).keys()];
+    // Whichever /get downloads first, the other lands live meanwhile.
+    net.hooks.onDownload = async (id) => {
+        net.hooks.onDownload = null;
+        const other = id === t1 ? second : first;
+        assert.deepEqual(await p.pushNow(other), HELD);
+    };
     await p.fetch();
-    assert.deepEqual(p.node.downloads, [t1], "only the one not yet held");
-    assert.deepEqual(p.node.purged.sort(), [t1, t2].sort(), "both purged");
-    assert.deepEqual(p.inbox(sender).sort(), ["first, by /get", "second, live"].sort());
-    assert.ok(p.logs.some((l) => l.includes(`${t2.slice(0, 8)} arrived live meanwhile: not downloaded, purged`)));
+    assert.deepEqual(net.downloads(), [listed[0]], "only the one not yet held");
+    assert.deepEqual(net.purged().sort(), [t1, t2].sort(), "both purged");
+    assert.deepEqual(p.emitted.sort(), ["first, by /get", "second, live"].sort());
 });
 
-test("a message /get took first: its push is answered true and not read again", async () => {
-    const p = page();
-    const sender = Identity.create();
-    const blob = stored(p.me, lxm(sender, p.myHash, "fetched first"));
-    p.node.hold(blob);
-    await p.fetch();
-    const decrypts = p.decrypts();
-
+test("a message /get took first: its push is answered true and not handed on again", async () => {
+    const net = await network();
+    const p = await net.page();
+    const blob = await net.held(p, "fetched first");
+    assert.deepEqual(await p.fetch(), { listed: 1, downloaded: 1, purged: 1 });
     assert.deepEqual(await p.push(blob), HELD, "already held");
-    await settle();
-    assert.equal(p.decrypts(), decrypts, "not decrypted again");
-    assert.deepEqual(p.inbox(sender), ["fetched first"]);
     assert.deepEqual(p.emitted, ["fetched first"]);
 });
 
-test("the privacy filter on a push, as on /get: a stranger's is dropped after the decrypt, unparsed and unstored, answered as taken, and purged by the next /get without a download", async () => {
-    const friend = Identity.create();
-    const stranger = Identity.create();
-    const filter = {
-        acceptsSource: (source) => hex(source) === hex(lxmfHash(friend)),
-        acceptsMessage: () => true,
-    };
-    const p = page({ filter });
-    const theirs = stored(p.me, lxm(stranger, p.myHash, "from a stranger"));
-    const ours = stored(p.me, lxm(friend, p.myHash, "from a friend"));
-    const tStranger = p.node.hold(theirs);
-    const tFriend = p.node.hold(ours);
+test("the privacy filter on a push, as on /get: a stranger's is dropped, unread, answered as taken, and purged by the next /get without a download", async () => {
+    const net = await network();
+    const friend = net.sender;
+    const p = await net.page({ filter: ({ sourceHex }) => (sourceHex === friend.client.addressHex ? "source" : false) });
+    const stranger = await addClient(net.medium, "stranger");
+    const fromStranger = await lxmfData(await stranger.client.compose({ to: p.address, content: "from a stranger", notify: false }), p.me);
+    const tStranger = await net.hold(fromStranger);
+    const fromFriend = await net.held(p, "from a friend");
+    const tFriend = toHex(await transientIdOf(fromFriend));
 
     // As the reference and the phones answer it: LXMF's lxmf_propagation
     // returns True for a message lxmf_delivery then ignores, and records it as
     // delivered; Android's and iOS's stream link proves every push.
-    assert.deepEqual(await p.push(theirs), HELD);
-    assert.equal(p.decrypts(), 1, "decrypted: its source is inside the ciphertext");
-    assert.equal(p.parses(), 0, "and nothing more: the drop costs nothing past the decrypt");
-    assert.deepEqual(p.inbox(stranger), [], "nothing stored");
-    assert.deepEqual(await p.push(ours), HELD);
-    await settle();
-    assert.deepEqual(p.inbox(friend), ["from a friend"]);
+    assert.deepEqual(await p.push(fromStranger), HELD);
+    assert.deepEqual(p.emitted, [], "nothing handed on");
+    assert.deepEqual(await p.push(fromFriend), HELD);
+    assert.deepEqual(p.emitted, ["from a friend"]);
 
-    await p.fetch();
-    assert.deepEqual(p.node.downloads, [], "neither is downloaded");
-    assert.deepEqual(p.node.purged.sort(), [tStranger, tFriend].sort(), "both purged");
-    assert.deepEqual(p.inbox(stranger), []);
+    assert.deepEqual(await p.fetch(), { listed: 2, downloaded: 0, purged: 2 });
+    assert.deepEqual(net.downloads(), [], "neither is downloaded");
+    assert.deepEqual(net.purged().sort(), [tStranger, tFriend].sort(), "both purged");
+    assert.deepEqual(p.emitted, ["from a friend"]);
 });
 
 test("a push that cannot be read is refused, and left to the /get, which downloads it and purges it unread", async () => {
-    const p = page();
-    const sender = Identity.create();
-    const other = Identity.create();
-    const blob = stored(other, lxm(sender, p.myHash, "encrypted to someone else's key"));   // addressed here, unreadable
-    const tid = p.node.hold(blob);
-
+    const net = await network();
+    const p = await net.page();
+    const other = await Identity.create();
+    const blob = await net.held(p, "encrypted to someone else's key", { encryptTo: other });   // addressed here, unreadable
+    const tid = toHex(await transientIdOf(blob));
     assert.deepEqual(await p.push(blob), NOT_KEPT, "the node is told it was not kept");
-    assert.ok(p.logs.some((l) => /rfed\.link push [0-9a-f]{8} decrypt failed .*: refused, left to the next \/get/.test(l)));
-    await p.fetch();
-    assert.deepEqual(p.node.downloads, [tid]);
-    assert.deepEqual(p.node.purged, [tid]);
-    assert.ok(p.logs.some((l) => l.includes(`${tid.slice(0, 8)} decrypt failed`) && l.includes("purged unread")));
+    assert.deepEqual(await p.fetch(), { listed: 1, downloaded: 1, purged: 1 });
+    assert.deepEqual(net.downloads(), [tid]);
+    assert.deepEqual(net.purged(), [tid]);
+    assert.deepEqual(p.emitted, [], "purged unread");
 });
 
 test("a distro push still goes to the distro's handler, untouched; a push for neither address is not kept", async () => {
-    const distro = Identity.create();
-    const p = page({ distro });
-    const sender = Identity.create();
-    const fanout = stored(distro, lxm(sender, lxmfHash(distro), "to the distro"));
+    const net = await network();
+    const distro = await Identity.create();
+    const p = await net.page({ distro });
+    const distroAddress = addressOf(distro.publicKey, "lxmf.delivery");
+    const fanout = concat(distroAddress, await distro.encrypt(new Uint8Array(120).fill(3)));
     assert.deepEqual(await p.push(fanout), HELD, "the distro handler's answer");
     assert.deepEqual(p.distroBlobs, [hex(fanout)], "the whole blob, as before");
-    assert.deepEqual(p.emitted, [], "the device's router never sees it");
-    assert.equal(p.decrypts(), 0);
+    assert.deepEqual(p.emitted, [], "the device's client never sees it");
 
-    const elsewhere = Identity.create();
-    const stray = stored(elsewhere, lxm(sender, lxmfHash(elsewhere), "to someone else"));
+    const elsewhere = await Identity.create();
+    const stray = concat(addressOf(elsewhere.publicKey, "lxmf.delivery"), await elsewhere.encrypt(new Uint8Array(120).fill(4)));
     assert.deepEqual(await p.push(stray), NOT_KEPT);
     assert.deepEqual(p.distroBlobs, [hex(fanout)]);
     assert.ok(p.logs.some((l) => l.includes("neither this device's address nor its distro's — not kept")));
 
-    // With no distro held, the device's own still goes to the router.
-    const plain = page();
-    const own = stored(plain.me, lxm(sender, plain.myHash, "to the device"));
-    assert.deepEqual(await plain.push(own), HELD);
-    await settle();
-    assert.deepEqual(plain.inbox(sender), ["to the device"]);
+    // With no distro held, the device's own still goes to the client.
+    const plain = await net.page();
+    assert.deepEqual(await plain.push(await net.held(plain, "to the device")), HELD);
+    assert.deepEqual(plain.emitted, ["to the device"]);
     assert.deepEqual(plain.distroBlobs, []);
 });
 
 test("a push not in the standard's form is answered invalid and handed to no one; so is a path no push has", async () => {
-    const distro = Identity.create();
-    const p = page({ distro });
+    const net = await network();
+    const distro = await Identity.create();
+    const p = await net.page({ distro });
     // `/lxmf/delivery` carries one bin that starts with the address it is for (RFed.md §3.4).
     for (const data of ["a str, not a bin", Buffer.alloc(16, 7), [Buffer.alloc(32, 7)], null]) {
         assert.deepEqual(await p.send("/lxmf/delivery", data), INVALID, `/lxmf/delivery ${JSON.stringify(data)}`);
     }
     // The pushes of the old protocol, and a path that is no push at all.
-    const blob = stored(p.me, lxm(Identity.create(), p.myHash, "on an old path"));
+    const blob = await net.held(p, "on an old path");
     for (const path of ["/delivery", "/notify", "/propagation/stream/open"]) {
         assert.deepEqual(await p.send(path, blob), INVALID, path);
     }
-    assert.equal(p.decrypts(), 0, "nothing was read");
     assert.deepEqual(p.distroBlobs, []);
     assert.deepEqual(p.emitted, []);
     assert.equal(p.logs.filter((l) => l.includes("not in the standard's form — answered invalid")).length, 7, "each said");
+    assert.equal(p.side.client.held.has(toHex(await transientIdOf(blob))), false, "nothing was taken");
 });
 
 test("nothing binds rfed.link for the pushes: version 3 has no stream to open, and the page asks for none", () => {
@@ -349,43 +309,27 @@ test("nothing binds rfed.link for the pushes: version 3 has no stream to open, a
     assert.ok(lines.every((line) => /^\s*(\/\/|\*)/.test(line)), `only the history mentions one: ${lines.join(" | ")}`);
 });
 
-/** The full packing from `from` to `toHash` whose fields map is the bytes `fieldsHex` as given. */
-function lxmRaw(from, toHash, content, fieldsHex) {
-    const payload = Buffer.concat([Buffer.from([0x94]), MsgPack.pack(clock += 1), MsgPack.pack(Buffer.alloc(0)),
-        MsgPack.pack(Buffer.from(content)), Buffer.from(fieldsHex, "hex")]);
-    const dest = Buffer.from(toHash), src = lxmfHash(from);
-    const hash = Cryptography.fullHash(Buffer.concat([dest, src, payload]));
-    return Buffer.concat([dest, src, from.sign(Buffer.concat([dest, src, payload, hash])), payload]);
-}
-
-test("SPEC §17.14: a pushed message refused whole (its payload repeats a key, or its GROUP_ID is not 32 hex) is said once, stored nowhere, answered as taken as LXMF records it delivered, and purged by the next /get without a download", async () => {
-    const p = page();
-    const sender = Identity.create();
-    const repeats = stored(p.me, lxmRaw(sender, p.myHash, "twice", "82" + "0f" + "a161" + "0f" + "a162"));
-    const binId = stored(p.me, lxmRaw(sender, p.myHash, "bin id", "81" + "cca0" + "c420" + "ab".repeat(32)));
-    const tRepeats = p.node.hold(repeats);
-    const tBinId = p.node.hold(binId);
-    const lines = [];
-    const push = (...a) => lines.push(a.map(String).join(" "));
-    const saved = { log: console.log, warn: console.warn, error: console.error };
-    const appLines = p.logs.length;
-    Object.assign(console, { log: push, warn: push, error: push });
-    let answers;
-    try {
-        answers = [await p.push(repeats), await p.push(binId)];
-    } finally {
-        Object.assign(console, saved);
-    }
-    assert.deepEqual(answers, [HELD, HELD], "taken");
-    assert.deepEqual(p.inbox(sender), [], "nothing stored");
+test("SPEC §17.14: a pushed message refused whole (its payload repeats a key, or its GROUP_ID is not 32 hex) is said once, handed on nowhere, answered as taken as LXMF records it delivered, and purged by the next /get without a download", async () => {
+    const net = await network();
+    const p = await net.page();
+    /** The packing from the sender whose fields map is the bytes `fieldsHex` as given, as the node stores it. */
+    const raw = async (content, fieldsHex) => {
+        const payload = concat(Uint8Array.of(0x94), encode(float64(1_790_000_000)), encode(new Uint8Array(0)), encode(Buffer.from(content)), fromHex(fieldsHex));
+        const dest = p.address, src = net.sender.client.address;
+        const hash = sha256(concat(dest, src, payload));
+        const signature = await net.sender.identity.sign(concat(dest, src, payload, hash));
+        const data = concat(dest, await p.me.encrypt(concat(src, signature, payload)));
+        await net.hold(data);
+        return data;
+    };
+    const repeats = await raw("twice", "82" + "0f" + "a161" + "0f" + "a162");
+    const binId = await raw("bin id", "81" + "cca0" + "c420" + "ab".repeat(32));
+    const [tRepeats, tBinId] = [toHex(await transientIdOf(repeats)), toHex(await transientIdOf(binId))];
+    assert.deepEqual([await p.push(repeats), await p.push(binId)], [HELD, HELD], "taken");
     assert.deepEqual(p.emitted, [], "nothing handed to the page");
-    // Every line but the trace of each push's arrival ("rfed.link push /lxmf/delivery bytes=...")
-    // and the key that decrypted it ("[RATCHET] decrypt ...").
-    const said = [...lines, ...p.logs.slice(appLines)].filter((l) => !/rfed\.link push \/lxmf\/delivery bytes=|^\[RATCHET\] /.test(l));
-    assert.equal(said.length, 2, `one line each: ${said.join(" | ")}`);
-    assert.match(said[0], /refused whole: a map at depth 1 repeats a key \(15\)/);
-    assert.match(said[1], /refused: its GROUP_ID is not a str of 32 hex characters/);
-    await p.fetch();
-    assert.deepEqual(p.node.downloads, [], "neither is downloaded again");
-    assert.deepEqual(p.node.purged.sort(), [tRepeats, tBinId].sort(), "both purged");
+    assert.equal(p.side.log.lines.filter((l) => /refused whole: .*repeats a key/.test(l.message)).length, 1, "the repeated key said once (lib/lxmf)");
+    assert.equal(p.logs.filter((l) => l.includes("refused, its group id is not 32 hex")).length, 1, "the bin Group id said once (app.js lxmfAccept)");
+    assert.deepEqual(await p.fetch(), { listed: 2, downloaded: 0, purged: 2 });
+    assert.deepEqual(net.downloads(), [], "neither is downloaded again");
+    assert.deepEqual(net.purged().sort(), [tRepeats, tBinId].sort(), "both purged");
 });

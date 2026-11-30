@@ -709,13 +709,19 @@ echo "  ${GREEN}✓${NC} to: ${TARGETS[*]}"
 
 # A page announces its delivery ratchet, and a sender seals to the last one it
 # heard for up to 30 days (RNS Identity.get_ratchet; an announce without one
-# does not replace it). A ref whose app.js does not turn ratchets on cannot
-# open those messages, so taking the web back past ratchets loses them (shown
-# on private staging, "Token HMAC was invalid"). HEAD stands for what is live:
-# deploys come from this checkout's main.
+# does not replace it). A ref whose app.js keeps no ratchets for its delivery
+# address cannot open those messages, so taking the web back past ratchets
+# loses them (shown on private staging, "Token HMAC was invalid"). HEAD stands
+# for what is live: deploys come from this checkout's main.
+# What shows a ref keeps them: since the switch to lib/lxmf, whose client
+# gives lxmf.delivery its ratchets, lxmfStore's "lxmf.ratchets" case storing
+# them through OwnRatchets.store(ownDest) (in RNS's ratchet file form,
+# lib/ratchet_store.js); before it, the router built with
+# `ratchets: OwnRatchets.store(`. Both keep the same stored ratchets, so a
+# ref with either has them.
 # (grep reads all of app.js: with -q it would stop at the match, and git's
 # SIGPIPE would fail the pipeline under pipefail.)
-ratchets_on() { git -C "$REPO_DIR" show "$1:app.js" 2>/dev/null | grep 'ratchets: OwnRatchets\.store(' >/dev/null; }
+ratchets_on() { git -C "$REPO_DIR" show "$1:app.js" 2>/dev/null | grep -E 'OwnRatchets\.store\(ownDest\)\.save\(|ratchets: OwnRatchets\.store\(' >/dev/null; }
 if ratchets_on HEAD && ! ratchets_on "$REF"; then
   if [[ "${DEPLOY_ALLOW_PRE_RATCHETS:-0}" == "1" ]]; then
     echo "${YELLOW}⚠ ${REF_SHA} has no ratchets and DEPLOY_ALLOW_PRE_RATCHETS=1 — deploying it anyway${NC}"
@@ -740,9 +746,8 @@ else
   if ! command -v node >/dev/null 2>&1; then
     die "node not found — the suite cannot run (DEPLOY_SKIP_TESTS=1 to override)"
   fi
-  if [[ ! -d "$REPO_DIR/node_modules" ]]; then
-    die "node_modules missing — run 'npm install' first (the browser uses the importmap; this is test-only)"
-  fi
+  # The suite needs no packages (the network code is lib/reticulum, lib/post
+  # and lib/lxmf, on WebCrypto), so no node_modules is looked for.
   # The suite reads ../LXMF-rust/tests/ from the working tree, not from a
   # commit: a vector edited there and not committed would test this deploy
   # against something no one can name or reproduce.

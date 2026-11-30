@@ -478,7 +478,8 @@ function compile(signature, env) {
 /**
  * The real RnsClient.connect() up to the exchange interface: `held` is
  * ActiveTab.held, and `takenOverWhileLoading` drops it while the config
- * loads. The LXMF router's constructor ends the run once the interface exists.
+ * loads. lib/lxmf's client's constructor ends the run once the endpoint has
+ * its interface (which registers only when connect() ends, iface.start()).
  */
 async function runConnect({ held, takenOverWhileLoading = false }) {
     const made = [];
@@ -496,15 +497,20 @@ async function runConnect({ held, takenOverWhileLoading = false }) {
         },
         console: { log() {}, warn() {}, error() {} },
         ContactStore: { resetPropagationTimers() {} },
-        Reticulum: class { constructor() { this.interfaces = []; } addInterface(i) { this.interfaces.push(i); made.push("addInterface"); } },
-        PostInterface: class { constructor() { made.push("PostInterface"); } on() {} },
-        LXMRouter: class { constructor() { throw STOP; } },
+        rnsLog() {},
+        Endpoint: class { constructor() { made.push("Endpoint"); } attach() { made.push("attach"); } },
+        PostInterface: class { constructor() { made.push("PostInterface"); } on() {} start() { made.push("start"); } },
+        LxmfClient: class { constructor() { throw STOP; } },
         PrivacyFilter: {},
-        OutboundTickets: {},
-        OwnRatchets: { store: () => null },
+        OwnNames: { announce: null },
+        lxmfStore: () => ({}),
         ownLxmfDestinationHash: () => null,
+        Rfed: { propagationAddress: () => "c".repeat(32) },
+        addressHexOf: () => "",
+        fromHex: (hex) => hex,
     };
-    const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => null };
+    const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => null,
+        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {} };
     let outcome;
     try {
         outcome = await compile("async connect()", env)(self)();
@@ -517,7 +523,7 @@ async function runConnect({ held, takenOverWhileLoading = false }) {
 test("no tab registers with the exchange before it holds the lock", async () => {
     const holder = await runConnect({ held: true });
     assert.equal(holder.outcome, holder.STOP, "control: a tab holding the lock gets as far as its interface");
-    assert.deepEqual(holder.made, ["PostInterface", "addInterface"]);
+    assert.deepEqual(holder.made, ["Endpoint", "PostInterface", "attach"]);
 
     const blocked = await runConnect({ held: false });
     assert.match(blocked.outcome?.message ?? "", /Retichat is active in another tab/, "refused, and says why");

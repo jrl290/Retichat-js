@@ -18,8 +18,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { app, compile, install, methodBody } from "./test_app_source.mjs";
+import { app, compile, constValue, install, methodBody } from "./test_app_source.mjs";
 import * as Rfed from "./lib/rfed.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressHexOf, destinationHash, identityHash, nameHash } from "./lib/hashes.js";
 
 /** app.js without its comment lines and its comment blocks that open a
  *  line, so what the comments say of the old protocol is not read as code. */
@@ -38,74 +41,98 @@ function calls(callee) {
     return found;
 }
 
-test("app.js registers no rfed.delivery: every destination it registers is outbound, and its only RFed one is the node's rfed.link", () => {
-    const registrations = calls(".registerDestination");
-    assert.ok(registrations.length > 0, "the registrations are found");
-    for (const args of registrations) {
-        assert.match(args, /Destination\.OUT/, `an inbound destination is registered: registerDestination(${args})`);
-    }
-    const rfed = registrations.filter((args) => /"rfed"/.test(args));
+test("app.js registers no rfed.delivery: it adds no destination of its own, and its only RFed address is the node's rfed.link", () => {
+    // The device's one inbox is lib/lxmf's lxmf.delivery, which the client
+    // adds; app.js adds none itself (lib/reticulum addDestination).
+    assert.deepEqual(calls(".addDestination"), [], "app.js adds no destination of its own");
+    // The RFed keys it gives the endpoint are rfed.link's (_knowRfedNodes).
+    const remembered = calls(".remember");
+    assert.ok(remembered.length > 0, "the keys given to the endpoint are found");
+    const rfed = remembered.filter((args) => /rfed/.test(args));
     assert.deepEqual(rfed.map((args) => args.replace(/\s+/g, " ").trim()),
-        ['identity, Destination.OUT, Destination.SINGLE, "rfed", Rfed.LINK_ASPECT'],
-        "the one RFed destination is _rfedDestOf's: rfed.link");
-    assert.doesNotMatch(code, /"rfed",\s*"delivery"|_rfedDeliveryDest|deliveryDest\.(on|announce)\(/,
+        ['{ publicKey: fromHex(pubKeyHex), name: "rfed.link" }'],
+        "the one RFed address is _knowRfedNodes's: rfed.link");
+    assert.doesNotMatch(code, /"rfed",\s*"delivery"|"rfed\.delivery"|_rfedDeliveryDest|deliveryDest\.(on|announce)\(/,
         "no rfed.delivery destination is registered, listened on or announced");
 
     // _getRfedDest is reached only from _ensureRfedLink, which makes only
     // rfed.link: neither takes an argument.
     assert.equal(calls("_getRfedDest").filter((args) => args !== "").length, 0);
     assert.equal(calls("this._getRfedDest").length, 1, "one call site");
-    assert.match(methodBody("_ensureRfedLink()"), /const key = "link";[\s\S]*const destination = this\._getRfedDest\(\);/);
+    assert.match(methodBody("_ensureRfedLink()"), /const key = "link";[\s\S]*destination = this\._getRfedDest\(\);/);
     for (const args of calls("this._ensureRfedLink")) {
         assert.equal(args, "", `_ensureRfedLink(${args})`);
     }
     assert.match(app, /\nconst RFED_PERSISTENT_KEYS = \["link"\];\n/);
 });
 
-test("the one RFed destination the client makes is the node's rfed.link, outbound, under the node's identity", () => {
-    const registered = [];
-    const Destination = { OUT: "OUT", IN: "IN", SINGLE: "SINGLE" };
-    const node = { hash: Buffer.alloc(16, 0x5b), getPublicKey: () => Buffer.alloc(64, 0x5b) };
-    const Identity = { fromPublicKey: () => node };
+test("the one RFed destination the client makes is the node's rfed.link, under the node's identity", async () => {
+    const node = await Identity.create();
+    const other = await Identity.create();
+    const looked = [];
+    const remembered = [];
     const self = {
-        _cfg: { rfedNodeHash: node.hash.toString("hex"), rfedNodePubKey: "5b".repeat(64) },
-        _rns: { registerDestination: (...args) => { registered.push(args); return { args }; } },
+        _cfg: { rfedNodeHash: node.hashHex, rfedNodePubKey: toHex(node.publicKey) },
+        _endpoint: {
+            known: (hash) => { looked.push(toHex(hash)); return { hash }; },
+            remember: async (given) => { remembered.push({ ...given, publicKey: toHex(given.publicKey) }); },
+        },
+        _nodesHeard: { get: () => null },
+        _backup: { publicKey: () => null },
+        _backupNode: () => null,
     };
     // The held link's is the node in use's (home, with no backup in use):
-    // _rfedDestOf makes it from the key its announce gave (_rfedKeyOf).
-    const env = { Destination, Identity, Buffer, Rfed };
-    install(self, env, ["_rfedNodeInUse()", "_rfedDestOf(node)", "_rfedKeyOf(node)"]);
-    const getRfedDest = compile("_getRfedDest()", env)(self);
-    getRfedDest();
-    assert.deepEqual(registered, [[node, "OUT", "SINGLE", "rfed", "link"]]);
+    // _rfedDestOf finds it from the key its announce gave (_rfedKeyOf).
+    const env = { fromHex, toHex, identityHash, destinationHash, Rfed, console: { warn() {} } };
+    install(self, env, ["_rfedNodeInUse()", "_rfedDestOf(node)", "_rfedKeyOf(node)", "_getRfedDest()", "async _knowRfedNodes()"]);
+    self._getRfedDest();
+    assert.deepEqual(looked, [addressHexOf(node.publicKey, "rfed.link")]);
+    // The kept key reaches the endpoint as rfed.link's, and nothing else.
+    await self._knowRfedNodes();
+    assert.deepEqual(remembered, [{ publicKey: toHex(node.publicKey), name: "rfed.link" }]);
+
     // A node beside it (the backup, RFed.md §7.3) gets its own, under its own identity.
-    registered.length = 0;
-    self._nodesHeard = { get: (n) => (n === "77".repeat(16) ? { key: "77".repeat(64) } : null) };
-    self._backup = { publicKey: () => null };
-    const other = { hash: Buffer.alloc(16, 0x77), getPublicKey: () => Buffer.alloc(64, 0x77) };
-    const fromKey = (key) => (key.equals(Buffer.alloc(64, 0x77)) ? other : node);
-    install(self, { ...env, Identity: { fromPublicKey: fromKey } }, ["_rfedDestOf(node)"]);
-    self._rfedDestOf("77".repeat(16));
-    assert.deepEqual(registered, [[other, "OUT", "SINGLE", "rfed", "link"]]);
+    looked.length = 0;
+    remembered.length = 0;
+    self._nodesHeard = { get: (n) => (n === other.hashHex ? { key: toHex(other.publicKey) } : null) };
+    self._rfedDestOf(other.hashHex);
+    assert.deepEqual(looked, [addressHexOf(other.publicKey, "rfed.link")]);
+    self._backupNode = () => other.hashHex;
+    await self._knowRfedNodes();
+    assert.deepEqual(remembered, [{ publicKey: toHex(node.publicKey), name: "rfed.link" }, { publicKey: toHex(other.publicKey), name: "rfed.link" }]);
     assert.throws(() => self._rfedDestOf("88".repeat(16)), /RFed node identity is not known yet/, "no key heard or kept: no link");
+    self._nodesHeard = { get: () => ({ key: toHex(other.publicKey) }) };
+    assert.throws(() => self._rfedDestOf("88".repeat(16)), /does not match/, "a key that is not the node's: no link");
 });
 
 test("app.js announces only lxmf.delivery, hears only rfed.link of RFed's addresses, and proves no RFed packet", () => {
-    // The announce: the LXMF router's own (lxmf.delivery), and nothing else.
+    // The announce: lib/lxmf's client's own (lxmf.delivery), and nothing else.
     let announced = 0;
     const self = {
-        _lxmfRouter: { announce: () => { announced++; } },
-        _rns: { interfaces: [{ isRegistered: true, isDown: false }], registerDestination: () => assert.fail("the announce registers nothing") },
+        _lxmf: { announce: async () => { announced++; } },
+        _iface: { isRegistered: true, isDown: false },
     };
-    compile("_announce()", { console: { log() {}, warn() {} } })(self)();
-    assert.equal(announced, 1, "one announce, the router's");
+    compile("_announce()", { console: { log() {}, warn() {} }, OwnNames: { announce: null } })(self)();
+    assert.equal(announced, 1, "one announce, the client's");
     assert.deepEqual(methodBody("_announce()").match(/\.announce\(/g), [".announce("], "and no other destination is announced");
 
-    // The announces heard: RFed's only address is rfed.link (RFed.md §2).
-    assert.deepEqual(calls("this._rns.registerAnnounceHandler").map((args) => args.match(/^"([^"]+)"/)?.[1]),
-        ["lxmf.propagation", "lxmf.delivery", "rfed.link"]);
+    // The announces heard: the endpoint's one listener tells them apart by
+    // name, and RFed's only address is rfed.link (RFed.md §2).
+    assert.equal(code.match(/\.on\("announce"/g).length, 1, "one announce listener");
+    const heard = [];
+    const hearer = {
+        _onPropagationAnnounce: () => heard.push("lxmf.propagation"),
+        _onDeliveryAnnounce: () => heard.push("lxmf.delivery"),
+        _onRfedLinkAnnounce: () => heard.push("rfed.link"),
+    };
+    const NAME_HASH = constValue("NAME_HASH", { toHex, nameHash });
+    const onAnnounce = compile("_onAnnounce(announce)", { toHex, NAME_HASH })(hearer);
+    for (const name of ["lxmf.propagation", "lxmf.delivery", "rfed.link", "rfed.delivery", "rfed.notify", "nomadnetwork.node"]) {
+        onAnnounce({ nameHash: nameHash(name), destinationHash: new Uint8Array(16) });
+    }
+    assert.deepEqual(heard, ["lxmf.propagation", "lxmf.delivery", "rfed.link"]);
 
     // The old handler proved each rfed.delivery packet; nothing in app.js
-    // proves a packet now (LXMF proves its own deliveries, lib/rns/lxmf).
+    // proves a packet now (lib/lxmf proves its own deliveries).
     assert.doesNotMatch(code, /packet\.prove\(/);
 });

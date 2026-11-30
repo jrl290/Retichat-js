@@ -31,7 +31,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
 import { app as source, constValue, fn, install } from "./test_app_source.mjs";
 
@@ -103,8 +103,10 @@ const CHANNEL = { channelName: "general", channelHash: Buffer.from("general".pad
 const ChannelStore = { get: (name) => (name === CHANNEL.channelName ? CHANNEL : null), getAll: () => [CHANNEL] };
 /** A post as a page carries it: the post alone, under the channel the pull named. */
 const post = (n) => Buffer.from(`post-${n}`);
-/** A page as the link hands it over: packed by the node, decoded by msgpackr. */
-const page_ = (posts, more) => MsgPack.unpack(MsgPack.pack([true, posts, more]));
+/** An answer as the link hands it over: packed by the node, decoded by lib/reticulum's msgpack. */
+const asSent = (value) => msgpack.decode(msgpack.encode(value));
+/** A page as the link hands it over. */
+const page_ = (posts, more) => asSent([true, posts, more]);
 const RFED_HELLO_PULL_PAGES = constValue("RFED_HELLO_PULL_PAGES");
 
 /**
@@ -122,7 +124,7 @@ function openChannel() {
     const client = {
         _rfedPullState: new Map(), _rfedLinkGeneration: 1, _onMsg: [],
         _rfedRequest: (path, payload) => new Promise((resolve, reject) => requests.push({ path, payload, answer: resolve, fail: reject })),
-        _handleChannelPacket: (data) => {
+        _handleChannelPacket: async (data) => {
             const bytes = Buffer.from(data);
             assert.equal(bytes.subarray(0, 16).toString("hex"), CHANNEL.channelHash, "a post is handled in the channel's wire form, channel | post");
             handled.push(bytes.subarray(16).toString());
@@ -228,7 +230,7 @@ test("a pull that fails leaves the control as the last answer left it, ready for
 
     // A refusal: said, and the control is as the last page left it.
     v.button().click();
-    v.requests[2].answer(MsgPack.unpack(MsgPack.pack([false, "invalid"])));
+    v.requests[2].answer(asSent([false, "invalid"]));
     await settle();
     assert.equal(v.button().textContent, "Load earlier messages");
     assert.equal(v.warnings.length, 2);
@@ -237,7 +239,7 @@ test("a pull that fails leaves the control as the last answer left it, ready for
 
     // no_hello: the link is closed, so the next one says hello afresh (RFed.md §3.1).
     v.button().click();
-    v.requests[3].answer(MsgPack.unpack(MsgPack.pack([false, "no_hello"])));
+    v.requests[3].answer(asSent([false, "no_hello"]));
     await settle();
     assert.deepEqual(v.closed, ["link: 📡 channel /channel/pull refused no_hello"]);
     assert.equal(v.button().textContent, "Load earlier messages", "ready for the click on the next link");
@@ -315,7 +317,7 @@ test("/distro/pull still drains on its own, one pull per non-empty page; /channe
     const self = {
         _distroPullInFlight: null, _rfedLinkState: new Map(),
         _rfedRequest: async (path, packed) => { requests.push(`${path} ${Buffer.from(packed).toString("hex")}`); return answers.shift(); },
-        _handleDistroBlob: () => true,
+        _handleDistroBlob: async () => true,
         _rfedRefusalClosesLink: () => false, _rfedDeferUntilAnnounce() {}, _redriveRfedLink() {},
     };
     install(self, {

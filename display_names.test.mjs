@@ -2,25 +2,35 @@
  * DISPLAY NAMES — LXMF-rust/DISPLAY_NAMES.md, the web client's half.
  *
  * §3 cleaning, the 0xD1 decode and the name digest run against the SAME
- * vectors as LXMF-rust (tests/display_name_vectors.json, read from that
- * crate, not copied), so the two implementations cannot drift apart. The
- * rest pins the rules every client applies itself: §4.1 (the ledger
- * decision), §4.2 (the channel rule), §5.2 (accepting a name), §5.3 (the
- * resolver) and §5.4 (migration).
+ * vectors as LXMF-rust: display_name_vectors.json here is a byte-for-byte
+ * copy of its tests/display_name_vectors.json, compared with the original
+ * whenever ../LXMF-rust holds it (bytes only), so the two implementations
+ * cannot drift apart. The rest pins the rules every client applies itself:
+ * §4.1 (the ledger decision), §4.2 (the channel rule), §5.2 (accepting a
+ * name), §5.3 (the resolver) and §5.4 (migration). msgpack is
+ * lib/reticulum's.
  *
  * Run: node --test display_names.test.mjs
  */
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
+import { encode } from "./lib/reticulum/msgpack.js";
 import * as DN from "./lib/display_name.js";
 import { NameLedger, ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 
-const vectors = JSON.parse(await readFile(
-    new URL("../LXMF-rust/tests/display_name_vectors.json", import.meta.url), "utf8"));
+const COPY = new URL("./display_name_vectors.json", import.meta.url);
+const ORIGINAL = new URL("../LXMF-rust/tests/display_name_vectors.json", import.meta.url);
+const vectors = JSON.parse(readFileSync(COPY, "utf8"));
 const hex = (s) => Buffer.from(s, "hex");
+/** msgpack, as bytes with a hex view. */
+const pack = (value) => Buffer.from(encode(value));
+
+test("the vectors here are LXMF-rust's own: display_name_vectors.json is a byte-for-byte copy of LXMF-rust tests/display_name_vectors.json", { skip: existsSync(ORIGINAL) ? false : "../LXMF-rust/tests/display_name_vectors.json is not in this tree: the copy is read alone" }, () => {
+    // Compared as bytes, never read or printed.
+    assert.ok(readFileSync(COPY).equals(readFileSync(ORIGINAL)), "the copy is stale: copy LXMF-rust tests/display_name_vectors.json again");
+});
 
 function memoryStorage() {
     const data = new Map();
@@ -80,13 +90,13 @@ test("§3 rule 1 on received str: every clean vector as a str 0xD1 and a str ann
 });
 
 test("decodePayload walks every msgpack type before the fields and inside them", () => {
-    const fields = MsgPack.pack(new Map([
+    const fields = pack(new Map([
         [1, [1.5, -3, 70000, -70000, 2 ** 40, null, true, false, "s".repeat(40), Buffer.alloc(300)]],
         [2, new Map([["k", new Map([[0xD1, new Map([[0, Buffer.from("not this one")]])]])]])],
         [0xD1, new Map([[0, Buffer.from("Alice")]])],
     ]));
     assert.deepEqual(DN.decodePayload(payloadWith(fields)), DN.nameState("Alice"));
-    const stamped = Buffer.concat([hex("95cb41d9d7a4b8000000c400c400"), MsgPack.pack(new Map([[0xD1, new Map([[0, Buffer.from("Bob")]])]])), hex("c420"), Buffer.alloc(32)]);
+    const stamped = Buffer.concat([hex("95cb41d9d7a4b8000000c400c400"), pack(new Map([[0xD1, new Map([[0, Buffer.from("Bob")]])]])), hex("c420"), Buffer.alloc(32)]);
     assert.deepEqual(DN.decodePayload(stamped), DN.nameState("Bob"), "a fifth element (a stamp) is fine");
     assert.deepEqual(DN.decodePayload(payloadWith(hex("82cd00d18100a3426f62ccd18100a3457665"))), DN.nameState("Bob"),
         "any integer width for the key, and the first 0xD1 counts, as in LXMF-rust");
@@ -109,19 +119,19 @@ test("M8: a Map at 0xD1 (MeshChatX/Columba dicts) never becomes a name, and 0x10
     assert.equal(DN.decodeField({ 209: "Alice" }).state, "absent", "a plain object is not a fields map");
 });
 
-test("§2.1 the value sent is bin (a Buffer), never a JS string", () => {
+test("§2.1 the value sent is bin (bytes), never a JS string", () => {
     const fields = DN.applyToFields(new Map(), DN.nameState("Alice"));
-    assert.ok(Buffer.isBuffer(fields.get(0xD1).get(0)));
-    assert.equal(MsgPack.pack(fields).toString("hex"), "81ccd18100c405416c696365");
-    assert.equal(MsgPack.pack(DN.applyToFields(new Map(), DN.CLEAR)).toString("hex"), "81ccd18100c400");
+    assert.ok(fields.get(0xD1).get(0) instanceof Uint8Array);
+    assert.equal(pack(fields).toString("hex"), "81ccd18100c405416c696365");
+    assert.equal(pack(DN.applyToFields(new Map(), DN.CLEAR)).toString("hex"), "81ccd18100c400");
     assert.equal(DN.applyToFields(new Map(), DN.ABSENT).size, 0);
 });
 
 test("announce names: first element of the list, cleaned, Anonymous Peer as none", () => {
-    assert.equal(DN.announceNameFromAppData(MsgPack.pack([Buffer.from(" Alice\n"), 8])), "Alice");
-    assert.equal(DN.announceNameFromAppData(MsgPack.pack(["Bob", null, []])), "Bob");
-    assert.equal(DN.announceNameFromAppData(MsgPack.pack([null, null, [0xD0]])), null);
-    assert.equal(DN.announceNameFromAppData(MsgPack.pack([Buffer.from("anonymous peer"), 8])), null);
+    assert.equal(DN.announceNameFromAppData(pack([Buffer.from(" Alice\n"), 8])), "Alice");
+    assert.equal(DN.announceNameFromAppData(pack(["Bob", null, []])), "Bob");
+    assert.equal(DN.announceNameFromAppData(pack([null, null, [0xD0]])), null);
+    assert.equal(DN.announceNameFromAppData(pack([Buffer.from("anonymous peer"), 8])), null);
     assert.equal(DN.announceNameFromAppData(Buffer.from("Carol")), "Carol", "original raw format");
     assert.equal(DN.announceNameFromAppData(null), null);
     assert.equal(DN.announceNameFromAppData(hex("93a3426f62c0")), null, "a list that does not read whole is none, as rmpv");
@@ -571,20 +581,17 @@ test("§5.4 own name: the old display name becomes the Message Display Name, pla
     assert.equal(DN.migrateOwnDisplayName(null, null), null);
 });
 
-test("the name modules load in the browser's order: nothing hashes before app.js sets the global Buffer", async () => {
-    // In the browser "crypto" is lib/shims/crypto.js, which hashes into the
-    // global Buffer — and app.js installs that global only after every module
-    // it imports has been evaluated. A module-level digest (EMPTY_DIGEST was
-    // one) threw "Buffer is not defined" and left the page blank.
+test("the name modules load with no global Buffer: nothing at module level needs the one app.js sets", async () => {
+    // app.js installs the global Buffer only after every module it imports
+    // has been evaluated. A module-level digest (EMPTY_DIGEST was one) threw
+    // "Buffer is not defined" and left the page blank. The modules that read
+    // and write names: the name rules, the ledger, our message fields,
+    // lib/lxmf (the announce name) and the channel posts.
     const { spawnSync } = await import("node:child_process");
-    const shim = new URL("./lib/shims/crypto.js", import.meta.url).href;
-    const hook = `export async function resolve(s, c, n) { return s === "crypto" ? { url: ${JSON.stringify(shim)}, shortCircuit: true } : n(s, c); }`;
-    const modules = ["./lib/display_name.js", "./lib/name_ledger.js", "./lib/rns/lxmf/lxmf.js",
-        "./lib/rns/lxmf/lxmf_message.js", "./lib/rns/lxmf/lxmf_router.js", "./lib/rns/rfed_channel.js"]
+    const modules = ["./lib/display_name.js", "./lib/name_ledger.js", "./lib/retichat_field.js", "./lib/message_fields.js",
+        "./lib/lxmf/index.js", "./lib/rfed_channel.js"]
         .map((m) => new URL(m, import.meta.url).href);
     const script = `
-        import { register } from "node:module";
-        register("data:text/javascript," + encodeURIComponent(${JSON.stringify(hook)}));
         delete globalThis.Buffer;
         for (const m of ${JSON.stringify(modules)}) await import(m);
         console.log("loaded");`;

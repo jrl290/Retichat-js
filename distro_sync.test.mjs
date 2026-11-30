@@ -13,10 +13,11 @@
  * proof of RFed-rust SPEC.md §17.13 (DISTRO-SYNC-PROOF-DESIGN.md §4, §5).
  * Here:
  *
- *   1. lib/distro_sync.js (sealForSync) against the golden vector, LXMF-rust
- *      tests/distro_sync_vectors.json (copied as distro_sync_vectors.json,
- *      and checked against the original whenever ../LXMF-rust holds it):
- *      sealing, and every refusal.
+ *   1. lib/distro_sync.js (sealForSync, async) against the golden vector,
+ *      LXMF-rust tests/distro_sync_vectors.json (copied as
+ *      distro_sync_vectors.json, and checked against the original whenever
+ *      ../LXMF-rust holds it): sealing, and every refusal. The identities
+ *      are lib/reticulum's, the hashes lib/hashes.js's.
  *   2. The page (the shipped method bodies from app.js, test_app_source.mjs):
  *      both kinds sealed in the write that owes them, before anything is
  *      sent; every Distro Sync of an entry carrying the same sealed bytes,
@@ -30,7 +31,10 @@
  *      not heard yet, and a
  *      Distro Sync the node does not take, each acted on and the message
  *      still owed; the builder byte for byte, and its stamp valid as LXMF
- *      validates a propagation stamp.
+ *      validates a propagation stamp. The messages are packed with lib/lxmf
+ *      (packMessage), rfed.link is a stand-in of lib/reticulum's Link as
+ *      _uploadForDistro uses it, and the stamp's check is worked out here
+ *      with lib/reticulum's hkdf and sha256.
  *
  * Run: node --test distro_sync.test.mjs
  */
@@ -38,16 +42,16 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { sha256 } from "@noble/hashes/sha256";
-import { hkdf } from "@noble/hashes/hkdf";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import MsgPack from "./lib/rns/msgpack.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import Link from "./lib/rns/link.js";
-import { readHead } from "./lib/rns/msgpack_raw.js";
+import { Identity, LinkState, LINK_MDU, ReticulumError } from "./lib/reticulum/index.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { Emitter } from "./lib/reticulum/emitter.js";
+import { hkdf, sha256 } from "./lib/reticulum/crypto.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressOf, destinationHash, sha256 as sha256Now } from "./lib/hashes.js";
+import { Field, packMessage, propagationStamp } from "./lib/lxmf/index.js";
+import { DISTRO_SENT_TYPE, reactionField } from "./lib/message_fields.js";
+import { setSentHash } from "./lib/retichat_field.js";
+import { readHead } from "./lib/msgpack_raw.js";
 import { channelSyncFields, readChannelSync } from "./lib/channel_sync.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
@@ -60,8 +64,14 @@ const COPY = new URL("./distro_sync_vectors.json", import.meta.url);
 const ORIGINAL = new URL("../LXMF-rust/tests/distro_sync_vectors.json", import.meta.url);
 const V = JSON.parse(readFileSync(COPY, "utf8"));
 const hex = (h) => Buffer.from(h, "hex");
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery");
-const D = Identity.fromPrivateKey(hex(V.distro.private_key_hex));
+/** An identity's lxmf.delivery address, as a Buffer. */
+const lxmfHash = (identity) => Buffer.from(addressOf(identity.publicKey, "lxmf.delivery"));
+/** What `identity` opens of `ciphertext` (lib/reticulum decrypt), as a Buffer, or null. */
+const opened = async (identity, ciphertext) => {
+    const got = await identity.decrypt(Uint8Array.from(ciphertext));
+    return got ? Buffer.from(got.plaintext) : null;
+};
+const D = await Identity.fromPrivateKey(hex(V.distro.private_key_hex));
 const SEALED = hex(V.sealed_hex);
 const STAMP = hex(V.stamp_hex);
 const PUB = hex(V.distro.public_key_hex);
@@ -73,31 +83,31 @@ test("the vectors here are LXMF-rust's own: distro_sync_vectors.json is a byte-f
 });
 
 test("the golden vector's distro D: its key, identity hash and lxmf.delivery hash", () => {
-    assert.equal(D.getPublicKey().toString("hex"), V.distro.public_key_hex);
-    assert.equal(D.hash.toString("hex"), V.distro.identity_hash_hex);
+    assert.equal(toHex(D.publicKey), V.distro.public_key_hex);
+    assert.equal(D.hashHex, V.distro.identity_hash_hex);
     assert.equal(lxmfHash(D).toString("hex"), V.distro.lxmf_delivery_hash_hex);
     assert.equal(hex(V.packed_hex).subarray(0, 16).toString("hex"), V.distro.lxmf_delivery_hash_hex, "packed to D");
     assert.equal(SEALED.subarray(0, 16).toString("hex"), V.distro.lxmf_delivery_hash_hex, "sealed for D");
 });
 
-test("sealForSync: D_hash | D.encrypt(packed[16..]), once", () => {
+test("sealForSync: D_hash | D.encrypt(packed[16..]), once", async () => {
     const packed = hex(V.packed_hex);
-    const { sealed } = sealForSync(D, packed);
+    const { sealed } = await sealForSync(D, packed);
     assert.ok(sealed.subarray(0, 16).equals(lxmfHash(D)), "sealed[0..16] == D_hash");
-    assert.ok(D.decrypt(sealed.subarray(16)).equals(packed.subarray(16)), "D opens it to the packed message");
+    assert.ok((await opened(D, sealed.subarray(16)))?.equals(packed.subarray(16)), "D opens it to the packed message");
     // The message inside is D's, signed by D: LXMF's signature still validates.
     const hashed = Buffer.concat([packed.subarray(0, 32), packed.subarray(96)]);
-    assert.ok(D.validate(packed.subarray(32, 96), Buffer.concat([hashed, Cryptography.fullHash(hashed)])));
+    assert.ok(await D.verify(Buffer.concat([hashed, sha256Now(hashed)]), packed.subarray(32, 96)));
     // Encryption is random: sealing again gives other bytes, so it is done once, when the message is owed.
-    assert.ok(!sealForSync(D, packed).sealed.equals(sealed));
+    assert.ok(!(await sealForSync(D, packed)).sealed.equals(sealed));
 });
 
-test("sealForSync refuses, with nothing made: an identity without D's private key, a message not addressed to D, one too short to be LXMF", () => {
+test("sealForSync refuses, with nothing made: an identity without D's private key, a message not addressed to D, one too short to be LXMF", async () => {
     const packed = hex(V.packed_hex);
-    assert.throws(() => sealForSync(Identity.fromPublicKey(PUB), packed), /no private key/);
-    assert.throws(() => sealForSync(null, packed), /no private key/);
-    assert.throws(() => sealForSync(Identity.create(), packed), /not addressed to the distro/);
-    assert.throws(() => sealForSync(D, packed.subarray(0, 96)), /longer than 96 bytes/);
+    await assert.rejects(sealForSync(await Identity.fromPublicKey(PUB), packed), /no private key/);
+    await assert.rejects(sealForSync(null, packed), /no private key/);
+    await assert.rejects(sealForSync(await Identity.create(), packed), /not addressed to the distro/);
+    await assert.rejects(sealForSync(D, packed.subarray(0, 96)), /longer than 96 bytes/);
 });
 
 
@@ -114,7 +124,8 @@ const TERMS = { cost: 16, flexibility: 8, limit: 1_000_000 };
 
 const METHODS = [
     "async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sendDistroChannelSync(op, ch, atMs)",
-    "_sealForDistroSync(packed, label)", "_oweDistro(entry)", "_rfedCarrier()",
+    "async _oweDistroMessage({ fields, title = \"\", content = \"\", label, entry })",
+    "async _sealForDistroSync(packed, label)", "_oweDistro(entry)", "_rfedCarrier()",
     "async _sendDistroOutbox(link, trigger)", "_distroAttemptOpen(entry, link)", "_unprovedSince(entry, comingUp)",
     "async _uploadOwed(link, entry, comingUp = null)", "_stillOwed(entry)", "_dropMembershipOwedToOtherDistros()",
     "_distroOwedOutcome(entry, how, error)", "_distroOwedNeverLeft(entry, error)",
@@ -124,34 +135,44 @@ const METHODS = [
 ];
 
 /**
- * A stand-in rfed.link as _uploadForDistro uses it (lib/rns/link.js): a
- * request goes with sendRequestPacked(path, data, opts), which returns its
- * 16-byte id and, for a request that fits one packet, tells
- * `opts.onDelivered` at once (the node holds it at the send); its answer
- * comes by responseFor(id), settled by the test (`answer`, `fail`). Every
- * request lands in `requests`.
+ * A stand-in rfed.link as _uploadForDistro uses it (lib/reticulum's Link): a
+ * request goes with request(path, data, options) and is given at once, in a
+ * PendingRequest's shape (`sentAs`, `response`, its "delivered" event). One
+ * that fits a packet (its data and about 28 bytes within the link MDU) is
+ * handed on as a packet, "delivered" in a later microtask (the node holds
+ * it at the send); a longer one goes as a request Resource, delivered when
+ * the test says (`delivered()`). Its answer comes when the test settles it
+ * (`answer`, `fail`). Every request lands in `requests`, with its data as
+ * it goes on the link (`raw`, the packed value).
  */
 function rfedLink(requests) {
-    let n = 0;
     const link = {
-        status: Link.ACTIVE,
+        state: LinkState.ACTIVE,
         closes: 0,
-        close() { link.status = Link.CLOSED; link.closes++; },
-        sendRequestPacked(path, data, opts = {}) {
-            if (link.status === Link.CLOSED) throw new Error("the link is closed");
-            const requestId = Cryptography.fullHash(Buffer.concat([Buffer.from(path), Buffer.from(data), Buffer.from([++n])])).subarray(0, 16);
-            const request = { link, path, data: Buffer.from(data), opts, requestId };
-            request.response = new Promise((resolve, reject) => { request.answer = resolve; request.fail = reject; });
+        close() { link.state = LinkState.CLOSED; link.closes++; },
+        request(path, data = null, options = {}) {
+            const request = Object.assign(new Emitter(), { link, path, data, options, raw: Buffer.from(msgpack.encode(data)), sentAs: null, listened: [] });
+            // What the page listens to on it, each event named once per listener.
+            request.on = (name, fn) => { request.listened.push(name); return Emitter.prototype.on.call(request, name, fn); };
+            request.once = (name, fn) => {
+                request.listened.push(name);
+                const off = Emitter.prototype.on.call(request, name, (...args) => { off(); fn(...args); });
+                return off;
+            };
+            request.response = new Promise((resolve, reject) => {
+                request.answer = (value) => resolve({ data: value, raw: Buffer.from(msgpack.encode(value)), request });
+                request.fail = reject;
+            });
             request.response.catch(() => {});
             requests.push(request);
-            // RNS/Link.py request(): one packet when the whole request fits the MDU (about 28 bytes more than its data).
-            if (data.length + 28 <= Link.MDU) opts.onDelivered?.();
-            else request.delivered = () => opts.onDelivered?.();
-            return requestId;
-        },
-        responseFor(requestId) {
-            const request = requests.find((r) => r.link === link && r.requestId.equals(requestId));
-            return request ? request.response : Promise.reject(new Error("no request pending on this link"));
+            if (link.state === LinkState.CLOSED) {
+                request.fail(new ReticulumError("closed", "the link is closed; nothing was sent"));
+                return request;
+            }
+            request.sentAs = request.raw.length + 28 <= LINK_MDU ? "packet" : "resource";
+            request.delivered = () => request.emit("delivered", request);
+            if (request.sentAs === "packet") queueMicrotask(request.delivered);
+            return request;
         },
     };
     return link;
@@ -166,11 +187,12 @@ function rfedLink(requests) {
  * stamp is a stand-in (each one different) that records what it was made
  * over and at what worth; everything else is the page's.
  */
-function device({ distro = Identity.create(), override = "", rfed = Cryptography.getRandomHash().subarray(0, 16).toString("hex"),
+async function device({ distro = null, override = "", rfed = Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(16))).toString("hex"),
     seal = sealForSync, stamps = "auto", terms = TERMS, stored = null } = {}) {
+    distro ??= await Identity.create();
     const storage = memoryStorage();
     if (stored) storage.sSet("rfedLxmfTerms", stored(rfed));
-    const derived = Destination.hash({ hash: hex(rfed) }, "lxmf", "propagation").toString("hex");
+    const derived = toHex(destinationHash("lxmf.propagation", fromHex(rfed)));
     const logged = [];
     const log = { log() {}, warn: (...a) => logged.push(["warn", a.join(" ")]), error: (...a) => logged.push(["error", a.join(" ")]) };
     const events = [];
@@ -180,37 +202,44 @@ function device({ distro = Identity.create(), override = "", rfed = Cryptography
     };
     const DistroManager = {};
     const hold = (identity) => Object.assign(DistroManager, identity
-        ? { has: true, identity, lxmfDeliveryHash: lxmfHash(identity).toString("hex"), pubKey: identity.getPublicKey().toString("hex") }
+        ? { has: true, identity, lxmfDeliveryHash: lxmfHash(identity).toString("hex"), pubKey: toHex(identity.publicKey) }
         : { has: false, identity: null, lxmfDeliveryHash: null, pubKey: null });
     hold(distro);
     const requests = [];     // every request on every rfed.link, oldest first
     const minedOver = [];    // what each stamp was made over, and at what worth
     const pathRequests = []; // what the network was asked for
     const registrations = [];
-    const me = Identity.create();
+    const me = await Identity.create();
     const env = {
-        Buffer, Identity, Destination, Cryptography, MsgPack, LXMessage, LXMF, Harness, console: log, DistroManager, Rfed,
-        Link: { MDU: Link.MDU, ACTIVE: Link.ACTIVE },
+        Buffer, Identity, Harness, console: log, DistroManager, Rfed, LinkState, msgpack,
+        Field, DISTRO_SENT_TYPE, setSentHash, reactionField, packMessage, fromHex, toHex, sha256: sha256Now,
         DistroOutboxStore: new DistroOutbox({ get: storage.sGet, set: storage.sSet }), sentCopyEntryId, channelSyncEntryId,
         channelSyncFields, ownLxmfDestinationHash: () => lxmfHash(me).toString("hex"),
-        sealForSync: seal, sGet: storage.sGet, rfedRequestTimeoutMs: () => 10_000,
+        sealForSync: seal, sGet: storage.sGet,
     };
     let n = 0;
     const self = {
         ...withoutBackup(),
         ownHash: lxmfHash(me).toString("hex"),
+        _endpoint: {},
         _cfg: { rfedNodeHash: rfed, lxmfPropagationOverride: override, propagationNodeHash: override || derived },
-        _rns: { transport: { requestPath: (hash) => pathRequests.push(String(hash)) } },
+        _requestPath: (hash) => pathRequests.push(String(hash)),
         _rfedLinks: new Map(), _rfedReopenArmed: new Set(), _rfedLxmfTerms: terms,
         _distroOutboxInFlight: new Map(), _propComingUps: 0, _distroUnproved: new UnprovedUploads(),
-        _pendingPacketHashes: new Map(), _distroUploads: new DistroUploads({ log: { error() {}, warn() {} } }),
+        _distroUploads: new DistroUploads({ log: { error() {}, warn() {} } }),
         _computePropagationStamp: async (material, target) => {
             minedOver.push({ material: Buffer.from(material), target });
             return stamps === "auto" ? Buffer.alloc(32, ++n) : stamps(material, target);
         },
         _registerDistro: () => { registrations.push(DistroManager.lxmfDeliveryHash); return Promise.resolve(true); },
+        _heardOn() {},
     };
     install(self, env, METHODS);
+    // A membership message is owed by a write the user's action starts and
+    // does not wait for (_sendDistroChannelSync): kept here, so the test can.
+    const owing = [];
+    const oweMessage = self._oweDistroMessage;
+    self._oweDistroMessage = (...args) => { const owed = oweMessage(...args); owing.push(owed); return owed; };
     /** rfed.link comes up (the node accepted the hello on a new link): what is owed goes on it, as _runAfterHello sends it. */
     const hello = async () => {
         const link = rfedLink(requests);
@@ -219,9 +248,9 @@ function device({ distro = Identity.create(), override = "", rfed = Cryptography
         await tick();
         return link;
     };
-    /** The link `link` closes: the page lets go of it, as its "close" listener does (_ensureRfedLink). */
+    /** The link `link` closes: the page lets go of it, as its "closed" listener does (_ensureRfedLink). */
     const closed = (link) => {
-        link.status = Link.CLOSED;
+        link.state = LinkState.CLOSED;
         if (self._rfedLinks.get("link") === link) self._rfedLinks.delete("link");
         self._distroUploads.cut("rfed.link closed before the node answered it", link);
     };
@@ -230,14 +259,15 @@ function device({ distro = Identity.create(), override = "", rfed = Cryptography
         owed: () => env.DistroOutboxStore.list(),
         errors: () => logged.filter(([level]) => level === "error").map(([, line]) => line),
         sendCopy: async (content = "hello from the web") => { await self._sendDistroSentCopy(R, "", content); await tick(); },
-        join: async (at = 1_790_000_000_000) => { self._sendDistroChannelSync("join", CHANNEL, at); await tick(); },
+        join: async (at = 1_790_000_000_000) => { self._sendDistroChannelSync("join", CHANNEL, at); await Promise.allSettled(owing.splice(0)); await tick(); },
     };
 }
 
 /** A /distro/sync request as the RFed node reads it (RFed.md §5.5): one bin, the mark, the message for the distro, and the stamp over both. */
 function readSync(request) {
+    assert.ok(request, "a Distro Sync was sent");
     assert.equal(request.path, Rfed.PATH.DISTRO_SYNC, "/distro/sync");
-    const value = Rfed.decode(request.data);
+    const value = Rfed.decode(request.raw);
     assert.ok(value instanceof Uint8Array, "one bin, as lib/rfed.js distroSync packs it");
     const bytes = Buffer.from(value);
     return { mark: bytes.subarray(0, 16), sealed: bytes.subarray(16, -32), stamp: bytes.subarray(-32), material: bytes.subarray(0, -32) };
@@ -247,7 +277,7 @@ function readSync(request) {
 const harnessErrors = (d) => d.events.filter((e) => e.kind === "error").map((e) => [e.detail.where, e.detail.message]);
 
 test("both kinds, the sent-copy and the membership message C, are sealed when they are owed, in the write that owes them and before anything is sent (James, 2026-10-10, Q1)", async () => {
-    const d = device();
+    const d = await device();
     await d.sendCopy();
     await d.join();
     assert.deepEqual(d.requests, [], "no rfed.link up: nothing sent yet");
@@ -258,7 +288,7 @@ test("both kinds, the sent-copy and the membership message C, are sealed when th
         const sealed = Buffer.from(entry.sealed, "base64");
         const packed = Buffer.from(entry.packed, "base64");
         assert.ok(sealed.subarray(0, 16).equals(lxmfHash(d.distro)), "sealed for D");
-        assert.ok(d.distro.decrypt(sealed.subarray(16)).equals(packed.subarray(16)), "the message packed when the user acted, encrypted to D");
+        assert.ok((await opened(d.distro, sealed.subarray(16)))?.equals(packed.subarray(16)), "the message packed when the user acted, encrypted to D");
     }
     assert.equal(readChannelSync(Buffer.from(stored[1].packed, "base64").subarray(96)).sync.op, "join");
     assert.deepEqual(d.errors(), []);
@@ -266,7 +296,7 @@ test("both kinds, the sent-copy and the membership message C, are sealed when th
 
 test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed when it was owed, and LXMF's stamp over both at the RFed node's cost less its flexibility; every send of it carries the same sealed bytes, never encrypted again, and only the stamp is new", async () => {
     for (const kind of ["sent", "channel"]) {
-        const d = device();
+        const d = await device();
         if (kind === "sent") await d.sendCopy(); else await d.join();
         const [entry] = d.owed();
         const link1 = await d.hello();
@@ -278,11 +308,11 @@ test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed whe
         assert.ok(first.sealed.equals(Buffer.from(entry.sealed, "base64")), `${kind}: the bytes sealed when it was owed`);
         assert.deepEqual(d.minedOver.map(({ material, target }) => [material.toString("hex"), target]), [[first.material.toString("hex"), 8]],
             `${kind}: one stamp, over the mark and the message, at what the node's lxmf.propagation asks (16) less its flexibility (8)`);
-        assert.deepEqual([request.opts.responseWatch, request.opts.keepWhenLost, typeof request.opts.onDelivered], [false, true, "function"],
-            "the upload's own §1 watch, and a lost packet decided by the page while the request waits for the node's answer");
+        assert.equal(request.options.watch, false, "the upload's own §1 watch (lib/distro_upload.js, from the request's \"delivered\"), not the link's");
+        assert.deepEqual(request.listened, ["delivered"], "the page hears when the node holds it (the request's \"delivered\")");
 
         // No answer: still owed, and the next coming-up sends it again.
-        request.fail(new Error("the request timed out"));
+        request.fail(new ReticulumError("timeout", "the request timed out"));
         await tick();
         assert.equal(d.owed().length, 1);
         assert.deepEqual(harnessErrors(d), [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync", "its request failed (the request timed out)"]],
@@ -301,14 +331,32 @@ test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed whe
     }
 });
 
+test("a Distro Sync's request keeps waiting for the node's answer when the exchange reports its packet lost (lib/rns's keepWhenLost; lib/reticulum's failOnLost off), so a [true] that comes after the report can still prove the message", async () => {
+    // Until the switch to lib/reticulum the request went with keepWhenLost:
+    // a packet the exchange reported lost was decided by the page
+    // (_onPacketsLost) while the request kept waiting for the node's
+    // answer, since the node may have taken the batch before the exchange
+    // failed, and its [true] then is the truth (_uploadOwed's onLateProof:
+    // owed no more, not sent again). lib/reticulum's request does that with
+    // failOnLost false; with its default a request whose packet is reported
+    // lost fails at once and a later answer is dropped.
+    for (const kind of ["sent", "channel"]) {
+        const d = await device();
+        if (kind === "sent") await d.sendCopy(); else await d.join();
+        await d.hello();
+        assert.equal(d.requests.length, 1, `${kind}: sent`);
+        assert.equal(d.requests[0].options.failOnLost, false, `${kind}: a lost packet decided by the page while the request waits for the node's answer`);
+    }
+});
+
 test("Distro Sync goes to the RFed node whatever node LXMF uses: an override changes neither where it goes nor its stamp, made at LXMF's terms at the RFed node; terms not heard yet, or kept for another node, are asked for and the message stays owed (replaces the client gate of DISTRO-SYNC-PROOF-DESIGN.md §5.4)", async () => {
     // Until RFed version 3 the proof went only to the configured RFed's own
     // propagation node (_distroSyncProofGoes), never with an override. Now
     // nothing of what is owed goes to the propagation node: rfed.link is the
     // RFed node's, and its LXMF terms are read from the RFed node's own
     // lxmf.propagation announce (app.js, the announce handler).
-    const lxmd = Cryptography.getRandomHash().subarray(0, 16).toString("hex");
-    const viaOverride = device({ override: lxmd });
+    const lxmd = Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+    const viaOverride = await device({ override: lxmd });
     await viaOverride.sendCopy();
     await viaOverride.hello();
     assert.equal(viaOverride.requests.length, 1, "lxmfPropagationOverride: on rfed.link all the same");
@@ -318,7 +366,7 @@ test("Distro Sync goes to the RFed node whatever node LXMF uses: an override cha
     assert.deepEqual(viaOverride.pathRequests, []);
 
     // LXMF's terms at the RFed node not heard yet: nothing is sent, the network is asked for that announce, and the message waits for the next coming-up.
-    const unheard = device({ terms: null });
+    const unheard = await device({ terms: null });
     await unheard.sendCopy();
     await unheard.hello();
     assert.deepEqual([unheard.requests, unheard.minedOver], [[], []], "no stamp guessed, nothing sent");
@@ -328,34 +376,34 @@ test("Distro Sync goes to the RFed node whatever node LXMF uses: an override cha
     assert.deepEqual(harnessErrors(unheard), [["distro-sent-copy", "LXMF's terms at the RFed node are not heard yet (its lxmf.propagation announce): the network is asked for it"]]);
 
     // What an earlier page kept of them serves for the node it was kept for, and for no other.
-    const kept = device({ terms: null, stored: (rfed) => ({ node: rfed, cost: 12, flexibility: 2, limit: null }) });
+    const kept = await device({ terms: null, stored: (rfed) => ({ node: rfed, cost: 12, flexibility: 2, limit: null }) });
     await kept.sendCopy();
     await kept.hello();
     assert.deepEqual([kept.requests.length, kept.minedOver.map((m) => m.target), kept.pathRequests], [1, [10], []], "kept for this node: 12 less 2");
-    const elsewhere = device({ terms: null, stored: () => ({ node: "ef".repeat(16), cost: 12, flexibility: 2, limit: null }) });
+    const elsewhere = await device({ terms: null, stored: () => ({ node: "ef".repeat(16), cost: 12, flexibility: 2, limit: null }) });
     await elsewhere.sendCopy();
     await elsewhere.hello();
     assert.deepEqual([elsewhere.requests, elsewhere.pathRequests], [[], [Rfed.propagationAddress(elsewhere.rfed)]], "kept for another node: asked for again");
 });
 
 test("a sent-copy owed to a distro this device has since given up still goes, sealed for that distro", async () => {
-    const d = device();
+    const d = await device();
     const first = d.distro;
     await d.sendCopy();
     const [entry] = d.owed();
-    d.hold(Identity.create());
+    d.hold(await Identity.create());
     await d.hello();
     assert.equal(d.requests.length, 1);
     const sync = readSync(d.requests[0]);
     assert.ok(sync.sealed.subarray(0, 16).equals(lxmfHash(first)), "to the distro it was made for");
-    assert.ok(first.decrypt(sync.sealed.subarray(16)).equals(Buffer.from(entry.packed, "base64").subarray(16)), "that distro's key opens it");
+    assert.ok((await opened(first, sync.sealed.subarray(16)))?.equals(Buffer.from(entry.packed, "base64").subarray(16)), "that distro's key opens it");
     d.requests[0].answer([true]);
     await tick();
     assert.deepEqual(d.owed(), []);
 });
 
 test("an entry owed before entries were sealed is encrypted to its distro at each send: every Distro Sync of it carries other bytes", async () => {
-    const d = device();
+    const d = await device();
     await d.sendCopy();
     const { sealed, ...old } = d.owed()[0];
     assert.ok(sealed);
@@ -364,7 +412,7 @@ test("an entry owed before entries were sealed is encrypted to its distro at eac
     const first = readSync(d.requests[0]);
     const packed = Buffer.from(old.packed, "base64");
     assert.ok(first.sealed.subarray(0, 16).equals(lxmfHash(d.distro)));
-    assert.ok(d.distro.decrypt(first.sealed.subarray(16)).equals(packed.subarray(16)), "encrypted to D at the send");
+    assert.ok((await opened(d.distro, first.sealed.subarray(16)))?.equals(packed.subarray(16)), "encrypted to D at the send");
     assert.deepEqual(d.errors(), [], "nothing to say: such an entry was made before entries were sealed");
     // Not taken, then the next coming-up: encrypted again.
     d.requests[0].answer([false, Rfed.REASON.FAILED]);
@@ -372,12 +420,12 @@ test("an entry owed before entries were sealed is encrypted to its distro at eac
     d.closed(link1);
     await d.hello();
     const second = readSync(d.requests[1]);
-    assert.ok(d.distro.decrypt(second.sealed.subarray(16)).equals(packed.subarray(16)));
+    assert.ok((await opened(d.distro, second.sealed.subarray(16)))?.equals(packed.subarray(16)));
     assert.ok(!second.sealed.equals(first.sealed), "encrypted anew, as before");
 });
 
 test("a message that cannot be sealed is said as an error, recorded as a Harness error a staging stage counts, owed all the same, and encrypted to the distro when it goes", async () => {
-    const d = device({ seal: () => { throw new Error("the distro identity has no private key"); } });
+    const d = await device({ seal: async () => { throw new Error("the distro identity has no private key"); } });
     await d.sendCopy();
     const [entry] = d.owed();
     assert.equal("sealed" in entry, false, "owed without it");
@@ -387,7 +435,7 @@ test("a message that cannot be sealed is said as an error, recorded as a Harness
         "exactly one, so a page that quietly stopped sealing is seen");
     await d.hello();
     const sync = readSync(d.requests[0]);
-    assert.ok(d.distro.decrypt(sync.sealed.subarray(16)).equals(Buffer.from(entry.packed, "base64").subarray(16)), "encrypted to D at the send");
+    assert.ok((await opened(d.distro, sync.sealed.subarray(16)))?.equals(Buffer.from(entry.packed, "base64").subarray(16)), "encrypted to D at the send");
     d.requests[0].answer([true]);
     await tick();
     assert.deepEqual(d.owed(), []);
@@ -403,7 +451,7 @@ test("what an older page kept of the distro sync proof beside the sealed bytes (
         ["syncSig not the message's", (e) => ({ ...e, syncSig: Buffer.alloc(64, 7).toString("base64") })],
         ["without the distro's key (the distro held is its own)", (e) => { const { distroKey, ...rest } = e; return rest; }],
     ]) {
-        const d = device();
+        const d = await device();
         await d.sendCopy();
         const entry = d.owed()[0];
         d.storage.sSet("distro_outbox_v1", [change(entry)]);
@@ -424,7 +472,7 @@ test("a sealed message kept broken (not base64, or no longer than an address: a 
         ["sealed no longer than an address", (e) => ({ ...e, sealed: Buffer.from(e.sealed, "base64").subarray(0, 16).toString("base64") }), true],
         ["sealed missing (owed before entries were sealed)", (e) => { const { sealed, ...rest } = e; return rest; }, false],
     ]) {
-        const d = device();
+        const d = await device();
         await d.sendCopy();
         const entry = d.owed()[0];
         d.storage.sSet("distro_outbox_v1", [change(entry)]);
@@ -433,7 +481,7 @@ test("a sealed message kept broken (not base64, or no longer than an address: a 
         assert.equal(d.requests.length, 1, `${why}: sent`);
         const sync = readSync(d.requests[0]);
         assert.ok(sync.sealed.subarray(0, 16).equals(lxmfHash(d.distro)), `${why}: for D`);
-        assert.ok(d.distro.decrypt(sync.sealed.subarray(16)).equals(Buffer.from(entry.packed, "base64").subarray(16)), `${why}: the message, encrypted to D at the send`);
+        assert.ok((await opened(d.distro, sync.sealed.subarray(16)))?.equals(Buffer.from(entry.packed, "base64").subarray(16)), `${why}: the message, encrypted to D at the send`);
         if (said) {
             assert.equal(d.errors().length, 1, why);
             assert.match(d.errors()[0], /The sealed message kept with the sent-copy for 01234567 \(§17\.11\) is broken: it is encrypted to the distro again from the message/);
@@ -448,7 +496,7 @@ test("a sealed message kept broken (not base64, or no longer than an address: a 
 });
 
 test("a Distro Sync whose stamp cannot be made is not sent: nothing goes, the failure is said and recorded, and the message stays owed for the next coming-up", async () => {
-    const d = device({ stamps: () => null });
+    const d = await device({ stamps: () => null });
     await d.sendCopy();
     await d.hello();
     assert.deepEqual(d.requests, [], "no stampless Distro Sync: the node would refuse it");
@@ -459,9 +507,9 @@ test("a Distro Sync whose stamp cannot be made is not sent: nothing goes, the fa
 
 test("a Distro Sync the node does not take is a loss, still owed for the next coming-up, and its reason acted on: stamp_invalid asks for the node's lxmf.propagation announce, not_registered registers again under the distro held, no_identity and no_hello close rfed.link (RFed.md §3.1, §5.5)", async () => {
     const refused = async (reason, { giveUp = false } = {}) => {
-        const d = device();
+        const d = await device();
         await d.sendCopy();
-        if (giveUp) d.hold(Identity.create());
+        if (giveUp) d.hold(await Identity.create());
         const link = await d.hello();
         d.requests[0].answer([false, reason]);
         await tick();
@@ -493,7 +541,7 @@ test("the page's builder makes the Distro Sync data byte for byte from the store
     const made = [];
     const self = {
         ...withoutBackup(),
-        _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: TERMS, _rns: null,
+        _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: TERMS, _endpoint: null,
         _computePropagationStamp: async (material, target) => { made.push([Buffer.from(material).toString("hex"), target]); return STAMP; },
     };
     install(self, { Buffer, Identity, Rfed, sGet: () => null, Harness: { error() { assert.fail("nothing to say"); } }, console: { log() {}, warn() {}, error() {} } },
@@ -509,23 +557,24 @@ test("the page's builder makes the Distro Sync data byte for byte from the store
     assert.ok(Buffer.from(head.raw).equals(data), "the data itself, not packed beforehand (CHECK_THESE_THINGS_FIRST §11)");
 });
 
-/** `n` as Python's msgpack.packb packs it: a positive fixint below 128, then uint 8 and uint 16 (lib/rns/msgpack.js packs 64 to 127 as uint 8). */
+/** `n` as Python's msgpack.packb packs it: a positive fixint below 128, then uint 8 and uint 16. */
 const packbUint = (n) => (n < 0x80 ? Buffer.from([n]) : n < 0x100 ? Buffer.from([0xcc, n]) : Buffer.from([0xcd, n >> 8, n & 0xff]));
 
-/** LXMF's propagation stamp workblock (LXStamper.stamp_workblock, 1000 rounds for a propagation stamp) over SHA-256(`material`). */
-function propagationWorkblock(material) {
-    const transient = sha256(material);
+/** LXMF's propagation stamp workblock (LXStamper.stamp_workblock, 1000 rounds for a propagation stamp) over SHA-256(`material`),
+ *  with lib/reticulum's HKDF-SHA256 (empty info) and SHA-256. */
+async function propagationWorkblock(material) {
+    const transient = await sha256(material);
     const parts = [];
     for (let n = 0; n < 1000; n++) {
-        const salt = sha256(Buffer.concat([transient, packbUint(n)]));
-        parts.push(Buffer.from(hkdf(sha256, transient, salt, "", 256)));
+        const salt = await sha256(Buffer.concat([transient, packbUint(n)]));
+        parts.push(Buffer.from(await hkdf(transient, salt, 256)));
     }
     return Buffer.concat(parts);
 }
 
 /** LXStamper.stamp_value: the leading zero bits of SHA-256(workblock | stamp). */
-function stampValue(workblock, stamp) {
-    const hash = sha256(Buffer.concat([workblock, stamp]));
+async function stampValue(workblock, stamp) {
+    const hash = await sha256(Buffer.concat([workblock, stamp]));
     let bits = 0;
     for (const byte of hash) {
         if (byte === 0) { bits += 8; continue; }
@@ -536,15 +585,15 @@ function stampValue(workblock, stamp) {
 }
 
 test("the page's Distro Sync stamp is LXMF's propagation stamp over the mark and the message, worth what the RFed node asks: what a node of the standard validates (LXStamper.validate_pn_stamp)", async () => {
-    const self = { ...withoutBackup(), _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 6, flexibility: 2, limit: null }, _rns: null };
-    install(self, { Buffer, Identity, Rfed, sGet: () => null, crypto: globalThis.crypto, Harness: { error() {} }, console: { log() {}, warn() {}, error() {} } },
+    const self = { ...withoutBackup(), _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedLxmfTerms: { cost: 6, flexibility: 2, limit: null }, _endpoint: null };
+    install(self, { Buffer, Identity, Rfed, sGet: () => null, propagationStamp, sha256: sha256Now, Harness: { error() {} }, console: { log() {}, warn() {}, error() {} } },
         ["async _buildDistroSync(entry, distroKey)", "_distroSealed(entry, distroKey)", "_askRfedPropagationAnnounce(why)",
-            "async _computePropagationStamp(lxmfData, target = null)"]);
+            "async _computePropagationStamp(material, target)"]);
     self._propagationStampTarget = () => assert.fail("a Distro Sync names its worth: never the propagation node's");
     const entry = { label: "the sent-copy for 01234567 (§17.11)", packed: hex(V.packed_hex).toString("base64"), sealed: SEALED.toString("base64") };
     const data = await self._buildDistroSync(entry, V.distro.public_key_hex);
     const material = data.subarray(0, -32);
     assert.ok(material.equals(Buffer.concat([Rfed.SYNC_MARK, SEALED])));
-    const worth = stampValue(propagationWorkblock(material), data.subarray(-32));
+    const worth = await stampValue(await propagationWorkblock(material), data.subarray(-32));
     assert.ok(worth >= 4, `worth ${worth}: at least the node's cost less its flexibility (6 less 2)`);
 });

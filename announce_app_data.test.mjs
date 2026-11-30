@@ -20,58 +20,58 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
-import Identity from "./lib/rns/identity.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
-import EventEmitter from "./lib/rns/utils/events.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { decode, encode } from "./lib/reticulum/msgpack.js";
+import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { LxmfClient, DISTRO_MARK, deliveryAppData, distroAppData as libDistroAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
+import { FIELD_CUSTOM_TYPE, FIELD_CUSTOM_DATA, DISTRO_TRANSFER_TYPE, distroTransferKeyFromFields } from "./lib/message_fields.js";
 import * as Rfed from "./lib/rfed.js";
 import { install, memoryStorage } from "./test_app_source.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
-function makeRouter() {
+/** lib/lxmf's client's announce(), over a delivery destination that keeps what it is given. */
+function makeClient(displayName = null) {
     const announced = [];
-    const destination = new EventEmitter();
-    destination.hash = Buffer.alloc(16, 7);
-    destination.announce = (appData) => announced.push(Buffer.from(appData));
-    const router = new LXMRouter({ registerDestination: () => destination }, { hash: Buffer.alloc(16) });
-    return { router, announced };
+    const client = { delivery: { announce: async (appData) => { announced.push(Buffer.from(appData)); } }, displayName };
+    return { announce: () => LxmfClient.prototype.announce.call(client), client, announced };
 }
 
-test("the router announces [nil, nil, []] while no Announce Display Name is set", () => {
-    const { router, announced } = makeRouter();
-    router.announce();
+test("the client announces [nil, nil, []] while no Announce Display Name is set", async () => {
+    const { announce, announced } = makeClient();
+    await announce();
     assert.equal(announced.length, 1);
     assert.equal(announced[0].toString("hex"), "93c0c090", "exactly [nil, nil, []]");
-    const back = MsgPack.unpack(announced[0]);
+    const back = decode(announced[0]);
     assert.equal(back.length, 3);
     assert.equal(back[0], null); assert.equal(back[1], null);
     assert.deepEqual(Array.from(back[2]), [], "empty supported-functionality list: no SF_COMPRESSION");
+    assert.equal(readDeliveryAppData(announced[0]).compression, false, "senders read: no compression");
 });
 
-test("with an Announce Display Name the first element is that name as bin, at once", () => {
-    const { router, announced } = makeRouter();
-    router.setAnnounceName("Alice");
-    router.announce();
+test("with an Announce Display Name the first element is that name as bin, at its next announce", async () => {
+    const { announce, client, announced } = makeClient();
+    client.displayName = "Alice";
+    await announce();
     const packed = announced[0];
     assert.equal(packed.toString("hex"), "93c405416c696365c090", "[bin \"Alice\", nil, []]");
-    assert.equal(LXMF.displayNameFromAppData(packed), "Alice", "upstream readers see the name");
-    router.setAnnounceName(null);
-    router.announce();
+    assert.equal(readDeliveryAppData(packed).displayName, "Alice", "readers see the name");
+    assert.equal(readDeliveryAppData(packed).stockDisplayName, "Alice", "stock LXMF's reading too");
+    client.displayName = null;
+    await announce();
     assert.equal(announced[1].toString("hex"), "93c0c090", "cleared: the next announce is anonymous again");
-    router.setAnnounceName("");
-    router.announce();
+    client.displayName = "";
+    await announce();
     assert.equal(announced[2].toString("hex"), "93c0c090", "an empty name is no name");
 });
 
-test("app.js hands the router the Announce Display Name, and only that name", () => {
-    assert.doesNotMatch(app, /_lxmfRouter\.announce\(Buffer/, "no name passed to announce() itself");
-    assert.match(app, /_lxmfRouter\.announce\(\)/);
-    assert.match(app, /this\._lxmfRouter\.setAnnounceName\(OwnNames\.announce\);/, "set before the first announce");
+test("app.js hands the client the Announce Display Name, and only that name", () => {
+    assert.doesNotMatch(app, /_lxmf\??\.announce\([^)]/, "no name passed to announce() itself");
+    assert.match(app, /new LxmfClient\(\{[\s\S]{0,400}?displayName: OwnNames\.announce,/, "the client is made with it");
+    assert.match(app, /this\._lxmf\.displayName = OwnNames\.announce;\n\s+this\._lxmf\.announce\(\)/, "set before each announce");
     const apply = app.slice(app.indexOf("\n    applyAnnounceName() {"));
-    assert.match(apply.slice(0, 600), /this\._lxmfRouter\?\.setAnnounceName\(OwnNames\.announce\)/, "a change applies at once");
-    assert.doesNotMatch(app, /setAnnounceName\(OwnNames\.(message|channel)\)/, "never the message or channel name");
+    assert.match(apply.slice(0, 600), /if \(this\._lxmf\) this\._lxmf\.displayName = OwnNames\.announce;/, "a change applies at once");
+    assert.doesNotMatch(app, /displayName(:| =) OwnNames\.(message|channel)/, "never the message or channel name");
 });
 
 /*
@@ -84,22 +84,23 @@ test("app.js hands the router the Announce Display Name, and only that name", ()
  * FIELD_CUSTOM_DATA pair; 0x0D is upstream FIELD_EVENT and is never used.
  */
 
-test("distroFromAppData is true only for SF_RFED_DISTRO in the third element", () => {
-    assert.equal(LXMF.SF_RFED_DISTRO, 0xD0);
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack([null, null, [0xD0]])), true);
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack(["name", 8, [0x01, 0xD0]])), true, "alongside other flags");
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack([null, null, []])), false);
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack([null, null, [0]])), false);
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack([null, null])), false, "short list");
-    assert.equal(LXMF.distroFromAppData(MsgPack.pack([null, null, 0xD0])), false, "third element not a list");
-    assert.equal(LXMF.distroFromAppData(Buffer.from("Alice")), false, "original raw-bytes format");
-    assert.equal(LXMF.distroFromAppData(Buffer.alloc(0)), false);
-    assert.equal(LXMF.distroFromAppData(undefined), false);
-    assert.equal(LXMF.distroFromAppData(null), false);
+test("an announce is a Distro's only for SF_RFED_DISTRO in the third element (lib/lxmf readDeliveryAppData)", () => {
+    const distro = (appData) => readDeliveryAppData(appData).distro;
+    assert.equal(DISTRO_MARK, 0xD0);
+    assert.equal(distro(encode([null, null, [0xD0]])), true);
+    assert.equal(distro(encode(["name", 8, [0x01, 0xD0]])), true, "alongside other flags");
+    assert.equal(distro(encode([null, null, []])), false);
+    assert.equal(distro(encode([null, null, [0]])), false);
+    assert.equal(distro(encode([null, null])), false, "short list");
+    assert.equal(distro(encode([null, null, 0xD0])), false, "third element not a list");
+    assert.equal(distro(Buffer.from("Alice")), false, "original raw-bytes format");
+    assert.equal(distro(Buffer.alloc(0)), false);
+    assert.equal(distro(undefined), false);
+    assert.equal(distro(null), false);
 });
 
 test("an unnamed distro announce carries no display name", () => {
-    assert.equal(LXMF.displayNameFromAppData(MsgPack.pack([null, null, [0xD0]])), null);
+    assert.equal(readDeliveryAppData(encode([null, null, [0xD0]])).displayName, null);
 });
 
 /**
@@ -109,17 +110,17 @@ test("an unnamed distro announce carries no display name", () => {
  * false]` (RFed.md §5.2), checked to be what the Distro's signature covers.
  */
 async function distroAppData(announceName) {
-    const distro = Identity.create();
+    const distro = await Identity.create();
     const address = Rfed.distroAddress(distro.hash);
     const asked = [];
     const storage = memoryStorage();
     const env = {
-        DistroManager: { has: true, identity: distro, hash: distro.hash.toString("hex"), lxmfDeliveryHash: address },
-        Rfed, MsgPack, Buffer, LXMF, Date, sSet: storage.sSet,
+        DistroManager: { has: true, identity: distro, hash: distro.hashHex, lxmfDeliveryHash: address },
+        Rfed, Buffer, distroAppData: libDistroAppData, Date, sSet: storage.sSet, sGet: storage.sGet,
         OwnNames: { announce: announceName }, console: { log() {}, warn() {}, error() {} },
     };
     const self = {
-        _rns: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
+        _endpoint: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
         _rfedRequest: async (path, packed) => { asked.push([path, Rfed.decode(packed)]); return [true]; },
         _closeRefusedRfedLink: () => assert.fail("an accepted announce closes nothing"),
     };
@@ -131,15 +132,15 @@ async function distroAppData(announceName) {
     assert.equal(asked.length, 1, "one request");
     const [path, value] = asked[0];
     assert.equal(path, "/distro/announce");
-    assert.ok(Array.isArray(value) && value.length === 2 && Buffer.isBuffer(value[0]), "[bin announce, ratchet]");
+    assert.ok(Array.isArray(value) && value.length === 2 && value[0] instanceof Uint8Array, "[bin announce, ratchet]");
     assert.equal(value[1], false, "no ratchet");
     // public key (64) | name hash (10) | random hash (10) | signature (64) | app_data
-    const announce = value[0];
-    assert.equal(announce.subarray(0, 64).toString("hex"), distro.getPublicKey().toString("hex"), "the Distro's own key");
+    const announce = Buffer.from(value[0]);
+    assert.equal(toHex(announce.subarray(0, 64)), toHex(distro.publicKey), "the Distro's own key");
     const head = announce.subarray(0, 84);
     const signature = announce.subarray(84, 148);
     const appData = announce.subarray(148);
-    assert.ok(distro.validate(signature, Buffer.concat([Buffer.from(address, "hex"), head, appData])),
+    assert.ok(await distro.verify(concat(fromHex(address), head, appData), signature),
         "the app_data is what the Distro signed");
     assert.equal(storage.sGet("rfedDistroAnnounced").appData, appData.toString("hex"), "what it said is kept for §5.2's rules");
     return appData;
@@ -148,53 +149,53 @@ async function distroAppData(announceName) {
 test("_publishDistroAnnounce signs [announce_name | nil, nil, [SF_RFED_DISTRO]]", async () => {
     const unnamed = await distroAppData(null);
     assert.equal(unnamed.toString("hex"), "93c0c091ccd0", "[nil, nil, [0xD0]]");
-    assert.equal(LXMF.distroFromAppData(unnamed), true);
+    assert.equal(readDeliveryAppData(unnamed).distro, true);
     const named = await distroAppData("Alice");
     assert.equal(named.toString("hex"), "93c405416c696365c091ccd0", "[bin \"Alice\", nil, [0xD0]]");
-    assert.equal(LXMF.distroFromAppData(named), true, "still recognised as a distro");
-    assert.equal(LXMF.displayNameFromAppData(named), "Alice");
+    assert.equal(readDeliveryAppData(named).distro, true, "still recognised as a distro");
+    assert.equal(readDeliveryAppData(named).displayName, "Alice");
 });
 
 test("an lxma:// link does not make a contact a distro", () => {
     assert.doesNotMatch(app, /isDistro = true/, "nothing infers isDistro from the link format");
     const updater = app.slice(app.indexOf("updateFromAnnounce(destHash, announce) {"));
-    assert.match(updater.slice(0, 1500), /LXMF\.distroFromAppData\(announce\.appData\)/,
+    assert.match(updater.slice(0, 1500), /const read = readDeliveryAppData\(announce\.appData, \{ address: fromHex\(destHash\) \}\);[\s\S]*c\.isDistro = read\.distro;/,
         "the announce is the source of truth");
 });
 
 test("the identity transfer uses the custom field pair, never 0x0D", () => {
-    assert.equal(LXMF.FIELD_CUSTOM_TYPE, 0xFB);
-    assert.equal(LXMF.FIELD_CUSTOM_DATA, 0xFC);
-    assert.equal(LXMF.DISTRO_TRANSFER_TYPE, "rfed.distro.transfer");
+    assert.equal(FIELD_CUSTOM_TYPE, 0xFB);
+    assert.equal(FIELD_CUSTOM_DATA, 0xFC);
+    assert.equal(DISTRO_TRANSFER_TYPE, "rfed.distro.transfer");
     assert.doesNotMatch(app, /FIELD_DISTRO_ID|fields\.(get|set)\(0x0D/i);
 
     const key = "ab".repeat(64);
-    const sent = new Map([[LXMF.FIELD_CUSTOM_TYPE, LXMF.DISTRO_TRANSFER_TYPE], [LXMF.FIELD_CUSTOM_DATA, key]]);
-    const received = MsgPack.unpack(MsgPack.pack(sent));
-    assert.equal(LXMF.distroTransferKeyFromFields(received), key);
+    const sent = new Map([[FIELD_CUSTOM_TYPE, DISTRO_TRANSFER_TYPE], [FIELD_CUSTOM_DATA, key]]);
+    const received = decode(encode(sent));
+    assert.equal(distroTransferKeyFromFields(received), key);
 
     // A peer may send msgpack bin rather than str.
     const asBin = new Map([
-        [LXMF.FIELD_CUSTOM_TYPE, Buffer.from(LXMF.DISTRO_TRANSFER_TYPE)],
-        [LXMF.FIELD_CUSTOM_DATA, Buffer.from(key)],
+        [FIELD_CUSTOM_TYPE, Buffer.from(DISTRO_TRANSFER_TYPE)],
+        [FIELD_CUSTOM_DATA, Buffer.from(key)],
     ]);
-    assert.equal(LXMF.distroTransferKeyFromFields(MsgPack.unpack(MsgPack.pack(asBin))), key);
+    assert.equal(distroTransferKeyFromFields(decode(encode(asBin))), key);
 
-    assert.equal(LXMF.distroTransferKeyFromFields(new Map([[0x0D, key]])), null, "0x0D is FIELD_EVENT, not a transfer");
-    assert.equal(LXMF.distroTransferKeyFromFields(new Map([[LXMF.FIELD_CUSTOM_TYPE, "other"], [LXMF.FIELD_CUSTOM_DATA, key]])), null);
-    assert.equal(LXMF.distroTransferKeyFromFields(null), null);
+    assert.equal(distroTransferKeyFromFields(new Map([[0x0D, key]])), null, "0x0D is FIELD_EVENT, not a transfer");
+    assert.equal(distroTransferKeyFromFields(new Map([[FIELD_CUSTOM_TYPE, "other"], [FIELD_CUSTOM_DATA, key]])), null);
+    assert.equal(distroTransferKeyFromFields(null), null);
 });
 
 test("a transfer is read only from a msgpack str or bin, as Android (getString) and iOS (readStringOrBin) read it: a 0xFB or 0xFC of any other type is none; the fields are found by integer value, a BigInt key (uint 64) included", () => {
     const key = "ab".repeat(64);
-    const T = LXMF.FIELD_CUSTOM_TYPE, D = LXMF.FIELD_CUSTOM_DATA, TYPE = LXMF.DISTRO_TRANSFER_TYPE;
+    const T = FIELD_CUSTOM_TYPE, D = FIELD_CUSTOM_DATA, TYPE = DISTRO_TRANSFER_TYPE;
     for (const bad of [5, 0, 1.5, true, false, [key], new Map([[1, key]]), { key }]) {
-        assert.equal(LXMF.distroTransferKeyFromFields(new Map([[T, TYPE], [D, bad]])), null, `0xFC = ${JSON.stringify(bad)}`);
+        assert.equal(distroTransferKeyFromFields(new Map([[T, TYPE], [D, bad]])), null, `0xFC = ${JSON.stringify(bad)}`);
     }
-    assert.equal(LXMF.distroTransferKeyFromFields(new Map([[T, TYPE], [D, null]])), null, "0xFC nil");
+    assert.equal(distroTransferKeyFromFields(new Map([[T, TYPE], [D, null]])), null, "0xFC nil");
     for (const bad of [[TYPE], new Map([[0, TYPE]]), 7]) {
-        assert.equal(LXMF.distroTransferKeyFromFields(new Map([[T, bad], [D, key]])), null, `0xFB = ${String(bad)}`);
+        assert.equal(distroTransferKeyFromFields(new Map([[T, bad], [D, key]])), null, `0xFB = ${String(bad)}`);
     }
-    assert.equal(LXMF.distroTransferKeyFromFields(new Map([[251n, TYPE], [252n, key]])), key, "uint 64 keys, as msgpackr gives them");
-    assert.equal(LXMF.distroTransferKeyFromFields(new Map([[T, Buffer.from(TYPE)], [D, Buffer.from(key)]])), key, "bin");
+    assert.equal(distroTransferKeyFromFields(new Map([[251n, TYPE], [252n, key]])), key, "uint 64 keys, as BigInts");
+    assert.equal(distroTransferKeyFromFields(new Map([[T, Buffer.from(TYPE)], [D, Buffer.from(key)]])), key, "bin");
 });

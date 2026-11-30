@@ -12,10 +12,12 @@
  * on a touch-first device the return key breaks the line (lib/message_text.js).
  *
  * This file pins each link of the chain under Node: the display rule, the
- * Enter rule, the bubble, the composers, the send paths, the codecs, the
- * receive handlers (connect()'s router handler for DMs, _handleGroupMessage
- * and its relay, _handleChannelPacket, _handleDistroBlob, cut out of app.js
- * and run over the real router, codecs and stores), the stylesheet.
+ * Enter rule, the bubble, the composers, the send paths, the codecs (lib/lxmf,
+ * lib/rfed_channel.js), the receive handlers (connect()'s handling of a
+ * lib/lxmf `message` event for DMs: _recordOf, then _takeLxmfMessage;
+ * _handleGroupMessage and its relay; _handleChannelPacket; _handleDistroBlob;
+ * cut out of app.js and run over lib/lxmf's real client, the codecs and the
+ * stores), the stylesheet.
  * message_newlines_page.test.mjs checks the drawn result in Chromium
  * (`npm run test:full`).
  *
@@ -24,26 +26,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { installGroupSelf } from "./test_app_source.mjs";
 import { readFileSync } from "node:fs";
 import { bubbleText, enterSends, TOUCH_FIRST } from "./lib/message_text.js";
 import { clean as cleanDisplayName } from "./lib/display_name.js";
-import { emptyInvalidStrs } from "./lib/rns/msgpack.js";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import { channelLxmPack, channelLxmUnpack } from "./lib/rns/rfed_channel.js";
-import LXMF, { GROUP_FIELDS } from "./lib/rns/lxmf/lxmf.js";
-import LXMRouter from "./lib/rns/lxmf/lxmf_router.js";
-import EventEmitter from "./lib/rns/utils/events.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { concat, fromHex, utf8 } from "./lib/reticulum/bytes.js";
+import { packMessage, readMessage } from "./lib/lxmf/index.js";
+import { messageRecord } from "./lib/retichat_message.js";
+import { channelLxmPack, channelLxmUnpack } from "./lib/rfed_channel.js";
 import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { sentTimeMs } from "./lib/day_markers.js";
-import { linkPair, settle } from "./test_link_pair.mjs";
-import { app, build, compile, constValue, fn, install, memoryStorage, messageHandler, methodBody } from "./test_app_source.mjs";
+import { Medium, addClient } from "./lxmf-tests/helpers.js";
+import {
+    app, appImports, build, compile, constValue, fn, install, installGroupSelf, installMethods, memoryStorage, messageHandler, methodBody,
+    RECORD_METHODS, recordEnv,
+} from "./test_app_source.mjs";
+import { GROUP_FIELDS, Identity, lxm, lxmfHash, recordOf } from "./test_group_net.mjs";
+
+/** Every name app.js imports, as the page binds it: the ground of the
+ *  environments below that compile code using many of them. */
+const IMPORTS = await appImports();
 
 const MULTI = "line one\nline two\r\nline three";
 
@@ -222,36 +226,32 @@ test("the composer's text goes to the DM, group and channel send paths with its 
 // ── the codecs: what is sent is what is received ────────────────────────────
 
 const TEXT = "first\nsecond\r\n\nfourth\twith tab\n";
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery");
 
-test("LXMF (DM, group envelope): the content's line breaks survive pack and unpack byte for byte", () => {
-    const alice = Identity.create(), bob = Identity.create();
-    const m = new LXMessage();
-    m.sourceHash = lxmfHash(alice);
-    m.destinationHash = lxmfHash(bob);
-    m.title = "";
-    m.content = TEXT;
-    m.fields = new Map();
-    const bytes = m.pack(alice, false);
-    const back = LXMessage.fromBytes(bytes.subarray(16), bytes.subarray(0, 16), () => alice);
-    assert.equal(back.content, TEXT);
+test("LXMF (DM, group envelope): the content's line breaks survive pack and unpack byte for byte", async () => {
+    const alice = await Identity.create(), bob = await Identity.create();
+    // lib/lxmf packMessage, then readMessage and validityOf under alice's
+    // key, as the app records what it receives (lib/retichat_message.js).
+    const back = await recordOf(await lxm(alice, bob, TEXT), alice);
+    assert.equal(back.content.toString(), TEXT);
     assert.equal(back.signatureValidated, true);
 });
 
-test("the distro path (LXMessage.decodePayload) and the msgpack UTF-8 guard keep a multi-line text as it came", () => {
-    const payload = MsgPack.pack([1700000000, Buffer.alloc(0), Buffer.from(TEXT, "utf8"), new Map()]);
-    assert.equal(emptyInvalidStrs(payload), payload, "valid text: the same bytes, untouched");
-    const asStr = MsgPack.pack([1700000000, "", "ünï\ncödé\r\n", new Map()]);
-    assert.equal(emptyInvalidStrs(asStr), asStr, "a str with line breaks and non-ASCII is valid UTF-8 and kept");
-    const decoded = LXMessage.decodePayload(payload);
-    assert.equal(Buffer.from(decoded.content).toString(), TEXT, "as app.js _handleDistroBlob decodes it");
-    assert.equal(Buffer.from(LXMessage.decodePayload(asStr).content).toString(), "ünï\ncödé\r\n");
+test("the distro path (lib/lxmf readMessage) and the msgpack UTF-8 guard keep a multi-line text as it came", async () => {
+    // The guard is lib/reticulum's decoder (an invalid str reads as ''):
+    // valid text reads back as it came.
+    const payload = msgpack.encode([1700000000, new Uint8Array(0), utf8(TEXT), new Map()]);
+    assert.equal(Buffer.from(msgpack.decode(payload)[2]).toString(), TEXT, "valid text: read as it came, untouched");
+    const asStr = msgpack.encode([1700000000, "", "ünï\ncödé\r\n", new Map()]);
+    assert.equal(msgpack.decode(asStr)[2], "ünï\ncödé\r\n", "a str with line breaks and non-ASCII is valid UTF-8 and kept");
+    // A packing with that payload (destination | source | signature | payload).
+    const message = await readMessage(concat(new Uint8Array(96), payload));
+    assert.equal(messageRecord({ message }).content.toString(), TEXT, "as app.js _handleDistroBlob reads it (readMessage, then the record)");
 });
 
-test("a channel post's line breaks survive channelLxmPack and channelLxmUnpack", () => {
-    const sender = Identity.create();
-    const { wire } = channelLxmPack("newlines", sender, TEXT);
-    const post = channelLxmUnpack("newlines", wire);
+test("a channel post's line breaks survive channelLxmPack and channelLxmUnpack", async () => {
+    const sender = await Identity.create();
+    const { wire } = await channelLxmPack("newlines", sender, TEXT);
+    const post = await channelLxmUnpack("newlines", wire);
     assert.ok(post, "unpacked");
     assert.equal(post.content, TEXT);
 });
@@ -267,40 +267,28 @@ test("display-name cleaning still makes a name one line, and is never given mess
 // ── the receive handlers: what arrives is what is stored, and drawn ─────────
 //
 // The handlers run as shipped (cut out of app.js), fed the bytes a sender
-// packs, over the real router, codecs and stores. RX is what an Android or
-// another LXMF client sends untrimmed: an indented first line, a CR LF, a
-// blank line, a tab and a trailing line break. It is stored byte for byte
-// (also once the store is read back from storage, as after a reload), and
-// the bubble draws it through bubbleText.
+// packs, over lib/lxmf's real client, the codecs and the stores. RX is what
+// an Android or another LXMF client sends untrimmed: an indented first line,
+// a CR LF, a blank line, a tab and a trailing line break. It is stored byte
+// for byte (also once the store is read back from storage, as after a
+// reload), and the bubble draws it through bubbleText.
 
 const RX = "  indented first\nsecond\r\n\n    fourth\twith tab\n";
 const RX_SHOWN = "  indented first\nsecond\n\n    fourth\twith tab";
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
-const hex = (identity) => lxmfHash(identity).toString("hex");
+const hex = (identity) => lxmfHash(identity);
 
 /** A signed LXMF message `from` sends to `toHash`, in its full packing
- *  (destination | source | signature | payload). */
-function packedFrom(from, toHash, content, fields = new Map()) {
-    const m = new LXMessage();
-    m.timestamp = Date.now() / 1000;
-    m.sourceHash = lxmfHash(from);
-    m.destinationHash = Buffer.from(toHash, "hex");
-    m.title = "";
-    m.content = content;
-    m.fields = fields;
-    return m.pack(from, false);
-}
+ *  (destination | source | signature | payload; lib/lxmf packMessage). */
+const packedFrom = (from, toHash, content, fields = new Map()) => lxm(from, toHash, content, fields);
 
 /** The page's stores over memory, and `reread(name)`: the same store built
  *  afresh over the same storage, as a reload builds it. */
 function stores() {
     const storage = memoryStorage();
     const ContactStore = build("ContactStore", {
-        sGet: storage.sGet, sSet: storage.sSet, LXMF, Date,
-        migrateContact: DN.migrateContact, contactName: DN.contactName, shortHash: DN.shortHash,
-        cleanDisplayName: DN.clean, acceptMessageNameAt: DN.acceptMessageNameAt,
-        PeerRatchets: { rowAdded() {} },
+        ...IMPORTS, sGet: storage.sGet, sSet: storage.sSet, Date, PeerRatchets: { rowAdded() {} },
     });
     ContactStore.init();
     const make = (name) => build(name, { sGet: storage.sGet, sSet: storage.sSet, Harness, Date });
@@ -320,12 +308,18 @@ function assertKept(s, storeName, key, what) {
     assert.equal(byClass(row, "msg-text")[0].textContent, RX_SHOWN, `${what}: the bubble shows every line`);
 }
 
-/** A recipient as connect() builds it: the router on its lxmf.delivery
- *  destination, the shipped message handler behind it, and the shipped
- *  _handleGroupMessage and _performGroupRelay behind that. */
-function recipient({ groups = new Map(), relayed = [] } = {}) {
-    const me = Identity.create();
+/** A recipient as connect() builds it: lib/lxmf's client on its own
+ *  endpoint of a medium in memory (lxmf-tests/helpers.js), each message it
+ *  hands over taken as connect() takes it, one after another (the shipped
+ *  _recordOf, then _takeLxmfMessage: test_app_source's messageHandler), and
+ *  the shipped _handleGroupMessage and _performGroupRelay behind that.
+ *  `taken` holds the records, in order; `settle()` waits for lib/lxmf, the
+ *  medium and the handler. */
+async function recipient({ groups = new Map(), relayed = [] } = {}) {
+    const me = await Identity.create();
     const s = stores();
+    const medium = new Medium();
+    const side = await addClient(medium, "this device", { identity: me });
     const self = {
         _onMsg: [], _pendingTickets: new Map(), ownHash: hex(me), _handleDistroIdentityTransfer() {},
         _fanoutGroupEnvelope: async (targets, content, fields) => { relayed.push({ targets, content, fields }); return { fulfilled: targets.length, total: targets.length, methods: [] }; },
@@ -336,96 +330,122 @@ function recipient({ groups = new Map(), relayed = [] } = {}) {
     installGroupSelf(self, { GroupStore, own: hex(me), me });
     install(self, {
         GroupStore,
-        GroupMsgStore: s.GroupMsgStore, ContactStore: s.ContactStore, console: quiet, Date, Buffer, LXMF, sentTimeMs,
+        GroupMsgStore: s.GroupMsgStore, ContactStore: s.ContactStore, console: quiet, Date, Buffer, sentTimeMs,
         ownLxmfDestinationHash: () => hex(me),
         // The group rule is not what this tests (privacy_filter.test.mjs pins it).
         PrivacyFilter: { groupAccepts: () => true, groupMember: (group, src) => src },
     }, ["_handleGroupMessage(lxmfMsg, srcHash, content, groupInfo, arrival = null)",
         "async _performGroupRelay(group, content, originalSender, alreadySeen, requester, carried = null)"]);
-    const destination = new EventEmitter();
-    destination.hash = lxmfHash(me);
-    const router = new LXMRouter({ registerDestination: () => destination }, me);
-    router.on("message", messageHandler({
-        Buffer, LxmfSeen: { check: () => false }, Harness, console: quiet,
-        RnsClient: { ownHash: hex(me) }, LXMF, LXMessage, ContactStore: s.ContactStore, MsgStore: s.MsgStore,
-        decodeDisplayName: DN.decodePayload, sentTimeMs,
-    })(self));
+    const handle = messageHandler({
+        Harness, console: quiet, RnsClient: { ownHash: hex(me) }, ContactStore: s.ContactStore, MsgStore: s.MsgStore,
+    })(self);
+    const taken = [];
+    const errors = [];
+    let chain = Promise.resolve();
+    side.client.on("message", (event) => {
+        chain = chain.then(() => handle(event)).then((record) => { taken.push(record); }, (e) => { errors.push(e); });
+    });
+    async function settle() {
+        for (let i = 0; i < 1000; i++) {
+            const before = chain;
+            await new Promise((resolve) => setImmediate(resolve));
+            await medium.settle();
+            await chain;
+            if (before === chain) {
+                if (errors.length) throw errors.shift();
+                return;
+            }
+        }
+        throw new Error("the recipient did not settle");
+    }
     return {
-        ...s, me, myHash: hex(me), router, destination,
-        /** An opportunistic packet's plaintext, as the destination hands it on. */
-        packet(packed) { destination.emit("packet", { data: packed.subarray(16), packet: { prove() {} } }); },
+        ...s, me, myHash: hex(me), medium, client: side.client, taken, settle,
+        /** An opportunistic packet's plaintext, handed to lib/lxmf's
+         *  lxmf.delivery destination as the endpoint hands it on. */
+        async packet(packed) {
+            side.client.delivery.emit("packet", { plaintext: Uint8Array.from(packed.subarray(16)), hops: 1, prove: async () => {} });
+            await settle();
+        },
     };
 }
 
 test("a DM's line breaks, indentation and CR LF are stored as they came, opportunistic or over a link, and drawn line by line", async () => {
-    const r = recipient();
-    const bob = Identity.create();
-    r.packet(packedFrom(bob, r.myHash, RX));
-    await settle();
+    const r = await recipient();
+    const bob = await Identity.create();
+    await r.packet(await packedFrom(bob, r.myHash, RX));
+    assert.deepEqual(r.taken.map((m) => m.method), ["opportunistic"], "(fixture) it came as an opportunistic packet");
     assertKept(r, "MsgStore", hex(bob), "opportunistic");
 
-    const r2 = recipient();
-    const pair = linkPair();
-    pair.b.accept = () => {};
-    r2.destination.emit("link_request", pair.b);
-    await settle();
-    pair.a.send(packedFrom(bob, r2.myHash, RX));
-    await settle(6);
+    // Over a link: bob's own lib/lxmf client, on the same medium, opens the
+    // delivery link to this device and sends the message on it, one link packet.
+    const r2 = await recipient();
+    const sender = await addClient(r2.medium, "bob", { identity: bob });
+    await sender.endpoint.remember({ publicKey: r2.me.publicKey, name: "lxmf.delivery" });
+    const message = await packMessage({
+        source: bob, destinationHash: fromHex(r2.myHash), sourceHash: fromHex(hex(bob)), timestamp: Date.now() / 1000, content: RX,
+    });
+    sender.client.send(message, { method: "direct" });
+    await r2.medium.advance(1);
+    await r2.settle();
+    assert.deepEqual(r2.taken.map((m) => m.method), ["direct"], "(fixture) it came on the link");
     assertKept(r2, "MsgStore", hex(bob), "a link packet");
 });
 
 test("a group message's line breaks are stored as they came and drawn line by line; a relay request hands them on unchanged", async () => {
-    const bob = Identity.create(), carol = Identity.create();
+    const bob = await Identity.create(), carol = await Identity.create();
     const G = "9".repeat(32);
     const relayed = [];
     const groups = new Map([[G, { groupId: G, groupName: "G", groupStatus: "active", lastActivity: 0,
         members: new Map([[hex(bob), "accepted"], [hex(carol), "accepted"]]) }]]);
-    const r = recipient({ groups, relayed });
-    r.packet(packedFrom(bob, r.myHash, RX, new Map([[GROUP_FIELDS.GROUP_ID, G]])));
-    await settle();
+    const r = await recipient({ groups, relayed });
+    await r.packet(await packedFrom(bob, r.myHash, RX, new Map([[GROUP_FIELDS.GROUP_ID, G]])));
     assertKept(r, "GroupMsgStore", G, "a group message");
 
-    r.packet(packedFrom(bob, r.myHash, RX, new Map([[GROUP_FIELDS.GROUP_ID, G], [GROUP_FIELDS.GROUP_ACTION, "relay_req"]])));
-    await settle();
+    await r.packet(await packedFrom(bob, r.myHash, RX, new Map([[GROUP_FIELDS.GROUP_ID, G], [GROUP_FIELDS.GROUP_ACTION, "relay_req"]])));
     assert.deepEqual(relayed.map(({ targets, content }) => ({ targets, content })), [{ targets: [hex(carol)], content: RX }],
         "relayed to the member the requester could not reach, byte for byte");
     assert.equal(r.GroupMsgStore.get(G).length, 1, "a relay request is not itself a message here");
 });
 
-test("a channel post's line breaks are stored as they came and drawn line by line", () => {
-    const me = Identity.create(), carol = Identity.create();
+test("a channel post's line breaks are stored as they came and drawn line by line", async () => {
+    const me = await Identity.create(), carol = await Identity.create();
     const s = stores();
     const CHANNEL = "public.newlines";
     const names = { get: s.storage.sGet, set: s.storage.sSet };
-    const handlePost = compile("_handleChannelPacket(packetData)", {
-        Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore: s.ContactStore,
+    const handlePost = compile("async _handleChannelPacket(packetData)", {
+        ...IMPORTS, Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore: s.ContactStore,
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch() {} },
-        ChannelMsgStore: s.ChannelMsgStore, ownLxmfDestinationHash: () => hex(me), sentTimeMs,
+        ChannelMsgStore: s.ChannelMsgStore, ownLxmfDestinationHash: () => hex(me), sentTimeMs, OwnNames: { channel: null },
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
     })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null });
-    assert.equal(handlePost(channelLxmPack(CHANNEL, carol, RX, DN.ABSENT).wire), true);
+    assert.equal(await handlePost((await channelLxmPack(CHANNEL, carol, RX, DN.ABSENT)).wire), true);
     assertKept(s, "ChannelMsgStore", CHANNEL, "a channel post");
 });
 
-test("a message for this device's distro, and a sibling device's sent-copy, keep their line breaks", () => {
-    const device = Identity.create(), distro = Identity.create(), dave = Identity.create();
+test("a message for this device's distro, and a sibling device's sent-copy, keep their line breaks", async () => {
+    const device = await Identity.create(), distro = await Identity.create(), dave = await Identity.create();
     const s = stores();
     const D = hex(distro);
-    const handleBlob = compile("_handleDistroBlob(distroHash, blob)", {
+    // The distro path as shipped: _handleDistroBlob, _handleDistroBlobNow,
+    // and the record it keeps of what it reads (RECORD_METHODS: _recordOfRead,
+    // under the keys an endpoint would hold; none here).
+    const self = { ownHash: hex(device), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {}, _distroBlobs: Promise.resolve() };
+    installMethods(self, {
+        ...IMPORTS, ...recordEnv(),
         DistroManager: { identity: distro, lxmfDeliveryHash: D },
-        MsgPack, Buffer, DistroSeen: build("DistroSeen", { sGet: s.storage.sGet, sSet: s.storage.sSet }), Harness,
-        ContactStore: s.ContactStore, MsgStore: s.MsgStore, LXMF, Cryptography, LXMessage,
-        decodeDisplayName: DN.decodePayload, ownLxmfDestinationHash: () => hex(device), console: quiet,
+        Buffer, DistroSeen: build("DistroSeen", { sGet: s.storage.sGet, sSet: s.storage.sSet }), Harness,
+        ContactStore: s.ContactStore, MsgStore: s.MsgStore, ownLxmfDestinationHash: () => hex(device), console: quiet,
         DISTRO_ATTACHMENT_PLACEHOLDER: constValue("DISTRO_ATTACHMENT_PLACEHOLDER"), sentTimeMs,
-    })({ ownHash: hex(device), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {} });
-    const blob = (packed) => Buffer.concat([Buffer.from(D, "hex"), distro.encrypt(packed.subarray(16))]);
+    }, [...RECORD_METHODS, "_handleDistroBlob(distroHash, blob)", "async _handleDistroBlobNow(distroHash, blob)"]);
+    const handleBlob = (distroHash, blob) => self._handleDistroBlob(distroHash, blob);
+    const blob = async (packed) => Buffer.concat([Buffer.from(D, "hex"), await distro.encrypt(Uint8Array.from(packed.subarray(16)))]);
 
-    assert.equal(handleBlob(null, blob(packedFrom(dave, D, RX))), true);
+    assert.equal(await handleBlob(null, await blob(await packedFrom(dave, D, RX))), true);
     assertKept(s, "MsgStore", hex(dave), "a distro message");
 
     const R = "0123456789abcdef0123456789abcdef";
     const sentCopy = new Map([[0xFB, "rfed.distro.sent"], [0xFC, R], [0xFD, "fedcba9876543210fedcba9876543210"]]);
-    assert.equal(handleBlob(null, blob(packedFrom(distro, D, RX, sentCopy))), true);
+    assert.equal(await handleBlob(null, await blob(await packedFrom(distro, D, RX, sentCopy))), true);
     assert.equal(s.MsgStore.get(R)[0].dir, "out");
     assertKept(s, "MsgStore", R, "a sibling's sent-copy");
 });

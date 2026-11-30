@@ -98,28 +98,38 @@ Node A                               Node B
 
 ```
 ├── index.html              Entry point (import map + mount)
-├── app.js                  Main application (UI + RNS client)
+├── app.js                  Main application (UI + the network client)
 ├── config.json             Node URL + preferences
 ├── style.css               Theme system + responsive layout
 ├── retichat-icon.png       App icon (favicon + PWA)
 └── lib/
-    ├── rns/                RNS protocol library (ES modules)
-    │   └── reticulum.js    Identity, Destination, LXMF, interfaces
-    └── shims/              Browser polyfills
-        ├── crypto.js       Web Crypto API shim
-        ├── net.js          Network stubs
-        └── ws.js           WebSocket stubs
+    ├── reticulum/          Reticulum for the browser: identities, links,
+    │                       requests, Resources, msgpack (a copy of
+    │                       Reticulum-post's js/reticulum; see SOURCE.txt)
+    ├── post/               The PostInterface to a Reticulum-post PHP node
+    │                       (a copy of Reticulum-post's js/post)
+    ├── lxmf/               The web client's LXMF client
+    └── *.js                The app's own modules (Groups, Distros, Channels,
+                            display names, attachments, ...)
 ```
 
 ## Dependencies
 
-All external dependencies are loaded from CDN via import map in `index.html`:
-- `@noble/curves` — elliptic curve cryptography
-- `@noble/hashes` — SHA-256, SHA-512
-- `msgpackr` — MessagePack encoding
-- `buffer` — Node.js Buffer polyfill
+One outside module, loaded from a CDN (esm.sh) through the import map in
+`index.html`:
+- `buffer` 6.0.3 (MIT), Node.js's Buffer for the browser, with its own
+  dependencies `base64-js` (MIT) and `ieee754` (BSD-3-Clause).
 
-No `package.json`. No `node_modules`. No build step.
+The network code uses only the browser's own WebCrypto. `package.json` exists
+only for the test suite (`npm test`); there is no build step and no
+`node_modules` in what is served.
+
+`lib/reticulum/` and `lib/post/` were written with AI assistance from a written
+description of Reticulum's behaviour (Reticulum-post's
+`js/RETICULUM_BEHAVIOUR.md`), and `lib/lxmf/` from one of LXMF's
+(`LXMF_BEHAVIOUR.md`); `lxmf-tests/PROVENANCE.md` and Reticulum-post's
+`js/PROVENANCE.md` record what was read. The tests drive stock RNS and LXMF
+(Python) as black boxes; nothing of them is in the web client.
 
 ## Related Projects
 
@@ -130,6 +140,5 @@ No `package.json`. No `node_modules`. No build step.
 
 ## License
 
-MIT, except `lib/rns/`, which is a JavaScript port of Mark Qvist's Reticulum and LXMF and is distributed under the Reticulum License, including its conditions: the software may not be used in systems that can purposefully harm people, or to build AI, machine-learning or language-model training datasets. See [lib/rns/LICENSE](lib/rns/LICENSE).
-
-We follow the license as written. When Mark Qvist introduced the AI condition, he explained that it does not restrict which tools a developer uses ([his reply of 17 April 2025](https://github.com/markqvist/Reticulum/discussions/790#discussioncomment-12871253)).
+MIT (`LICENSE`). `lib/reticulum/` and `lib/post/` are MIT under Reticulum-post's
+notice (Copyright (c) 2026 James LaFarge).

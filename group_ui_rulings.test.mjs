@@ -25,6 +25,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
 import { compile, install, fn, methodBody } from "./test_app_source.mjs";
 import { groupClient, lxmfHash, quiet, Identity } from "./test_group_net.mjs";
 
@@ -78,11 +79,11 @@ const offered = (root) => buttons(root).map((b) => [b.textContent, b.disabled ==
 
 /** The user's device holding distro D, in group `id` created by C, listing
  *  M and D (its own address D): pending, or joined when `joined`. */
-function dGroup({ joined = false } = {}) {
-    const Did = Identity.create(), D = lxmfHash(Did);
-    const Cid = Identity.create(), Mid = Identity.create();
+async function dGroup({ joined = false } = {}) {
+    const Did = await Identity.create(), D = lxmfHash(Did);
+    const Cid = await Identity.create(), Mid = await Identity.create();
     const C = lxmfHash(Cid), M = lxmfHash(Mid);
-    const u = groupClient({ distro: Did });
+    const u = await groupClient({ distro: Did });
     u.know(Cid).know(Mid);                               // every member's key here: an accept can go
     const id = "5e".repeat(16);
     u.GroupStore.addPending(id, "G", C, [C, M, D], D);
@@ -133,16 +134,16 @@ function appOf(u, chat) {
     return Object.assign(self, { notices, composer });
 }
 
-/** The start not finished: connect() has not built the client (its router),
- *  so the exchange has not registered either. */
+/** The start not finished: connect() has not built the client (lib/lxmf's,
+ *  RnsClient._lxmf), so the exchange has not registered either. */
 function starting(u) {
-    u.router ??= u.self._lxmfRouter;
-    u.self._lxmfRouter = null;
+    u.built ??= u.self._lxmf;
+    u.self._lxmf = null;
     u.self._initialized = false;
 }
 /** The start finished: the client built (the exchange may still be down). */
 function started(u) {
-    u.self._lxmfRouter = u.router ?? u.self._lxmfRouter;
+    u.self._lxmf = u.built ?? u.self._lxmf;
 }
 
 const FORMER = (D) => `This group uses your distro address ${D.slice(0, 8)}…, which is no longer on this device. ` +
@@ -150,9 +151,9 @@ const FORMER = (D) => `This group uses your distro address ${D.slice(0, 8)}…, 
 
 // ── the former-distro text, word for word ──────────────────────────────────
 
-test("a D-group whose distro is no longer here says exactly James's words, the address its first 8 hex and \"…\", straight apostrophes, with \"Delete from this device\" in the chat and in the group info", () => {
+test("a D-group whose distro is no longer here says exactly James's words, the address its first 8 hex and \"…\", straight apostrophes, with \"Delete from this device\" in the chat and in the group info", async () => {
     for (const joined of [false, true]) {
-        const { u, D, id } = dGroup({ joined });
+        const { u, D, id } = await dGroup({ joined });
         u.DistroManager.set(null);
         const text = u.self.groupFormerDistroText(u.GroupStore.get(id));
         assert.equal(text, FORMER(D));
@@ -166,16 +167,16 @@ test("a D-group whose distro is no longer here says exactly James's words, the a
         assert.ok(info.textContent.includes(FORMER(D)), "the group info shows it");
         assert.deepEqual(offered(info).filter(([t]) => t !== "✕"), [["Delete from this device", false]], "and only that act");
         // A replacing distro is no different.
-        u.DistroManager.set(Identity.create());
+        u.DistroManager.set(await Identity.create());
         assert.equal(u.self.groupFormerDistroText(u.GroupStore.get(id)), FORMER(D));
     }
 });
 
 // ── refusals say nothing ───────────────────────────────────────────────────
 
-test("an accept, decline or leave refused for a distro no longer here says nothing (no alert, no question), changes nothing, and draws the group again", () => {
+test("an accept, decline or leave refused for a distro no longer here says nothing (no alert, no question), changes nothing, and draws the group again", async () => {
     for (const joined of [false, true]) {
-        const { u, id } = dGroup({ joined });
+        const { u, id } = await dGroup({ joined });
         u.DistroManager.set(null);
         const before = u.page.renders ?? 0;
         if (!joined) {
@@ -192,7 +193,7 @@ test("an accept, decline or leave refused for a distro no longer here says nothi
 });
 
 test("a post refused after Send (the group's distro is no longer here) says nothing and leaves the draft in the composer; with the distro here the draft is sent and cleared", async () => {
-    const { u, Did, id } = dGroup({ joined: true });
+    const { u, Did, id } = await dGroup({ joined: true });
     const page = appOf(u, id);
     u.DistroManager.set(null);
     const ta = page.type("  the draft  ");
@@ -208,10 +209,10 @@ test("a post refused after Send (the group's distro is no longer here) says noth
 
 // ── the start-up: greyed, no text ──────────────────────────────────────────
 
-test("until the start finishes, Accept, Decline, Leave and Create are greyed with no text, in the chat, the group info and the group form; once it finishes they are offered in place; \"Delete from this device\" is offered throughout", () => {
-    const pending = dGroup();
-    const joined = dGroup({ joined: true });
-    const former = dGroup({ joined: true });
+test("until the start finishes, Accept, Decline, Leave and Create are greyed with no text, in the chat, the group info and the group form; once it finishes they are offered in place; \"Delete from this device\" is offered throughout", async () => {
+    const pending = await dGroup();
+    const joined = await dGroup({ joined: true });
+    const former = await dGroup({ joined: true });
     former.u.DistroManager.set(null);
     for (const g of [pending, joined, former]) starting(g.u);
 
@@ -277,14 +278,14 @@ test("until the start finishes, Accept, Decline, Leave and Create are greyed wit
     }
 });
 
-test("until the start finishes the acts themselves do nothing and say nothing: accept, decline, leave, and create (the button or Enter in the name)", () => {
-    const pending = dGroup();
+test("until the start finishes the acts themselves do nothing and say nothing: accept, decline, leave, and create (the button or Enter in the name)", async () => {
+    const pending = await dGroup();
     starting(pending.u);
     pending.u.page._acceptGroupInvite(pending.id);
     pending.u.page._declineGroupInvite(pending.id);
     assert.equal(pending.u.GroupStore.get(pending.id).groupStatus, "pending");
 
-    const joined = dGroup({ joined: true });
+    const joined = await dGroup({ joined: true });
     starting(joined.u);
     joined.u.page._leaveGroup(joined.id);
     assert.equal(joined.u.GroupStore.isClosed(joined.id), false);
@@ -292,8 +293,8 @@ test("until the start finishes the acts themselves do nothing and say nothing: a
     for (const g of [pending, joined]) assert.deepEqual([g.u.alerts, g.u.confirms, g.u.sent.length], [[], [], 0], "no text, nothing sent");
 
     const c = appOf(joined.u, null);
-    const contact = Identity.create();
-    joined.u.ContactStore.add(lxmfHash(contact), false, contact.getPublicKey().toString("hex"));
+    const contact = await Identity.create();
+    joined.u.ContactStore.add(lxmfHash(contact), false, Buffer.from(contact.publicKey).toString("hex"));
     const groupsBefore = joined.u.GroupStore.getAll().length;
     const { top, scroll, footer } = c.form();
     const box = scroll.find((e) => e.className === "group-member-check");
@@ -308,7 +309,7 @@ test("until the start finishes the acts themselves do nothing and say nothing: a
 });
 
 test("\"Delete from this device\" works before the start finishes: it needs no client, asks its question, and removes the group here only, recorded closed as a delete, sending nothing and owing nothing", async () => {
-    const former = dGroup({ joined: true });
+    const former = await dGroup({ joined: true });
     former.u.GroupMsgStore.addSystem(former.id, "x");
     former.u.DistroManager.set(null);
     starting(former.u);
@@ -321,33 +322,33 @@ test("\"Delete from this device\" works before the start finishes: it needs no c
     assert.deepEqual([former.u.alerts, former.u.sent.length, former.u.propagated.length, former.u.owed], [[], 0, 0, []], "no text, nothing sent, nothing owed");
 });
 
-test("the start finishing is the client being built, not the exchange answering: connect() tells the page once it has built the client, and with the exchange down the acts are offered and work, as before", () => {
+test("the start finishing is the client being built, not the exchange answering: connect() tells the page once it has built the client, and with the exchange down the acts are offered and work, as before", async () => {
     const connect = methodBody("async connect()");
-    const built = connect.indexOf("this._lxmfRouter = new LXMRouter(");
+    const built = connect.indexOf("this._lxmf = lxmf;");
     const hooked = connect.indexOf("this._hookPageLifecycle();", built);
     const told = connect.indexOf("this._onStatus.forEach(fn => fn(this._status));", hooked);
     const last = connect.indexOf("console.log(`[rns] Connecting via", told);
     assert.ok(built > 0 && hooked > built && told > hooked && last > told, "told after the client is built, its last act before the closing line");
-    assert.doesNotMatch(connect.slice(connect.indexOf("this._lxmfRouter = new LXMRouter(")), /\bawait\b/, "nothing awaited after the router");
+    assert.doesNotMatch(connect.slice(connect.indexOf("this._lxmf = lxmf;")), /\bawait\b/, "nothing awaited after the client is built");
     assert.match(methodBody("_wire()"), /RnsClient\.onStatus\(\(\) => \{[^}]*this\._syncGroupActions\(\);/);
-    assert.match(methodBody("_groupActionsReady()"), /^\s*return RnsClient\._lxmfRouter != null;\s*$/);
+    assert.match(methodBody("_groupActionsReady()"), /^\s*return RnsClient\._lxmf != null;\s*$/);
 
     // Built, the exchange down (never registered): offered, and the accept works.
-    const { u, id } = dGroup();
+    const { u, id } = await dGroup();
     u.self._initialized = false;
     const page = appOf(u, id);
     assert.deepEqual(offered(page.chat()).filter(([t]) => t === "Accept" || t === "Decline"), [["Accept", false], ["Decline", false]]);
-    u.page._acceptGroupInvite(id);
+    await u.page._acceptGroupInvite(id);
     assert.equal(u.GroupStore.get(id).groupStatus, "active");
 });
 
 // ── the distro changing draws an open group chat again, its draft kept ─────
 
-test("the distro changing draws the open group chat again (and the group info when open); a draft whose composer gives way to the former-distro text comes back with the composer", () => {
+test("the distro changing draws the open group chat again (and the group info when open); a draft whose composer gives way to the former-distro text comes back with the composer", async () => {
     const wire = methodBody("_wire()");
     assert.match(wire, /DistroManager\.onChange\(\(\) => \{[\s\S]*?GroupStore\.isGroupChat\(this\.state\.activeHash\)[\s\S]*?this\._rebuildDetail\(\);[\s\S]*?\}\);/);
 
-    const { u, Did, id } = dGroup({ joined: true });
+    const { u, Did, id } = await dGroup({ joined: true });
     const page = appOf(u, id);
     page.type("half typed");
     page._saveComposerFocus();
@@ -364,7 +365,7 @@ test("the distro changing draws the open group chat again (and the group info wh
 });
 
 test("a post written before the start finishes waits like a DM's (queued, the draft sent and cleared); when the start finishes and the group's distro is gone it is shown failed, as a DM that cannot go, and nothing is sent", async () => {
-    const { u, id } = dGroup({ joined: true });
+    const { u, id } = await dGroup({ joined: true });
     starting(u);
     const page = appOf(u, id);
     const ta = page.type("early");

@@ -16,10 +16,12 @@
  *     when D is imported again and the link comes up; a §17.11 sent-copy
  *     owed then is not dropped, and goes to D, the same bytes (James,
  *     2026-10-03).
- * rfed is played at the page's own seams: rfed.link and the propagation
- * link are stand-ins that keep what the page sends, and rfed's fan-out goes
- * through _handleChannelPacket and _handleDistroBlob, the handlers every
- * route of it ends in. distro_channels.test.mjs runs the same code under Node.
+ * rfed is played at the page's own seams: rfed.link is a stand-in for
+ * lib/reticulum's Link as the page uses it (request() gives a pending
+ * request with its `response` and its "delivered" event) that keeps what
+ * the page sends, and rfed's fan-out goes through _handleChannelPacket and
+ * _handleDistroBlob, the handlers every route of it ends in.
+ * distro_channels.test.mjs runs the same code under Node.
  *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
@@ -35,11 +37,12 @@ import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Buffer } from "node:buffer";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import { channelIdentity, channelLxmPack, channelLxmUnpack } from "./lib/rns/rfed_channel.js";
-import MsgPack from "./lib/rns/msgpack.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { decode } from "./lib/reticulum/msgpack.js";
+import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressHexOf } from "./lib/hashes.js";
+import { packMessage } from "./lib/lxmf/index.js";
+import { channelHash, channelLxmPack, channelLxmUnpack } from "./lib/rfed_channel.js";
 import { SYNC_MARK } from "./lib/rfed.js";
 import { ABSENT } from "./lib/display_name.js";
 import { channelSyncFields, readChannelSync } from "./lib/channel_sync.js";
@@ -119,32 +122,29 @@ function within(promise, what) {
     return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
 }
 
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
+const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const OPEN = "public.open-here";
 const OTHER = "public.also-here";
 const ELSEWHERE = "public.joined-elsewhere";
 const SIBLING = "5b".repeat(16);   // another device of the distro
 
 /** A membership message from the sibling, as RFed fans it out: D | D-encrypted. */
-function siblingC(distro, op, name, atMs) {
-    const msg = new LXMessage();
-    msg.sourceHash = Buffer.from(lxmfHash(distro), "hex");
-    msg.destinationHash = Buffer.from(lxmfHash(distro), "hex");
-    msg.title = "";
-    msg.content = "";
-    msg.fields = channelSyncFields(op, name, atMs, SIBLING);
-    msg.timestamp = atMs / 1000;
-    const packed = msg.pack(distro, false);
-    return Buffer.concat([packed.subarray(0, 16), distro.encrypt(packed.subarray(16))]).toString("hex");
+async function siblingC(distro, op, name, atMs) {
+    const D = fromHex(lxmfHash(distro));
+    const { packed } = await packMessage({ source: distro, destinationHash: D, sourceHash: D, timestamp: atMs / 1000,
+        content: "", fields: channelSyncFields(op, name, atMs, SIBLING) });
+    return toHex(concat(packed.subarray(0, 16), await distro.encrypt(packed.subarray(16))));
 }
 
 /** The message a /distro/sync the page sent carries (RFed.md §5.5): its data is one bin, the mark,
  *  the sealed message (D, then the rest encrypted to D) and a stamp of 32 bytes; opened with the
  *  Distro's key, as LXMF packed it. */
-function syncedMessage(distro, packedHex) {
-    const data = Buffer.from(MsgPack.unpack(Buffer.from(packedHex, "hex")));
+async function syncedMessage(distro, packedHex) {
+    const data = Buffer.from(decode(fromHex(packedHex)));
     const sealed = data.subarray(SYNC_MARK.length, data.length - 32);
-    return Buffer.concat([sealed.subarray(0, 16), distro.decrypt(sealed.subarray(16))]);
+    const opened = await distro.decrypt(sealed.subarray(16));
+    assert.ok(opened, "it opens with the Distro's key");
+    return Buffer.concat([sealed.subarray(0, 16), opened.plaintext]);
 }
 
 chromiumTest("the real page: a sibling's post is the user's own bubble; a sibling's join and leave change the list and close the open chat; Leave and a post go out as the distro; the membership message owed to a forgotten distro is dropped, and its sent-copy still goes to it", async (t) => {
@@ -152,9 +152,10 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
     if (!browser) return;
     const served = await servePageAndExchange();
     const { origin } = served;
-    const distro = Identity.create();
+    const distro = await Identity.create();
     const D = lxmfHash(distro);
-    const distroHex = Buffer.concat([distro.privateKeyBytes, distro.signaturePrivateKeyBytes]).toString("hex");
+    const distroHex = toHex(distro.privateKey);
+    const hashOf = Object.fromEntries(await Promise.all([OPEN, OTHER].map(async (name) => [name, (await channelHash(name)).toString("hex")])));
     try {
         const context = await browser.newContext({ serviceWorkers: "block" });
         const elsewhere = [];
@@ -164,7 +165,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
             elsewhere.push(route.request().url());
             return route.abort("blockedbyclient");
         });
-        const channel = (name, lastActivity) => ({ channelName: name, channelHash: channelIdentity(name).hash.toString("hex"),
+        const channel = (name, lastActivity) => ({ channelName: name, channelHash: hashOf[name],
             rfedNodeHash: "aa".repeat(16), isSubscribed: true, lastActivity });
         await context.addInitScript(([seed, distroKey]) => {
             if (sessionStorage.getItem("seeded")) return;
@@ -196,17 +197,23 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
             c._rfedRequest = async (path) => { window.__requests.push(path); return [true]; };
             c._rfedLinkAvailable = () => true;
             // rfed.link, up: every request answered [true], which for /distro/sync
-            // is its proof (RFed.md §5.5); a Distro Sync is that request.
+            // is its proof (RFed.md §5.5); a Distro Sync is that request. As
+            // lib/reticulum's Link: request() gives a pending request, its
+            // response `{ data }`, "delivered" once handed on as a packet.
+            const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
             const link = {
-                rtt: 100,
-                status: 0x02,
-                sendRequestPacked(path, packed, options) {
-                    window.__published.push({ path, packed: Buffer.from(packed) });
-                    if (path === "/distro/sync") window.__uploads.push(Buffer.from(packed).toString("hex"));
-                    options?.onDelivered?.();
-                    return Buffer.alloc(16, window.__published.length);
+                rtt: 0.1,
+                state: "active",
+                request(path, data) {
+                    const packed = data.bytes;
+                    window.__published.push({ path, packed: toHex(packed) });
+                    if (path === "/distro/sync") window.__uploads.push(toHex(packed));
+                    return {
+                        sentAs: "packet",
+                        response: Promise.resolve({ data: [true] }),
+                        once(name, fn) { if (name === "delivered") queueMicrotask(fn); },
+                    };
                 },
-                responseFor: () => Promise.resolve([true]),
             };
             window.__link = link;
             c._ensureRfedLink = async () => link;
@@ -224,7 +231,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         await within(page.locator("#composer-input").waitFor({ state: "attached", timeout: 0 }), "the open channel's composer");
 
         // 1. The user's post from the phone, as D, through rfed's fan-out.
-        const fromPhone = channelLxmPack(OPEN, distro, "posted on my phone", ABSENT, Date.now() - 2000);
+        const fromPhone = await channelLxmPack(OPEN, distro, "posted on my phone", ABSENT, Date.now() - 2000);
         assert.equal(await page.evaluate((hex) => window.RetichatTest.client._handleChannelPacket(Buffer.from(hex, "hex")), fromPhone.wire.toString("hex")), true);
         const bubble = await page.evaluate((txt) => {
             const row = [...document.querySelectorAll(".msg-row[data-msg-id]")].find((r) => r.textContent.includes(txt));
@@ -237,21 +244,21 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         await page.locator("#composer-input").fill("posted on the laptop");
         await page.locator("#composer-input").press("Enter");
         await within(page.waitForFunction(() => window.__published.length === 1, null, { timeout: 0 }), "the post published");
-        const published = Buffer.from(await page.evaluate(() => window.__published[0].packed.toString("hex")), "hex");
+        const published = fromHex(await page.evaluate(() => window.__published[0].packed));
         // /channel/publish is [channel, post, stamp] (RFed.md §4.2); the post on the wire is channel | post.
-        const [publishedChannel, publishedPost] = MsgPack.unpack(published);
-        assert.equal(channelLxmUnpack(OPEN, Buffer.concat([Buffer.from(publishedChannel), Buffer.from(publishedPost)])).sourceHash.toString("hex"), D,
+        const [publishedChannel, publishedPost] = decode(published);
+        assert.equal(toHex((await channelLxmUnpack(OPEN, concat(publishedChannel, publishedPost))).sourceHash), D,
             "signed as the distro");
 
         // 3. A join made on the phone: the channel is listed here.
         assert.equal(await page.evaluate((hex) => window.RetichatTest.client._handleDistroBlob(null, Buffer.from(hex, "hex")),
-            siblingC(distro, "join", ELSEWHERE, Date.now())), true);
+            await siblingC(distro, "join", ELSEWHERE, Date.now())), true);
         assert.deepEqual(await sidebar(), [`#${OTHER}`, `#${ELSEWHERE}`, `#${OPEN}`].sort());
         assert.equal(await page.evaluate(() => window.RetichatTest.app.state.activeHash), OPEN, "the open chat stays open");
 
         // 4. A leave of the open channel made on the phone: gone, and its chat closed.
         assert.equal(await page.evaluate((hex) => window.RetichatTest.client._handleDistroBlob(null, Buffer.from(hex, "hex")),
-            siblingC(distro, "leave", OPEN, Date.now() + 1)), true);
+            await siblingC(distro, "leave", OPEN, Date.now() + 1)), true);
         await within(page.waitForFunction(() => !document.querySelector("#composer-input"), null, { timeout: 0 }), "the open chat closed");
         assert.equal(await page.evaluate(() => window.RetichatTest.app.state.activeHash), null);
         assert.deepEqual(await sidebar(), [`#${OTHER}`, `#${ELSEWHERE}`].sort());
@@ -262,7 +269,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         await page.evaluate((ch) => { const app = window.RetichatTest.app; app.openChat(ch); app.state.showChannelInfo = true; app.state.channelInfoName = ch; app.render(); }, OTHER);
         await page.getByText("Leave Channel").click();
         await within(page.waitForFunction(() => window.__uploads.length === 1, null, { timeout: 0 }), "the leave sent to the distro");
-        const upload = syncedMessage(distro, await page.evaluate(() => window.__uploads[0]));
+        const upload = await syncedMessage(distro, await page.evaluate(() => window.__uploads[0]));
         assert.equal(upload.subarray(0, 16).toString("hex"), D, "to the distro");
         assert.deepEqual(readChannelSync(upload.subarray(96))?.sync?.op, "leave");
         assert.equal(readChannelSync(upload.subarray(96)).sync.name, OTHER);
@@ -299,7 +306,7 @@ chromiumTest("the real page: a sibling's post is the user's own bubble; a siblin
         assert.equal(await page.evaluate(() => window.RetichatTest.distro().lxmfDeliveryHash), D, "D imported again");
         await page.evaluate(async () => { window.__linkDown = false; await window.RetichatTest.client._sendDistroOutbox(window.__link, "hello"); });
         assert.equal(await page.evaluate(() => window.__uploads.length), 2, "step 5's leave, then the sent-copy; never the dropped leave");
-        const copy = syncedMessage(distro, await page.evaluate(() => window.__uploads[1]));
+        const copy = await syncedMessage(distro, await page.evaluate(() => window.__uploads[1]));
         assert.equal(copy.subarray(0, 16).toString("hex"), D, "to D");
         assert.equal(readChannelSync(copy.subarray(96)), null, "not a membership message");
         await within(page.waitForFunction(() => window.RetichatTest.distroOwed().length === 0, null, { timeout: 0 }), "the sent-copy proved");

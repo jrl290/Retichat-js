@@ -56,8 +56,10 @@ import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exchangeUrlRefusal, exchangeRefusalFromViolation } from "./lib/connect_policy.js";
-import { Identity, Destination } from "./lib/rns/reticulum.js";
-import EventEmitter from "./lib/rns/utils/events.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { Emitter } from "./lib/reticulum/emitter.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
+import { addressHexOf } from "./lib/hashes.js";
 import { app, build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
@@ -186,13 +188,13 @@ test("loadConfig marks the exchange URL as saved only when one saved in this bro
  * (`doc`): `doc.fire(event)` dispatches a securitypolicyviolation to its
  * listeners, `doc.listeners` holds them.
  */
-async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, duringRead = null, awaitCheck = true }) {
+async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, duringRead = null, awaitCheck = true, afterReturn = null }) {
     const made = [];
     const statuses = [];
     const events = [];
     const warnings = [];
     const blocks = [];
-    const STOP = new Error("the LXMF router is being built (the test stops here)");
+    const STOP = new Error("lib/lxmf's client is being built (the test stops here)");
     let self;
     const p = pagePolicy(async (...a) => {
         duringRead?.(self);
@@ -203,34 +205,40 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
     const doc = documentHeard();
     let listenersAtAdd = null;
     const env = {
-        IdMgr: { has: true, hash: "ab".repeat(16) },
+        IdMgr: { has: true, hash: "ab".repeat(16), id: {} },
         ActiveTab: { held: true },
         loadConfig: async () => ({ lxmfPropagationOverride: "b".repeat(32), exchangeUrl, exchangeUrlSaved: saved, interfaceName: "Retichat Web" }),
         Harness, console,
         ContactStore: { resetPropagationTimers() {} },
-        Reticulum: class { constructor() { this.interfaces = []; made.push("Reticulum"); } addInterface(i) { listenersAtAdd = doc.listeners.length; this.interfaces.push(i); made.push("addInterface"); } },
-        PostInterface: class { constructor(name, url) { made.push(`PostInterface ${url}`); } on() {} block(reason) { blocks.push(reason); } },
-        LXMRouter: class { constructor() { made.push("LXMRouter"); throw STOP; } },
+        rnsLog() {},
+        Endpoint: class { constructor() { made.push("Endpoint"); } attach() { listenersAtAdd = doc.listeners.length; made.push("attach"); } },
+        PostInterface: class { constructor({ url }) { made.push(`PostInterface ${url}`); } on() {} block(reason) { blocks.push(reason); } start() { made.push("start"); } },
+        LxmfClient: class { constructor() { made.push("LxmfClient"); throw STOP; } },
         PrivacyFilter: {},
-        OutboundTickets: {},
-        OwnRatchets: { store: () => null },
+        OwnNames: { announce: null },
+        lxmfStore: () => ({}),
         ownLxmfDestinationHash: () => null,
+        Rfed: { propagationAddress: () => "c".repeat(32) },
+        addressHexOf: () => "",
+        fromHex,
     };
     // No backup activated: home is the node in use (RnsClient._backupInUseAtStart).
-    self = { exchangeBlocked: "stale", _setStatus(s) { statuses.push(s); }, _followExchange() {}, _backupInUseAtStart: () => null };
+    self = { exchangeBlocked: "stale", _setStatus(s) { statuses.push(s); }, _followExchange() {}, _backupInUseAtStart: () => null,
+        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {} };
     self._checkSavedExchange = compile("async _checkSavedExchange(iface, exchangeUrl)", { PagePolicy: p.PagePolicy })(self);
     self._watchExchangeRefusal = compile("_watchExchangeRefusal(iface, exchangeUrl)", { document: doc, location: { href: PAGE }, exchangeRefusalFromViolation })(self);
     self._exchangeIsBlocked = compile("_exchangeIsBlocked(iface, exchangeUrl, reason, found)", { Harness, console })(self);
-    // Everything connect() does up to the router is synchronous once the
-    // config is loaded (a settled promise here), so by the next macrotask it
-    // has returned or thrown, unless it waits on something outside it (the
-    // policy read): then the outcome is PENDING, and the test fails at once
-    // instead of hanging.
+    // Everything connect() does up to the client waits on nothing outside it
+    // once the config is loaded (settled promises here), so by the next
+    // macrotask it has returned or thrown, unless it waits on something
+    // outside it (the policy read): then the outcome is PENDING, and the test
+    // fails at once instead of hanging.
     const outcome = await Promise.race([
         compile("async connect()", env)(self)().catch((e) => e),
         new Promise((resolve) => setImmediate(() => resolve(PENDING))),
     ]);
     const atReturn = { made: [...made], statuses: [...statuses], blocks: [...blocks] };
+    afterReturn?.();
     if (awaitCheck) await self._exchangeCheck;
     return { made, statuses, events, warnings, blocks, outcome, STOP, self, atReturn, fetched: p.fetched, doc, listenersAtAdd };
 }
@@ -255,9 +263,13 @@ const refusal = (exchangeUrl, over = {}) => ({ blockedURI: `${exchangeUrl}/v1/in
     violatedDirective: "connect-src", disposition: "enforce", originalPolicy: POLICY, ...over });
 
 test("connect(): with a saved exchange URL the page's policy blocks, the client is built as for any URL, and the check alongside stops the interface; the status is \"blocked\" and the reason kept", async () => {
-    const run = await runConnect({ exchangeUrl: BLOCKED, saved: true });
-    assert.equal(run.outcome, run.STOP, "connect() went on to the router");
-    assert.deepEqual(run.made, ["Reticulum", `PostInterface ${BLOCKED}`, "addInterface", "LXMRouter"],
+    // The policy is read only once connect() has returned, so what it did
+    // before is seen apart from what the check does after.
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const run = await runConnect({ exchangeUrl: BLOCKED, saved: true, serve: async (...a) => { await gate; return servedWithPolicy(...a); }, afterReturn: () => release() });
+    assert.equal(run.outcome, run.STOP, "connect() went on to the client");
+    assert.deepEqual(run.made, ["Endpoint", `PostInterface ${BLOCKED}`, "attach", "LxmfClient"],
         "the client is built whatever the check finds: the page stays usable as while the exchange is down (an accept needs RnsClient.ownHash)");
     assert.deepEqual(run.atReturn.blocks, [], "nothing waited on the check");
     assert.deepEqual(run.blocks, ["the exchange URL is blocked by this page's Content-Security-Policy"], "then its interface is stopped, saying why");
@@ -268,10 +280,10 @@ test("connect(): with a saved exchange URL the page's policy blocks, the client 
     assert.deepEqual(run.fetched, [[PAGE, "no-store"]], "the policy read once");
 });
 
-test("connect(): nothing waits on the policy read: one the page's server never answers holds back neither the exchange nor the router, and decides nothing", async () => {
+test("connect(): nothing waits on the policy read: one the page's server never answers holds back neither the exchange nor the client, and decides nothing", async () => {
     const never = await runConnect({ exchangeUrl: ALLOWED, saved: true, serve: () => new Promise(() => {}), awaitCheck: false });
-    assert.equal(never.outcome, never.STOP, "connect() went on to the router while the read hangs");
-    assert.deepEqual(never.made, ["Reticulum", `PostInterface ${ALLOWED}`, "addInterface", "LXMRouter"], "the exchange's interface added: it is asked at once");
+    assert.equal(never.outcome, never.STOP, "connect() went on to the client while the read hangs");
+    assert.deepEqual(never.made, ["Endpoint", `PostInterface ${ALLOWED}`, "attach", "LxmfClient"], "the exchange's interface attached: it is asked once connect() ends");
     assert.deepEqual(never.fetched, [[PAGE, "no-store"]], "the read was started");
     const pending = Symbol("pending");
     assert.equal(await Promise.race([never.self._exchangeCheck, new Promise((resolve) => setImmediate(() => resolve(pending)))]), pending, "and is still out");
@@ -281,7 +293,7 @@ test("connect(): nothing waits on the policy read: one the page's server never a
 test("connect(): an allowed saved URL is left connected; the node's own URL is never checked; an unreadable policy decides nothing; a check that lands after a disconnect stops nothing", async () => {
     const allowed = await runConnect({ exchangeUrl: ALLOWED, saved: true });
     assert.equal(allowed.outcome, allowed.STOP);
-    assert.deepEqual(allowed.made, ["Reticulum", `PostInterface ${ALLOWED}`, "addInterface", "LXMRouter"]);
+    assert.deepEqual(allowed.made, ["Endpoint", `PostInterface ${ALLOWED}`, "attach", "LxmfClient"]);
     assert.deepEqual([allowed.statuses, allowed.blocks, allowed.self.exchangeBlocked], [["connecting"], [], null], "nothing blocked, and a stale reason cleared");
     assert.equal(allowed.fetched.length, 1, "checked");
 
@@ -298,16 +310,16 @@ test("connect(): an allowed saved URL is left connected; the node's own URL is n
 
     // Disconnected while the policy was read (Settings saved another URL,
     // another tab took over): the connection the check was for is gone.
-    const replaced = await runConnect({ exchangeUrl: BLOCKED, saved: true, duringRead: (self) => { self._rns = null; } });
+    const replaced = await runConnect({ exchangeUrl: BLOCKED, saved: true, duringRead: (self) => { self._iface = null; } });
     assert.deepEqual([replaced.blocks, replaced.statuses, replaced.events, replaced.self.exchangeBlocked], [[], ["connecting"], [], null],
         "not this check's to stop: nothing blocked, nothing said");
 
-    // Where it starts: once the interface is added, before the router, and
+    // Where it starts: once the interface is attached, before the client, and
     // not awaited; a disconnect (a reconnect from Settings, a takeover)
     // forgets the reason and the check.
     const connect = methodBody("async connect()");
     const check = connect.indexOf("this._checkSavedExchange(iface, this._cfg.exchangeUrl)");
-    assert.ok(connect.indexOf("this._rns.addInterface(iface);") < check && check < connect.indexOf("new LXMRouter("));
+    assert.ok(connect.indexOf("endpoint.attach(iface);") < check && check < connect.indexOf("new LxmfClient("));
     assert.equal(own.listenersAtAdd, 1, "the browser's refusal is heard from before the interface's first request");
     assert.doesNotMatch(connect, /\bawait\s+[^;]*(_checkSavedExchange|PagePolicy|_exchangeCheck)/);
     assert.match(methodBody("disconnect()"), /this\._exchangeRefusalWatch\?\.\(\);\n\s+this\._exchangeRefusalWatch = null;\n\s+this\.exchangeBlocked = null;\n\s+this\.exchangeStopped = null;\n\s+this\._exchangeCheck = null;\n\s+this\._setStatus\("offline"\);/);
@@ -318,7 +330,7 @@ test("connect(): the browser's refusal of the exchange, a securitypolicyviolatio
     // answers it. Until 2026-10-01 the page then sat offline with nothing
     // said, its interface asking again every reconnect wait.
     const run = await runConnect({ exchangeUrl: BLOCKED, saved: true, serve: () => new Promise(() => {}), awaitCheck: false });
-    assert.equal(run.outcome, run.STOP, "connect() went on to the router");
+    assert.equal(run.outcome, run.STOP, "connect() went on to the client");
     assert.equal(run.listenersAtAdd, 1, "heard from before the interface's first request");
     // Violations that are not this exchange refused: a report-only policy,
     // another URL, another directive, another exchange.
@@ -372,8 +384,8 @@ test("_watchExchangeRefusal: one listener per connection; disconnect() or the ne
     // A refusal of the previous connection's exchange lands after it ended
     // (Settings saved another URL): not this listener's to act on.
     const ended = await runConnect({ exchangeUrl: BLOCKED, saved: false });
-    const iface = ended.self._rns.interfaces[0];
-    ended.self._rns = null;
+    const iface = ended.self._iface;
+    ended.self._iface = null;
     ended.doc.fire(refusal(BLOCKED));
     assert.deepEqual([ended.blocks, ended.statuses, ended.self.exchangeBlocked], [[], ["connecting"], null], "nothing stopped, nothing said");
 
@@ -385,31 +397,28 @@ test("_watchExchangeRefusal: one listener per connection; disconnect() or the ne
     assert.equal(run.doc.listeners.length, 0, "and disconnect() removes the last (its unhook line is checked above)");
 });
 
-test("a down or up the interface emitted before it was found blocked, heard after, leaves the status \"blocked\"; for an exchange not blocked they move it as before", async () => {
-    // PostInterface emits each event after a setTimeout, so the "down" of
-    // the first request the browser refused can be heard after the
-    // refusal's securitypolicyviolation stopped the interface. Until
+test("a down or up the interface emits after it was found blocked leaves the status \"blocked\"; for an exchange not blocked they move it as before", async () => {
+    // The browser fires the securitypolicyviolation of the first request it
+    // refused, and rejects that request's fetch, and the interface's "down"
+    // for that failure can come after the refusal stopped it. Until
     // 2026-10-01 that down turned "blocked" back to "offline", and the
     // line under the status dot went (seen in Chromium, where the event
     // usually lands first).
     for (const blocked of [true, false]) {
         const statuses = [];
         const Harness = { event: (kind, detail) => { if (kind === "status") statuses.push(detail.status); }, markReady() {} };
-        const iface = new EventEmitter();
+        const iface = new Emitter();
         iface.block = () => {};
-        const self = { _rns: { interfaces: [iface] }, _status: "connecting", _connType: "exchange", _onStatus: [], exchangeBlocked: null,
+        const self = { _iface: iface, _status: "connecting", _connType: "exchange", _onStatus: [], exchangeBlocked: null,
             _onExchangeRegistered() {}, _onPacketsLost() {}, _onPageResume() {}, _sendDistroNeverLeft() {} };
         self._setStatus = compile("_setStatus(s, type)", { Harness })(self);
         self._exchangeIsBlocked = compile("_exchangeIsBlocked(iface, exchangeUrl, reason, found)", { Harness, console: { warn() {} } })(self);
         compile("_followExchange(iface)", {})(self)(iface);
 
-        iface.emit("down", "Failed to fetch");          // the refused first request: heard on the next macrotask
-        if (blocked) self._exchangeIsBlocked(iface, BLOCKED, "why", "violation");
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (blocked) self._exchangeIsBlocked(iface, BLOCKED, "why", "violation");   // the refusal, heard first
+        iface.emit("down", "Failed to fetch");          // the refused request's failure, after it
         assert.equal(self._status, blocked ? "blocked" : "offline", blocked ? "the late down leaves it blocked" : "down: offline, as before");
         iface.emit("up");
-        await new Promise((resolve) => setTimeout(resolve, 0));
         assert.equal(self._status, blocked ? "blocked" : "online", blocked ? "and so does a late up" : "up: online, as before");
         assert.deepEqual(statuses, blocked ? ["blocked"] : ["offline", "online"]);
     }
@@ -615,7 +624,8 @@ function readArrives(policyReadHeld) {
 }
 
 const OWN_KEY = "11".repeat(64);
-const deliveryHash = (id) => Destination.hash(id, "lxmf", "delivery").toString("hex");
+const deliveryHash = (id) => addressHexOf(id.publicKey, "lxmf.delivery");
+const identityOf = (hex) => Identity.fromPrivateKey(fromHex(hex));
 
 chromiumTest("the real page under the .htaccess policy: a saved exchange it blocks is said under the status dot and never asked again; the page still works (an invite is accepted); changing it in Settings clears it", async (t) => {
     const browser = await launchChromium(t);
@@ -626,9 +636,9 @@ chromiumTest("the real page under the .htaccess policy: a saved exchange it bloc
         // An identity, so the page opens on its main view; the exchange URL a
         // build before a71c32a let the user save; and an invite waiting from
         // an allowlisted contact, every member's key held.
-        const id = (byte) => Identity.fromPrivateKey(Buffer.from(byte.repeat(64), "hex"));
-        const [own, inviter, other] = [id("11"), id("22"), id("33")];
-        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: who.getPublicKey().toString("hex"), hidden: true, allowlisted,
+        const id = (byte) => identityOf(byte.repeat(64));
+        const [own, inviter, other] = await Promise.all([id("11"), id("22"), id("33")]);
+        const row = (who, allowlisted) => ({ destHash: deliveryHash(who), publicKey: toHex(who.publicKey), hidden: true, allowlisted,
             localName: null, messageName: null, messageNameAt: null, announceName: null, legacyName: null, isDistro: false });
         const GID = "ab".repeat(16);
         const { context, page, pageErrors, dialogs, elsewhere, until } = await openPage(browser, origin, {
@@ -741,7 +751,7 @@ chromiumTest("the real page: a policy read the page's server never answers holds
         assert.ok(exchangeHits.length > 0, "the exchange was asked");
         await readArrives(policyReadHeld);
         assert.equal(held.length, 1, "while the policy read is still held");
-        assert.equal(await page.evaluate(() => window.RetichatTest.state().ownHash), deliveryHash(Identity.fromPrivateKey(Buffer.from(OWN_KEY, "hex"))),
+        assert.equal(await page.evaluate(() => window.RetichatTest.state().ownHash), deliveryHash(await identityOf(OWN_KEY)),
             "and the client is built (its LXMF router: its own hash is known)");
         assert.equal(await page.locator("#exchange-blocked").textContent(), "", "nothing said: nothing is known to be blocked");
         assert.deepEqual(await page.evaluate(() => [window.__violations, !!window.RetichatTest.state().exchangeBlocked]), [[], false]);
@@ -777,7 +787,7 @@ chromiumTest("the real page: a saved exchange the policy blocks is said from the
             return { status: s.status, exchangeBlocked: s.exchangeBlocked, exchange: s.exchange, ownHash: s.ownHash };
         });
         const s = await state();
-        assert.deepEqual([s.status, s.exchange, s.ownHash], ["blocked", "down", deliveryHash(Identity.fromPrivateKey(Buffer.from(OWN_KEY, "hex")))],
+        assert.deepEqual([s.status, s.exchange, s.ownHash], ["blocked", "down", deliveryHash(await identityOf(OWN_KEY))],
             "blocked, its interface stopped, the client built");
         assert.match(s.exchangeBlocked, /^This page's Content-Security-Policy lets it connect only to .*The exchange https:\/\/other-node\.example\/reticulum is not among them/,
             "the reason, from the policy the browser's event carries");

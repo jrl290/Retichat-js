@@ -10,18 +10,18 @@
  * post.
  *
  * These run the shipped _handleChannelPacket over a real post
- * (lib/rns/rfed_channel.js) and the shipped _buildSidebarContent, cut out of
- * app.js (test_app_source.mjs), and pin where touch is called.
+ * (lib/rfed_channel.js, on lib/reticulum's Identity) and the shipped
+ * _buildSidebarContent, cut out of app.js (test_app_source.mjs), and pin
+ * where touch is called.
  *
  * Run: node --test channel_list_order.test.mjs
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMF from "./lib/rns/lxmf/lxmf.js";
-import { channelLxmPack, channelLxmUnpack } from "./lib/rns/rfed_channel.js";
+import { Identity } from "./lib/reticulum/index.js";
+import { addressHexOf } from "./lib/hashes.js";
+import { channelLxmPack, channelLxmUnpack } from "./lib/rfed_channel.js";
 import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
@@ -30,15 +30,15 @@ import { app, build, compile, memoryStorage, methodBody } from "./test_app_sourc
 
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
+const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const CHANNEL = "public.order";
 
 /** The shipped post handler on a page whose open channel is `onScreen()`, over
  *  the real ChannelMsgStore; `touched` lists each ChannelStore.touch. */
-function page(onScreen) {
+async function page(onScreen) {
     const storage = memoryStorage();
     const ContactStore = build("ContactStore", {
-        sGet: storage.sGet, sSet: storage.sSet, LXMF, Date,
+        sGet: storage.sGet, sSet: storage.sSet, Date,
         migrateContact: DN.migrateContact, contactName: DN.contactName, shortHash: DN.shortHash,
         cleanDisplayName: DN.clean, acceptMessageNameAt: DN.acceptMessageNameAt,
         PeerRatchets: { rowAdded() {} },
@@ -47,36 +47,33 @@ function page(onScreen) {
     const ChannelMsgStore = build("ChannelMsgStore", { sGet: storage.sGet, sSet: storage.sSet, Date });
     const names = { get: storage.sGet, set: storage.sSet };
     const touched = [];
-    const me = Identity.create();
-    const handle = compile("_handleChannelPacket(packetData)", {
-        Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore,
+    const me = await Identity.create();
+    const handle = compile("async _handleChannelPacket(packetData)", {
+        Buffer, DistroManager: { has: false }, Harness, console: quiet, channelLxmUnpack, ContactStore, Date,
         ChannelStore: { getByHash: () => ({ channelName: CHANNEL }), touch: (name) => touched.push(name) },
-        ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs,
+        ChannelMsgStore, ownLxmfDestinationHash: () => lxmfHash(me), sentTimeMs, OwnNames: { channel: null },
         ChannelSenderNamesStore: new ChannelSenderNames(names), ChannelPostNamesStore: new ChannelPostNames(names),
     })({ _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: onScreen });
     return { handle, touched, ChannelMsgStore };
 }
 
-test("a post that comes in while the channel is open moves it to the top, one it loads on opening included", () => {
-    const { handle, touched, ChannelMsgStore } = page(() => CHANNEL);
+test("a post that comes in while the channel is open moves it to the top, one it loads on opening included", async () => {
+    const { handle, touched, ChannelMsgStore } = await page(() => CHANNEL);
     // Posted an hour ago, while nobody had the channel open: a pull on opening brings it in.
-    const realNow = Date.now;
-    Date.now = () => realNow() - 3_600_000;
-    let missed;
-    try { missed = channelLxmPack(CHANNEL, Identity.create(), "while you were away", DN.ABSENT); } finally { Date.now = realNow; }
-    assert.equal(handle(missed.wire), true);
+    const missed = await channelLxmPack(CHANNEL, await Identity.create(), "while you were away", DN.ABSENT, Date.now() - 3_600_000);
+    assert.equal(await handle(missed.wire), true);
     assert.equal(ChannelMsgStore.get(CHANNEL).length, 1);
     assert.deepEqual(touched, [CHANNEL]);
     // The same post again (a later pull): nothing new came in.
-    assert.equal(handle(missed.wire), true);
+    assert.equal(await handle(missed.wire), true);
     assert.deepEqual(touched, [CHANNEL], "a post already held does not move it again");
 });
 
-test("a post that comes in while the channel is not open leaves it in its place", () => {
+test("a post that comes in while the channel is not open leaves it in its place", async () => {
     for (const onScreen of [() => null, () => "another.channel"]) {
-        const { handle, touched, ChannelMsgStore } = page(onScreen);
-        const post = channelLxmPack(CHANNEL, Identity.create(), "nobody is looking", DN.ABSENT);
-        assert.equal(handle(post.wire), true);
+        const { handle, touched, ChannelMsgStore } = await page(onScreen);
+        const post = await channelLxmPack(CHANNEL, await Identity.create(), "nobody is looking", DN.ABSENT);
+        assert.equal(await handle(post.wire), true);
         assert.equal(ChannelMsgStore.get(CHANNEL).length, 1, "stored all the same");
         assert.deepEqual(touched, []);
     }
@@ -126,7 +123,7 @@ test("touch is called on a post sent from the channel and on one that came in wh
     assert.equal([...app.matchAll(/ChannelStore\.touch\(/g)].length, 3,
         "two in sendChannelMessage (a post the exchange refused at once, a post sent), one in _handleChannelPacket");
     assert.equal(methodBody("async sendChannelMessage(channelName, content)").match(/ChannelStore\.touch\(channelName\);/g)?.length, 2);
-    assert.match(methodBody("_handleChannelPacket(packetData)"),
+    assert.match(methodBody("async _handleChannelPacket(packetData)"),
         /if \(this\.channelOnScreen\(\) === ch\.channelName\) ChannelStore\.touch\(ch\.channelName\);/);
     for (const opening of ["async openChannel(channelName)", "async pullChannel(channelName)", "openChat(hash, activateChannel = true)"])
         assert.doesNotMatch(methodBody(opening), /ChannelStore\.touch|lastActivity/, opening);

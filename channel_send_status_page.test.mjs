@@ -21,11 +21,15 @@
  *     it stays "sending");
  *   - rfed's echo before its answer, as rfed sends them: "sent" at the echo;
  *   - rfed's refusal: "failed" at once;
- *   - an exchange that lost the publish: "failed" at once, and rfed's answer
- *     after that makes it "sent" (no other event follows it);
+ *   - an exchange that lost the publish (its request fails `lost`): "failed"
+ *     at once, and rfed's echo after that makes it "sent" (rfed had it
+ *     after all);
  *   - a record whose status changed with no event of its own: the next
  *     message event brings its bubble in line.
- * channel_send_status.test.mjs runs the same code under Node over a real link.
+ * channel_send_status.test.mjs runs the same code under Node over a real
+ * link. The stand-in rfed.link is lib/reticulum's Link as the page uses it:
+ * request() gives a pending request with its `response` and its
+ * "delivered" event.
  *
  * It runs only with RETICHAT_BOOT_TESTS=1 (`npm run test:full`; deploy.sh
  * always sets it), as the other Chromium tests do.
@@ -40,8 +44,8 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { channelIdentity } from "./lib/rns/rfed_channel.js";
-import MsgPack from "./lib/rns/msgpack.js";
+import { channelHash } from "./lib/rfed_channel.js";
+import { decode } from "./lib/reticulum/msgpack.js";
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -125,6 +129,7 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
     if (!browser) return;
     const served = await servePageAndExchange();
     const { origin } = served;
+    const CHANNEL_HASH = (await channelHash(CH)).toString("hex");
     try {
         const context = await browser.newContext({ serviceWorkers: "block" });
         const elsewhere = [];
@@ -140,7 +145,7 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             sessionStorage.setItem("seeded", "1");
         }, {
             identity_private_key: "11".repeat(64),
-            channels_v1: [{ channelName: CH, channelHash: channelIdentity(CH).hash.toString("hex"), rfedNodeHash: "aa".repeat(16),
+            channels_v1: [{ channelName: CH, channelHash: CHANNEL_HASH, rfedNodeHash: "aa".repeat(16),
                 isSubscribed: true, lastActivity: 3 }],
             [`cmsg_${CH}`]: [{ id: "seeded", dir: "out", content: "posted earlier", status: "sending", timestamp: Date.now() - 60_000 }],
         });
@@ -161,21 +166,28 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             c._ensureChannelSubscribed = async () => null;
             c.openChannel = async () => {};
             c._rfedLinkAvailable = () => true;
+            const link = {
+                rtt: 0.1,
+                // lib/reticulum's Link.request: a pending request at once,
+                // its response a promise of `{ data }`, "delivered" once it is
+                // handed on (here at once, as a packet would be).
+                request(path, data, options) {
+                    const entry = { path, packed: Array.from(data.bytes), watch: options?.watch, delivered: false };
+                    const response = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
+                    window.__published.push(entry);
+                    return {
+                        response,
+                        once(name, fn) {
+                            if (name !== "delivered") return;
+                            entry.delivered = true;
+                            queueMicrotask(fn);
+                        },
+                    };
+                },
+            };
             c._ensureRfedLink = async () => {
                 window.__linksAsked.push("link");
-                return {
-                    rtt: 100,
-                    sendRequestPacked(path, packed, options) {
-                        const requestId = Buffer.alloc(16, window.__published.length + 1);
-                        const entry = { path, packed: Buffer.from(packed), requestId, delivered: false };
-                        entry.answer = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
-                        window.__published.push(entry);
-                        options?.onDelivered?.();
-                        entry.delivered = true;
-                        return requestId;
-                    },
-                    responseFor(id) { return window.__published.find((p) => p.requestId.equals(id)).answer; },
-                };
+                return link;
             };
             window.RetichatTest.app.openChat(ch);
         }, CH);
@@ -192,23 +204,23 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
         };
         /** rfed answers publish `i` with `value`, and the page has handled it. */
         const answer = (i, value) => within(page.evaluate(([k, v]) => {
-            window.__published[k].resolve(v);
+            window.__published[k].resolve({ data: v });
             return new Promise((resolve) => setTimeout(resolve, 0));
         }, [i, value]), `rfed's answer to publish ${i} handled`);
         /** rfed's echo of publish `i`: its fan-out to this subscriber, as /channel/delivery carries
          *  it (RFed.md §4.3): the channel and the post of the publish `[channel, post, stamp]`
          *  (§4.2), the stamp left behind. */
         const echo = async (i) => {
-            const packed = Buffer.from(await page.evaluate((k) => window.__published[k].packed.toString("hex"), i), "hex");
-            const [channel, post] = MsgPack.unpack(packed);
+            const packed = Uint8Array.from(await page.evaluate((k) => window.__published[k].packed, i));
+            const [channel, post] = decode(packed);
             return page.evaluate((hex) => window.RetichatTest.client._handleChannelPacket(Buffer.from(hex, "hex")),
                 Buffer.concat([Buffer.from(channel), Buffer.from(post)]).toString("hex"));
         };
 
         // 1. rfed answers: the bubble says sent as the answer is handled.
         const first = await post("first post");
-        assert.deepEqual(await page.evaluate((k) => [window.__published[k].path, window.__published[k].delivered], first),
-            ["/channel/publish", true], "the publish request on rfed.link");
+        assert.deepEqual(await page.evaluate((k) => [window.__published[k].path, window.__published[k].delivered, window.__published[k].watch], first),
+            ["/channel/publish", true, false], "the publish request on rfed.link, with no watch of the link's own (lib/channel_publish.js keeps it)");
         assert.deepEqual(await page.evaluate(() => window.__linksAsked), ["link"]);
         assert.equal(await statusOf("first post"), "sending");
         await answer(first, [true, null]);
@@ -226,12 +238,14 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
         await answer(third, [false, "stamp_invalid"]);
         assert.equal(await statusOf("third post"), "failed", "rfed's refusal fails the post at once");
 
-        // 4. The exchange lost the publish: failed now; rfed's answer after it: sent.
+        // 4. The exchange lost the publish: failed now; rfed's echo after it: sent.
         const fourth = await post("fourth post");
-        await page.evaluate((k) => window.RetichatTest.client._onPacketsLost({
-            packetHashes: [window.__published[k].requestId.toString("hex") + "00".repeat(16)], reason: "HTTP 502" }), fourth);
+        await within(page.evaluate((k) => {
+            window.__published[k].reject(Object.assign(new Error("the request's packet was lost: HTTP 502"), { code: "lost" }));
+            return new Promise((resolve) => setTimeout(resolve, 0));
+        }, fourth), "the lost publish handled");
         assert.equal(await statusOf("fourth post"), "failed", "a lost publish fails the post at once");
-        await answer(fourth, [true, null]);
+        assert.equal(await echo(fourth), true);
         assert.equal(await statusOf("fourth post"), "sent", "rfed had it after all: the bubble follows");
 
         // 5. A record whose status changed without an event of its own: the

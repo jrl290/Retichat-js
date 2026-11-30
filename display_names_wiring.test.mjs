@@ -2,8 +2,10 @@
  * DISPLAY NAMES IN THE APP — LXMF-rust/DISPLAY_NAMES.md as app.js applies it.
  *
  * These run the real shipped code from app.js (object literals and method
- * bodies, extracted and compiled over stubs), with real identities, real
- * LXMF packing, real channel envelopes and the real name stores:
+ * bodies, extracted and compiled over stubs: test_app_source.mjs), with real
+ * identities (lib/reticulum), lib/lxmf packing and lib/lxmf's client (on
+ * lxmf-tests/helpers.js's medium, a propagation node there too), real
+ * channel envelopes (lib/rfed_channel.js) and the real name stores:
  *
  *   §4.1  DMs and group envelopes carry the name (key 0 of the 0xD1 map)
  *         as bin under the ledger; the decision is made once and kept on
@@ -26,91 +28,42 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import MsgPack from "./lib/rns/msgpack.js";
-import Cryptography from "./lib/rns/cryptography.js";
-import Identity from "./lib/rns/identity.js";
-import Destination from "./lib/rns/destination.js";
-import LXMessage from "./lib/rns/lxmf/lxmf_message.js";
-import LXMF, { GROUP_FIELDS } from "./lib/rns/lxmf/lxmf.js";
-import Link from "./lib/rns/link.js";
-import Packet from "./lib/rns/packet.js";
-import { GroupDeliveryEvidence } from "./lib/rns/group_fallback.js";
+import * as msgpack from "./lib/reticulum/msgpack.js";
+import { concat, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
+import {
+    Field, OutgoingMessage, packMessage, readMessage, readDeliveryAppData, newNotificationTicket, DELIVERY_LIMIT_BYTES,
+    lxmfData, transientIdOf,
+} from "./lib/lxmf/index.js";
+import { addressHexOf, sha256 } from "./lib/hashes.js";
+import { groupInfoOf } from "./lib/retichat_message.js";
+import {
+    distroControlType, distroSentCopyFromFields, distroTransferKeyFromFields, DISTRO_TRANSFER_TYPE, reactionField, setAttachmentFields,
+} from "./lib/message_fields.js";
+import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
 import {
     channelLxmPack, channelLxmUnpack, channelIdentity, channelDeliveryHash,
-} from "./lib/rns/rfed_channel.js";
+} from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
 import * as DN from "./lib/display_name.js";
 import * as RF from "./lib/retichat_field.js";
 const { applyGroupFields } = RF;
-import { SendTransfers } from "./lib/send_progress.js";
+import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { NameLedger, ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
-import { addInOrder } from "./lib/message_order.js";
-import { installPropagated, GROUP_STATUS_METHODS, groupStatusEnv, installGroupSelf } from "./test_app_source.mjs";
-
-const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
-
-// ── extraction ──────────────────────────────────────────────────────────────
-
-function braceMatch(from, label) {
-    const open = app.indexOf("{", from);
-    let depth = 0;
-    for (let i = open; i < app.length; i++) {
-        if (app[i] === "{") depth++;
-        else if (app[i] === "}" && --depth === 0) return [open, i];
-    }
-    throw new Error(`could not brace-match ${label}`);
-}
-function methodBody(signature) {
-    const start = app.indexOf(`\n    ${signature} {`);
-    assert.notEqual(start, -1, `${signature} is missing from app.js`);
-    const [open, close] = braceMatch(start + signature.length, signature);
-    return app.slice(open + 1, close);
-}
-function objectLiteral(name) {
-    const start = app.indexOf(`\nconst ${name} = {`);
-    assert.notEqual(start, -1, `${name} is missing from app.js`);
-    const [open, close] = braceMatch(start, name);
-    return app.slice(open, close + 1);
-}
-function functionBody(name) {
-    const start = app.indexOf(`\nfunction ${name}(`);
-    assert.notEqual(start, -1, `function ${name} is missing from app.js`);
-    const [open, close] = braceMatch(app.indexOf(")", start), name);
-    return app.slice(open + 1, close);
-}
-const params = (signature) => signature.slice(signature.indexOf("(") + 1, signature.lastIndexOf(")"))
-    .split(",").map((p) => p.trim()).filter(Boolean);
-const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
-function compile(signature, env) {
-    const body = methodBody(signature).replaceAll("this.", "self.");
-    const names = Object.keys(env);
-    const fn = new Function(...names, "self", ...params(signature),
-        signature.startsWith("async ") ? `return (async () => {${body}})();` : body);
-    return (self) => (...args) => fn(...names.map((n) => env[n]), self, ...args);
-}
-function build(name, env) {
-    env = { addInOrder, ...env };   // the message stores' order (lib/message_order.js)
-    const names = Object.keys(env);
-    return new Function(...names, `return ${objectLiteral(name)};`)(...names.map((n) => env[n]));
-}
-function fn(name, args, env) {
-    const names = Object.keys(env);
-    return new Function(...names, `return function(${args}) {${functionBody(name)}};`)(...names.map((n) => env[n]));
-}
+import { formatSize } from "./lib/attachment_limits.js";
+import { Medium, addClient, addNode } from "./lxmf-tests/helpers.js";
+import {
+    app, methodBody, compile, install, installMethods, build, fn, constValue, memoryStorage, messageHandler,
+    RECORD_METHODS, recordEnv, GROUP_STATUS_METHODS, groupStatusEnv, installGroupSelf,
+} from "./test_app_source.mjs";
+import {
+    lxm as packedLxm, recordOf, lxmfHash, hex, appFunction, groupRule, groupClient, GROUP_FIELDS, Identity,
+} from "./test_group_net.mjs";
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 
-function memory() {
-    const data = new Map();
-    return {
-        data,
-        sGet: (k) => (data.has(k) ? JSON.parse(data.get(k)) : null),
-        sSet: (k, v) => data.set(k, JSON.stringify(v)),
-    };
-}
-const lxmfHash = (identity) => Destination.hash(identity, "lxmf", "delivery").toString("hex");
+const memory = memoryStorage;
 const nowSecs = () => Math.floor(Date.now() / 1000);
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };
@@ -118,7 +71,7 @@ const Harness = { recordInbound() {}, event() {}, error() {} };
 /** The real ContactStore over `storage`, as a page load builds it. */
 function contactStore(storage) {
     const store = build("ContactStore", {
-        sGet: storage.sGet, sSet: storage.sSet, LXMF, Date,
+        sGet: storage.sGet, sSet: storage.sSet, Date, toHex, fromHex, readDeliveryAppData,
         migrateContact: DN.migrateContact, contactName: DN.contactName, shortHash: DN.shortHash,
         cleanDisplayName: DN.clean, acceptMessageNameAt: DN.acceptMessageNameAt,
         PeerRatchets: { rowAdded() {} },
@@ -127,24 +80,16 @@ function contactStore(storage) {
     return store;
 }
 const msgStore = (storage) => build("MsgStore", { sGet: storage.sGet, sSet: storage.sSet, Harness, Date });
-/** The group trust rule as app.js defines it: shouldProcessGroupMessage
- *  over groupTrustsSource and GROUP_ACTIONS_THAT_RELAY, each function with
- *  its own parameter list. */
-function groupRule() {
-    const appFunction = (name, env) => fn(name, app.match(new RegExp(`\\nfunction ${name}\\(([^)]*)\\)`))[1], env);
-    const groupTrustsSource = appFunction("groupTrustsSource", {});
-    const GROUP_ACTIONS_THAT_RELAY = new Function(`return (${app.match(/\nconst GROUP_ACTIONS_THAT_RELAY = ([^;]+);\n/)[1]});`)();
-    return { groupTrustsSource, GROUP_ACTIONS_THAT_RELAY,
-        shouldProcessGroupMessage: appFunction("shouldProcessGroupMessage", { groupTrustsSource, GROUP_ACTIONS_THAT_RELAY }) };
-}
 /** The real PrivacyFilter over `storage`, as a page load builds it. The
  *  web's filter is off unless the user turns it on (James, 2026-10-01);
  *  these tests are about it on, so it is stored on first, as the Settings
- *  switch stores it, unless `storage` already holds a choice. */
-function privacyFilter(storage, ContactStore, GroupStore) {
+ *  switch stores it, unless `storage` already holds a choice. `RnsClient`
+ *  is the client whose record (_recordOf) its lib/lxmf hook reads. */
+function privacyFilter(storage, ContactStore, GroupStore, RnsClient) {
     if (storage.sGet("filterStrangers") === null) storage.sSet("filterStrangers", true);
     const filter = build("PrivacyFilter", {
-        sGet: storage.sGet, sSet: storage.sSet, ContactStore, GroupStore, Harness, LXMF, LXMessage, Buffer, ...groupRule(),
+        sGet: storage.sGet, sSet: storage.sSet, ContactStore, GroupStore, Harness, Buffer, RnsClient, toHex, groupInfoOf,
+        distroControlType, distroSentCopyFromFields, distroTransferKeyFromFields, DISTRO_TRANSFER_TYPE, ...groupRule(),
     });
     filter.init();
     return filter;
@@ -181,9 +126,9 @@ test("§5.4 contacts migrate as they load: nameCustomized → localName, else le
 
     // §5.1: legacyName is dropped by a named announce, and by an accepted
     // 0xD1 — and then the contact's own names win over it.
-    store.updateFromAnnounce(b, { appData: MsgPack.pack([null, null, []]) });
+    store.updateFromAnnounce(b, { appData: msgpack.encode([null, null, []]) });
     assert.equal(store.get(b).legacyName, "Bobby", "an announce without a name keeps it");
-    store.updateFromAnnounce(b, { appData: MsgPack.pack([Buffer.from("Robert"), 8]) });
+    store.updateFromAnnounce(b, { appData: msgpack.encode([Buffer.from("Robert"), 8]) });
     assert.deepEqual([store.get(b).legacyName, store.name(b)], [null, "Robert"], "a named announce drops it");
     assert.equal(store.acceptMessageName(f, DN.nameState("Fred"), "invalid", nowSecs()), false);
     assert.equal(store.get(f).legacyName, "Fred", "an ignored 0xD1 keeps it");
@@ -195,13 +140,13 @@ test("§5.1 announce names are replaced on every announce and cleared by a namel
     const store = contactStore(memory());
     const h = "d".repeat(32);
     store.add(h);
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([Buffer.from("Ann"), 8]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([Buffer.from("Ann"), 8]) });
     assert.equal(store.get(h).announceName, "Ann");
     assert.equal(store.name(h), "Ann");
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([Buffer.from("Anonymous Peer"), 8]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([Buffer.from("Anonymous Peer"), 8]) });
     assert.equal(store.get(h).announceName, null, "MeshChatX/Columba placeholder is no name");
-    store.updateFromAnnounce(h, { appData: MsgPack.pack(["Ann2", null, []]) });
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([null, null, []]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode(["Ann2", null, []]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([null, null, []]) });
     assert.equal(store.get(h).announceName, null);
 });
 
@@ -212,14 +157,14 @@ test("§5.4 the old web announce suffix: an announce loses it, for the announcin
     // The pre-09-23 web announce: raw name bytes, the suffix its own hash's.
     store.updateFromAnnounce(h, { appData: Buffer.from("Alice (0123456789ab)") });
     assert.equal(store.get(h).announceName, "Alice");
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([Buffer.from("Alice (0123456789AB)"), null, []]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([Buffer.from("Alice (0123456789AB)"), null, []]) });
     assert.equal(store.get(h).announceName, "Alice", "the list form too, hex in any case");
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([Buffer.from("Alice (fedcba987654)"), null, []]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([Buffer.from("Alice (fedcba987654)"), null, []]) });
     assert.equal(store.get(h).announceName, "Alice (fedcba987654)", "another hash's hex is part of the name");
-    store.updateFromAnnounce(h, { appData: MsgPack.pack([Buffer.from("Bob (work)"), null, []]) });
+    store.updateFromAnnounce(h, { appData: msgpack.encode([Buffer.from("Bob (work)"), null, []]) });
     assert.equal(store.get(h).announceName, "Bob (work)");
     assert.match(methodBody("updateFromAnnounce(destHash, announce)"),
-        /LXMF\.displayNameFromAppData\(announce\.appData, destHash\)/, "the shipped call passes the announcing hash");
+        /readDeliveryAppData\(announce\.appData, \{ address: fromHex\(destHash\) \}\)/, "the shipped call passes the announcing hash");
 });
 
 test("§5.4 the old web announce suffix: rows migrated before the rule lose it once, and a name typed afterwards keeps it", () => {
@@ -239,7 +184,7 @@ test("§5.4 the old web announce suffix: rows migrated before the rule lose it o
         "a localName with the suffix was the old rename pre-fill (James, 2026-10-01): it yields, and the named announce heard since leaves no legacyName");
     assert.deepEqual([store.get(q).localName, store.get(q).legacyName, store.name(q)], [null, "Quinn", "Quinn"],
         "with nothing heard since, it is a legacyName, which the contact's first 0xD1 or named announce replaces");
-    store.updateFromAnnounce(q, { appData: MsgPack.pack([Buffer.from("Q"), null, []]) });
+    store.updateFromAnnounce(q, { appData: msgpack.encode([Buffer.from("Q"), null, []]) });
     assert.deepEqual([store.get(q).legacyName, store.name(q)], [null, "Q"], "replaced by the first named announce");
     assert.equal(store.get(other).localName, "Lou (0123456789ab)");
     assert.equal(s.sGet("ownHashSuffixStripped"), true, "recorded");
@@ -278,64 +223,120 @@ test("§5.1 rename: the field holds only the local name, Save untouched changes 
     assert.equal(store.get(h).messageName, "Provided", "re-adding keeps the names");
 });
 
-// ── §5.2 the identity store and the router's message handler ───────────────
+// ── §5.2 the identity store and the message handler ────────────────────────
 
-function recallFor({ contacts, device = null, distro = null }) {
-    return fn("recallLxmfIdentity", "sourceHash", {
-        Buffer, Identity, Destination,
-        IdMgr: { has: !!device, id: device },
-        ownLxmfDestinationHash: () => (device ? lxmfHash(device) : null),
-        DistroManager: { has: !!distro, identity: distro, lxmfDeliveryHash: distro ? lxmfHash(distro) : null },
-        ContactStore: contacts,
-    });
-}
+/** RnsClient's record methods (RECORD_METHODS) over the endpoint lib/lxmf
+ *  checks signatures with: `_rememberLxmfKey` gives it a key, as connect()
+ *  gives it every key of lxmfKeysToRemember, and `_knownIdentity` reads what
+ *  it holds for a source. */
+const keyHolder = (endpoint) => installMethods({ _endpoint: endpoint }, recordEnv(), RECORD_METHODS);
 
-test("the identity store: own identities and contact keys that bind to their hash, nothing else", () => {
+test("the identity store: own identities and contact keys that bind to their hash, nothing else", async () => {
     const store = contactStore(memory());
-    const alice = Identity.create(), mallory = Identity.create(), me = Identity.create(), distro = Identity.create();
-    store.add(lxmfHash(alice), false, alice.getPublicKey().toString("hex"));
+    const alice = await Identity.create(), mallory = await Identity.create(), me = await Identity.create(), distro = await Identity.create();
+    store.add(lxmfHash(alice), false, hex(alice.publicKey));
     // A key that does not produce the hash it is stored under (a pasted
     // lxma:// link with someone else's key) must never validate anything.
     const bob = "b0".repeat(16);
-    store.add(bob, false, mallory.getPublicKey().toString("hex"));
-    const recall = recallFor({ contacts: store, device: me, distro });
-    assert.equal(recall(Buffer.from(lxmfHash(alice), "hex")).getPublicKey().toString("hex"), alice.getPublicKey().toString("hex"));
-    assert.equal(recall(Buffer.from(bob, "hex")), null);
-    assert.equal(recall(Buffer.from(lxmfHash(me), "hex")), me);
-    assert.equal(recall(Buffer.from(lxmfHash(distro), "hex")), distro);
-    assert.equal(recall(Buffer.from("f".repeat(32), "hex")), null);
-    assert.match(app, /\nLXMessage\.recall = recallLxmfIdentity;\n/, "installed as the LXMF identity store");
+    store.add(bob, false, hex(mallory.publicKey));
+    // The keys connect() gives the endpoint, where lib/lxmf looks a
+    // message's source up (lxmfKeysToRemember; one it does not hold is
+    // "source unknown").
+    const keys = appFunction("lxmfKeysToRemember", {
+        IdMgr: { has: true, id: me }, DistroManager: { has: true, identity: distro }, ContactStore: store, fromHex, addressHexOf,
+    })();
+    assert.deepEqual(keys.map(hex).sort(), [alice, me, distro].map((id) => hex(id.publicKey)).sort(),
+        "the device's, the distro's and the contact's whose key makes its hash; never mallory's under bob's hash");
+    const held = keyHolder(new Medium().add("this device").endpoint);
+    for (const publicKey of keys) await held._rememberLxmfKey(publicKey);
+    const recall = (hash) => { const identity = held._knownIdentity(hash); return identity ? hex(identity.publicKey) : null; };
+    assert.equal(recall(lxmfHash(alice)), hex(alice.publicKey));
+    assert.equal(recall(bob), null);
+    assert.equal(recall(lxmfHash(me)), hex(me.publicKey));
+    assert.equal(recall(lxmfHash(distro)), hex(distro.publicKey));
+    assert.equal(recall("f".repeat(32)), null);
+    assert.match(methodBody("async connect()"), /\n\s*await this\._rememberLxmfKeys\(\);\n/, "given to the endpoint as the client connects");
+    assert.match(methodBody("async _rememberLxmfKeys()"), /for \(const publicKey of lxmfKeysToRemember\(\)\) \{\s*await this\._rememberLxmfKey\(publicKey, endpoint\);/,
+        "every key of lxmfKeysToRemember");
 });
 
-/** The body of connect()'s router message handler. */
-function messageHandler(env) {
-    const marker = `this._lxmfRouter.on("message", (lxmfMsg) => {`;
-    const start = app.indexOf(marker);
-    assert.notEqual(start, -1);
-    const [open, close] = braceMatch(start + marker.length - 1, "message handler");
-    const body = app.slice(open + 1, close).replaceAll("this.", "self.");
-    const names = Object.keys(env);
-    const f = new Function(...names, "self", "lxmfMsg", body);
-    return (self) => (lxmfMsg) => f(...names.map((n) => env[n]), self, lxmfMsg);
-}
-
-function makeReceiver(me) {
+/**
+ * A device `me` receiving: lib/lxmf's client (LxmfClient, on its own
+ * endpoint of an lxmf-tests/helpers.js Medium), each message it hands over
+ * taken as connect() takes it, one after another: the app's record of it
+ * (_recordOf), then the message handler (_takeLxmfMessage), as
+ * test_app_source's messageHandler runs them, over the real ContactStore
+ * and MsgStore. No privacy filter stands in front, as these tests are about
+ * the handler. The keys lib/lxmf checks signatures with are its endpoint's,
+ * given as the page gives them: lxmfKeysToRemember at the start,
+ * _rememberLxmfKey after (keyKnown). The group handler and the distro
+ * transfer are stubbed.
+ */
+async function makeReceiver(me) {
     const storage = memory();
     const ContactStore = contactStore(storage);
     const MsgStore = msgStore(storage);
-    const self = { _onMsg: [], _pendingTickets: new Map(), groups: [], transfers: [] };
+    const medium = new Medium();
+    const side = await addClient(medium, "this device", { identity: me });
+    const lxmf = side.client;
+    const self = { _onMsg: [], _pendingTickets: new Map(), groups: [], transfers: [], _endpoint: side.endpoint };
     self._handleGroupMessage = (...a) => self.groups.push(a);
     self._handleDistroIdentityTransfer = (...a) => self.transfers.push(a);
+    installMethods(self, recordEnv(), RECORD_METHODS);
+    // What the app's own work leaves in flight (a key handed to the
+    // endpoint without waiting), which settle() waits for.
+    const live = new Set();
+    const remember = self._rememberLxmfKey;
+    self._rememberLxmfKey = (...a) => {
+        const p = remember(...a);
+        live.add(p);
+        const done = () => live.delete(p);
+        p.then(done, done);
+        return p;
+    };
     const handle = messageHandler({
-        Buffer, LxmfSeen: { check: () => false }, Harness, console: quiet,
-        RnsClient: { ownHash: lxmfHash(me) }, LXMF, LXMessage, ContactStore, MsgStore,
-        decodeDisplayName: DN.decodePayload, sentTimeMs,
+        Harness, console: quiet, RnsClient: { ownHash: lxmfHash(me) }, ContactStore, MsgStore,
     })(self);
-    const recall = recallFor({ contacts: ContactStore, device: me });
-    /** Deliver `packed` (full packing) as the router would. */
-    const deliver = (packed) => handle(LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16), recall));
-    return { ContactStore, MsgStore, self, deliver, recall };
+    let chain = Promise.resolve();
+    const errors = [];
+    lxmf.on("message", (event) => {
+        chain = chain.then(() => handle(event)).catch((e) => { errors.push(e); });
+    });
+    const keys = appFunction("lxmfKeysToRemember", {
+        IdMgr: { has: true, id: me }, DistroManager: { has: false }, ContactStore, fromHex, addressHexOf,
+    })();
+    for (const publicKey of keys) await self._rememberLxmfKey(publicKey);
+    /** Waits until lib/lxmf, the handler and what the app started are done. */
+    async function settle() {
+        for (let i = 0; i < 1000; i++) {
+            const before = [chain, self._heldDecisions];
+            await new Promise((r) => setImmediate(r));
+            await medium.settle();
+            await chain;
+            await self._heldDecisions;
+            await Promise.allSettled([...live]);
+            if (before[0] === chain && before[1] === self._heldDecisions && live.size === 0) {
+                if (errors.length) throw errors.shift();
+                return;
+            }
+        }
+        throw new Error("the receiver did not settle");
+    }
+    /** Deliver `packed` (a full packing, or a promise of one) as an
+     *  opportunistic packet to lib/lxmf's lxmf.delivery destination. */
+    const deliver = async (packed) => {
+        packed = await packed;
+        await settle();
+        lxmf.delivery.emit("packet", { plaintext: Uint8Array.from(packed.subarray(16)), hops: 1, prove: async () => {} });
+        await settle();
+    };
+    return { ContactStore, MsgStore, self, deliver, settle, lxmf, medium, endpoint: side.endpoint, address: lxmf.addressHex };
 }
+
+/** `identity`'s key reaches lib/lxmf (_rememberLxmfKey: the endpoint holds
+ *  it from now on, as after an announce, or a contact added with it), so
+ *  its messages are checked under it from the next one on. */
+const keyKnown = (r, identity) => r.self._rememberLxmfKey(identity.publicKey);
 
 /** LXMF timestamps (seconds) that always move forward: §5.2 takes a name
  *  only from a message newer than the last, and two messages packed in the
@@ -343,63 +344,59 @@ function makeReceiver(me) {
 let clock = Date.now() / 1000;
 const tick = () => (clock += 1);
 
+/** A message's full packing (lib/lxmf packMessage: test_group_net.mjs lxm). */
 function lxm(from, to, content, fields, signer = from, timestamp = tick()) {
-    const m = new LXMessage();
-    m.timestamp = timestamp;
-    m.sourceHash = Buffer.from(lxmfHash(from), "hex");
-    m.destinationHash = Buffer.from(lxmfHash(to), "hex");
-    m.title = "";
-    m.content = content;
-    m.fields = fields;
-    return m.pack(signer, false);
+    return packedLxm(from, to, content, fields, { signer, timestamp });
 }
 const named = (name) => new Map([[0xD1, new Map([[0, Buffer.from(name)]])]]);
 
-test("§5.2 direct messages: validated sets and clears, unknown fills only an empty name, invalid is ignored", () => {
-    const me = Identity.create(), alice = Identity.create(), mallory = Identity.create();
-    const r = makeReceiver(me);
+test("§5.2 direct messages: validated sets and clears, unknown fills only an empty name, invalid is ignored", async () => {
+    const me = await Identity.create(), alice = await Identity.create(), mallory = await Identity.create();
+    const r = await makeReceiver(me);
     const A = lxmfHash(alice);
 
     // First message from a stranger: no key yet, so the source is unknown.
-    r.deliver(lxm(alice, me, "hi", named("Alice")));
+    await r.deliver(lxm(alice, me, "hi", named("Alice")));
     assert.equal(r.ContactStore.get(A).messageName, "Alice", "unknown source fills the empty name");
-    r.deliver(lxm(alice, me, "hi again", named("Alicia")));
+    await r.deliver(lxm(alice, me, "hi again", named("Alicia")));
     assert.equal(r.ContactStore.get(A).messageName, "Alice", "unknown source never replaces one");
-    r.deliver(lxm(alice, me, "clear?", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]])));
+    await r.deliver(lxm(alice, me, "clear?", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]])));
     assert.equal(r.ContactStore.get(A).messageName, "Alice", "unknown source never clears");
 
     // The key arrives (announce or path response): now validated.
-    r.ContactStore.get(A).publicKey = alice.getPublicKey().toString("hex");
-    r.deliver(lxm(alice, me, "renamed", named("Alicia")));
+    r.ContactStore.get(A).publicKey = hex(alice.publicKey);
+    await keyKnown(r, alice);
+    await r.deliver(lxm(alice, me, "renamed", named("Alicia")));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia", "validated replaces");
-    r.deliver(lxm(alice, me, "forged", named("Mallory"), mallory));
+    await r.deliver(lxm(alice, me, "forged", named("Mallory"), mallory));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia", "an invalid signature changes nothing");
     assert.equal(r.MsgStore.get(A).filter((m) => m.dir === "in").length, 5, "every message is still kept, as the reference keeps it");
-    r.deliver(lxm(alice, me, "no field", new Map()));
+    await r.deliver(lxm(alice, me, "no field", new Map()));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia", "absent changes nothing");
-    r.deliver(lxm(alice, me, "clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]])));
+    await r.deliver(lxm(alice, me, "clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]])));
     assert.equal(r.ContactStore.get(A).messageName, null, "validated clear");
-    r.deliver(lxm(alice, me, "dict", new Map([[0xD1, new Map([["x", 1]])], [0x10, "Old"]])));
+    await r.deliver(lxm(alice, me, "dict", new Map([[0xD1, new Map([["x", 1]])], [0x10, "Old"]])));
     assert.equal(r.ContactStore.get(A).messageName, null, "a Map is never a name; 0x10 is not read");
 });
 
-test("§5.2 group messages name the LXMF source before the group branch (audit H11)", () => {
-    const me = Identity.create(), bob = Identity.create();
-    const r = makeReceiver(me);
+test("§5.2 group messages name the LXMF source before the group branch (audit H11)", async () => {
+    const me = await Identity.create(), bob = await Identity.create();
+    const r = await makeReceiver(me);
     const B = lxmfHash(bob);
-    r.ContactStore.add(B, false, bob.getPublicKey().toString("hex"));
+    r.ContactStore.add(B, false, hex(bob.publicKey));
+    await keyKnown(r, bob);
     const fields = new Map([[0xD1, new Map([[0, Buffer.from("Bob")]])], [GROUP_FIELDS.GROUP_ID, "9".repeat(32)], [GROUP_FIELDS.GROUP_SENDER, B]]);
-    r.deliver(lxm(bob, me, "group hello", fields));
+    await r.deliver(lxm(bob, me, "group hello", fields));
     assert.equal(r.self.groups.length, 1, "handed to the group handler");
     assert.equal(r.ContactStore.get(B).messageName, "Bob");
     assert.equal(r.MsgStore.get(B).length, 0, "and not stored as a DM");
 });
 
-test("§5.2 the router's handler creates no row for a sender it has none for; the group branch decides", () => {
-    const me = Identity.create(), carol = Identity.create();
-    const r = makeReceiver(me);
+test("§5.2 the router's handler creates no row for a sender it has none for; the group branch decides", async () => {
+    const me = await Identity.create(), carol = await Identity.create();
+    const r = await makeReceiver(me);
     const fields = new Map([[0xD1, new Map([[0, Buffer.from("Carol")]])], [GROUP_FIELDS.GROUP_ID, "9".repeat(32)]]);
-    r.deliver(lxm(carol, me, "group hello", fields));
+    await r.deliver(lxm(carol, me, "group hello", fields));
     assert.equal(r.self.groups.length, 1);
     assert.equal(r.ContactStore.get(lxmfHash(carol)), null, "a message the group branch may still drop plants nothing");
 });
@@ -507,7 +504,7 @@ test("the group invite notice and the distro import prompt name the sender throu
     // arrives, or once its key is here (a held one).
     assert.match(handler, /this\._takeGroupStatusChange\(lxmfMsg, groupId, srcHash, groupAction, lxmfMsg\)/);
     assert.match(methodBody("_takeGroupStatusChange(lxmfMsg, groupId, src, action, event = null)"), /this\._applyGroupStatusChange\(groupId, src, action, event, packedMessage\(lxmfMsg\)\)/);
-    assert.match(methodBody("_decideHeldGroupChanges()"), /this\._applyGroupStatusChange\(entry\.groupId, entry\.src, entry\.action, null, packedHeld\(entry\)\)/);
+    assert.match(methodBody("async _decideHeldGroupChangesNow()"), /this\._applyGroupStatusChange\(entry\.groupId, entry\.src, entry\.action, null, packedHeld\(entry\)\)/);
     assert.match(methodBody("_applyGroupStatusChange(groupId, src, action, event = null, packed = null)"),
         /else GroupMsgStore\.addSystem\(groupId, action === "leave" \? "left the group" : "joined the group", src\)/);
     const transfer = methodBody("_handleDistroIdentityTransfer(lxmfMsg, srcHash, privateKeyHex)");
@@ -576,115 +573,166 @@ test("§6 Settings shows the three names with the spec's text; the stale announc
 
 // ── §4.1 sending DMs ───────────────────────────────────────────────────────
 
+/** RnsClient._lxmf, the send edge: what the app hands lib/lxmf's `send`
+ *  is recorded (`sent`: the message, how it is to go, its bytes, and the
+ *  OutgoingMessage the app follows) instead of sent. The test tells it as
+ *  lib/lxmf would: delivered (`_deliveredBy`, a direct proof), or sent
+ *  (`_sent`, the propagation node took it). */
+function lxmfEdge(me) {
+    const sent = [];
+    const waiting = new Set();
+    return {
+        sent,
+        addressHex: lxmfHash(me),
+        send(message, { method = "auto" } = {}) {
+            const outgoing = new OutgoingMessage(message);
+            outgoing.methods.push(method === "propagated" ? "propagated" : "direct");
+            sent.push({ message, method, outgoing, bytes: Buffer.from(message.packed) });
+            for (const check of [...waiting]) check();
+            return outgoing;
+        },
+        /** Resolves once `count` messages have been handed over. */
+        sending(count) {
+            return new Promise((resolve, reject) => {
+                const check = () => {
+                    if (sent.length < count) return;
+                    waiting.delete(check);
+                    clearTimeout(guard);
+                    resolve();
+                };
+                const guard = setTimeout(() => { waiting.delete(check); reject(new Error(`${sent.length} of ${count} messages were handed to lib/lxmf`)); }, 5000);
+                waiting.add(check);
+                check();
+            });
+        },
+    };
+}
+
 function makeSender({ me, messageName = "Alice", storage = memory() }) {
     const MsgStore = msgStore(storage);
     const ledger = new NameLedger({ get: storage.sGet, set: storage.sSet });
     const timers = [];
-    const direct = [];
-    const copies = [];
+    const edge = lxmfEdge(me);
     const env = {
-        MsgStore, Harness, Identity, Buffer, Destination, LXMessage, Link, Packet, console: quiet,
+        MsgStore, Harness, Buffer, console: quiet, Date, fromHex,
         IdMgr: { id: me },
         ContactStore: { setReachable() {}, propagationDelay: () => 5 },
         setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; },
         clearTimeout() {},
         applyDisplayName: DN.applyToFields,
         NameLedgerStore: ledger, OwnNames: { message: messageName },
+        Field, packMessage, newNotificationTicket, setAttachmentFields, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure,
+        LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
     };
     const self = {
-        _onMsg: [], _pendingTickets: new Map(), _pendingPacketHashes: new Map(), _pendingTimeouts: new Map(),
+        _onMsg: [], _pendingTickets: new Map(), _pendingTimeouts: new Map(),
         _sendTransfers: new SendTransfers(), _onSendProgress: [],
         _cfg: { propagationNodeHash: "b".repeat(32) },
         sendingIdentity: () => ({ identity: me, hash: lxmfHash(me), isDistro: false }),
-        _rns: {
-            registerDestination: (identity) => {
-                const hash = Destination.hash(identity, "lxmf", "delivery");
-                return { hash, send: (data) => { direct.push(Buffer.concat([hash, data])); return Buffer.alloc(32, direct.length); } };
-            },
-            sendData() {},
-        },
-        _sendOverPeerLink: () => assert.fail("short messages go as one packet"),
-        _ensurePropagationLink: async () => ({ status: Link.ACTIVE, sendResource: async () => {} }),
-        _buildPropagationPacked: async (packed) => { copies.push(packed); return Buffer.alloc(Link.MDU + 1); },
+        _lxmf: edge,
+        // The recipient's key, given to lib/lxmf's endpoint before each send.
+        _rememberLxmfKey: async () => {},
+        // Text only: no attachment's bytes to read.
+        _attachmentFieldNow: () => null,
     };
-    for (const signature of [
-        "_dispatchMessage(contact, outMsg)",
-        "_sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
+    install(self, env, [
+        "async _dispatchMessage(contact, outMsg)",
+        "async _sendPacket(contactHash, publicKeyHex, content, messageId, onProof, onError)",
         "async _propagateMessage(contact, outMsg)", "_signerFor(srcHash)",
+        "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
+        "_followTransfer(outgoing, convHash, msgId, leg)",
         "_decideMessageName(sourceHex, recipientHex)", "_recordNameDelivered(contactHash, msgId)",
         "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
-        "_sendWithProgress(link, data, convHash, msgId, label)",
-    ]) self[methodName(signature)] = compile(signature, env)(self);
-    const send = (contact, content) => {
+    ]);
+    // _dispatchMessage starts the propagated copy and does not wait for it.
+    const copying = [];
+    const propagate = self._propagateMessage;
+    self._propagateMessage = (...a) => { const p = propagate(...a); copying.push(p); return p; };
+    const send = async (contact, content) => {
         const record = MsgStore.add(contact.destHash, { dir: "out", content, status: "sending", srcHash: lxmfHash(me), destHash: contact.destHash });
-        self._dispatchMessage(contact, record);
+        await self._dispatchMessage(contact, record);
         return record;
     };
-    const prove = () => { for (const [key, p] of [...self._pendingPacketHashes]) { self._pendingPacketHashes.delete(key); p.onProof(p.messageId); } };
-    return { self, MsgStore, ledger, timers, direct, copies, send, prove };
+    /** Every direct message delivered (its proof), and every propagated copy taken by the node. */
+    const prove = () => { for (const s of edge.sent) if (s.method !== "propagated") s.outgoing._deliveredBy("direct"); };
+    const proveCopies = () => { for (const s of edge.sent) if (s.method === "propagated") s.outgoing._sent(); };
+    return {
+        self, MsgStore, ledger, timers, edge, send, prove, proveCopies,
+        /** What went directly, and the propagated copies: their full packings. */
+        get direct() { return edge.sent.filter((s) => s.method !== "propagated").map((s) => s.bytes); },
+        get copies() { return edge.sent.filter((s) => s.method === "propagated").map((s) => s.bytes); },
+        /** The copies the propagation delay started, handed to lib/lxmf. */
+        propagating: () => Promise.all(copying),
+    };
 }
-const nameIn = (packed) => DN.decodeField(MsgPack.unpack(packed.subarray(96))[3]);
-const hashOf = (packed) => LXMessage.fromBytes(packed.subarray(16), packed.subarray(0, 16)).hash.toString("hex");
+/** The 0xD1 a message carries, as its recipient reads it (from the payload's bytes). */
+const nameIn = (packed) => DN.decodePayload(packed.subarray(96));
+const hashOf = async (packed) => (await readMessage(Uint8Array.from(packed))).hashHex;
 
-test("§4.1 a DM carries the Message Display Name as bin until a delivery confirms it (audit H5)", () => {
-    const me = Identity.create(), peer = Identity.create();
-    const contact = { destHash: lxmfHash(peer), publicKey: peer.getPublicKey().toString("hex"), isDistro: false };
+test("§4.1 a DM carries the Message Display Name as bin until a delivery confirms it (audit H5)", async () => {
+    const me = await Identity.create(), peer = await Identity.create();
+    const contact = { destHash: lxmfHash(peer), publicKey: hex(peer.publicKey), isDistro: false };
     const s = makeSender({ me });
-    s.send(contact, "first");
+    await s.send(contact, "first");
     assert.deepEqual(nameIn(s.direct[0]), DN.nameState("Alice"));
-    assert.equal(MsgPack.unpack(s.direct[0].subarray(96))[3].get(0xD1).get(0).constructor.name, "Buffer", "bin, not str");
+    const value = msgpack.decode(s.direct[0].subarray(96))[3].get(0xD1).get(0);
+    assert.ok(value instanceof Uint8Array, "bin, not str");
     assert.equal(s.direct[0].subarray(-11).toString("hex"), "ccd18100c405416c696365",
         "the payload ends with the Retichat field after the ticket: {0xD1: {0: bin}}, one-byte key 0");
-    s.send(contact, "second, before any proof");
+    await s.send(contact, "second, before any proof");
     assert.deepEqual(nameIn(s.direct[1]), DN.nameState("Alice"), "nothing confirmed yet: still sent");
     s.prove();
     assert.equal(s.ledger.lookup(lxmfHash(me), contact.destHash).digest, DN.digestHex("Alice"), "recorded on DELIVERED");
-    s.send(contact, "third");
+    await s.send(contact, "third");
     assert.equal(nameIn(s.direct[2]).state, "absent", "confirmed: no name");
 });
 
 test("§4.1 the propagated copy carries the same decision, so the same bytes and hash", async () => {
-    const me = Identity.create(), peer = Identity.create();
-    const contact = { destHash: lxmfHash(peer), publicKey: peer.getPublicKey().toString("hex"), isDistro: false };
+    const me = await Identity.create(), peer = await Identity.create();
+    const contact = { destHash: lxmfHash(peer), publicKey: hex(peer.publicKey), isDistro: false };
     const s = makeSender({ me });
-    const record = s.send(contact, "twice");
+    const record = await s.send(contact, "twice");
     await s.timers.find((t) => t.ms === 5000).f();
+    await s.propagating();
     assert.equal(s.copies.length, 1);
     assert.ok(s.copies[0].equals(s.direct[0]), "byte-identical");
-    assert.equal(hashOf(s.copies[0]), hashOf(s.direct[0]), "LxmfSeen sees one message");
+    assert.equal(await hashOf(s.copies[0]), await hashOf(s.direct[0]), "lib/lxmf's seen hashes see one message");
     assert.deepEqual(s.MsgStore.get(contact.destHash).find((m) => m.id === record.id).lxmfName, DN.nameState("Alice"),
         "the decision is on the record");
+    s.proveCopies();
+    assert.equal(s.MsgStore.get(contact.destHash).find((m) => m.id === record.id).status, "propagated", "the node took the copy");
     assert.equal(s.ledger.lookup(lxmfHash(me), contact.destHash), null, "a propagated copy never records");
 });
 
 test("§4.1 a distro address gets the name on its propagated copy too", async () => {
-    const me = Identity.create(), peer = Identity.create();
-    const contact = { destHash: lxmfHash(peer), publicKey: peer.getPublicKey().toString("hex"), isDistro: true };
+    const me = await Identity.create(), peer = await Identity.create();
+    const contact = { destHash: lxmfHash(peer), publicKey: hex(peer.publicKey), isDistro: true };
     const s = makeSender({ me });
-    s.send(contact, "to a distro");
+    await s.send(contact, "to a distro");
     await s.timers.find((t) => t.ms === 5000).f(); // the stub's propagation delay
+    await s.propagating();
     assert.equal(s.direct.length, 0);
     assert.deepEqual(nameIn(s.copies[0]), DN.nameState("Alice"));
 });
 
-test("§4.1 with no Message Display Name nothing is sent, and a name once delivered is cleared once", () => {
-    const me = Identity.create(), peer = Identity.create();
-    const contact = { destHash: lxmfHash(peer), publicKey: peer.getPublicKey().toString("hex"), isDistro: false };
+test("§4.1 with no Message Display Name nothing is sent, and a name once delivered is cleared once", async () => {
+    const me = await Identity.create(), peer = await Identity.create();
+    const contact = { destHash: lxmfHash(peer), publicKey: hex(peer.publicKey), isDistro: false };
     const storage = memory();
     const unnamed = makeSender({ me, messageName: null, storage });
-    unnamed.send(contact, "anonymous");
+    await unnamed.send(contact, "anonymous");
     assert.equal(nameIn(unnamed.direct[0]).state, "absent");
     unnamed.ledger.recordDelivered(lxmfHash(me), contact.destHash, DN.nameState("Old"), nowSecs());
     const again = makeSender({ me, messageName: null, storage });
-    again.send(contact, "cleared");
+    await again.send(contact, "cleared");
     assert.equal(nameIn(again.direct[0]).state, "clear", "an empty 0xD1");
     again.prove();
-    again.send(contact, "after");
+    await again.send(contact, "after");
     assert.equal(nameIn(again.direct[1]).state, "absent", "once");
 });
 
 test("§4.1 messages to one's own devices never carry a name", () => {
-    for (const sig of ["async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "_sendDistroViaLxmf()"]) {
+    for (const sig of ["async _sendDistroSentCopy(recipientHex, title, content, sent = null)", "async _sendDistroViaLxmf()"]) {
         assert.doesNotMatch(methodBody(sig), /applyDisplayName|_decideMessageName|0xD1/, sig);
     }
 });
@@ -692,76 +740,73 @@ test("§4.1 messages to one's own devices never carry a name", () => {
 // ── §4.1 group envelopes ───────────────────────────────────────────────────
 
 test("§4.1 group envelopes (invites included) carry the name per member; only a direct delivery records it", async () => {
-    const me = Identity.create(), member = Identity.create();
+    const me = await Identity.create(), member = await Identity.create();
     const memberHash = lxmfHash(member);
-    const contact = { destHash: memberHash, publicKey: member.getPublicKey().toString("hex") };
+    const contact = { destHash: memberHash, publicKey: hex(member.publicKey) };
     const storage = memory();
     const ledger = new NameLedger({ get: storage.sGet, set: storage.sSet });
     const env = {
         ContactStore: { get: () => contact, add: () => contact, keep: () => contact },
-        Identity, Buffer, Destination, LXMessage, applyGroupFields, GroupDeliveryEvidence, Link, console: quiet,
+        Buffer, Date, fromHex, Field, reactionField, packMessage, applyGroupFields, GroupDeliveryEvidence, crypto: globalThis.crypto, console: quiet,
         IdMgr: { id: me }, applyDisplayName: DN.applyToFields, NameLedgerStore: ledger, OwnNames: { message: "Me" },
     };
-    const direct = [];
+    const edge = lxmfEdge(me);
     const self = {
-        _pendingPacketHashes: new Map(),
-        _lxmfRouter: { destination: { hash: Destination.hash(me, "lxmf", "delivery") } },
-        _rns: { registerDestination: (identity) => ({ hash: Destination.hash(identity, "lxmf", "delivery") }) },
+        _lxmf: edge,
+        _rememberLxmfKey: async () => {},
         _groupFallbacks: { schedule() { return true; }, prove() {} },
-        _ensureGroupLink: async () => ({ link: { send: (bytes) => { direct.push(bytes); return { packetHash: Buffer.alloc(32, direct.length) }; } } }),
     };
-    for (const signature of [
+    install(self, env, [
         "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-        "_deliverGroupEnvelope(memberHash, fullLxmfBytes, publicKeyHex, onDelivered = null)",
+        "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
         "_decideMessageName(sourceHex, recipientHex)",
-    ]) self[methodName(signature)] = compile(signature, env)(self);
+    ]);
 
     const invite = self._sendGroupEnvelope(memberHash, "", { groupId: "9".repeat(32), groupAction: "invite", groupSender: lxmfHash(me) });
-    await new Promise((r) => setTimeout(r, 0));
-    assert.deepEqual(nameIn(direct[0]), DN.nameState("Me"), "the invite carries the name");
+    await edge.sending(1);
+    assert.deepEqual(nameIn(edge.sent[0].bytes), DN.nameState("Me"), "the invite carries the name");
+    assert.equal(edge.sent[0].method, "direct");
     assert.equal(ledger.lookup(lxmfHash(me), memberHash), null);
-    const [[, pending]] = self._pendingPacketHashes;
-    pending.onProof();
+    edge.sent[0].outgoing._deliveredBy("direct");
     await invite;
     assert.equal(ledger.lookup(lxmfHash(me), memberHash).digest, DN.digestHex("Me"), "direct proof records");
-    self._sendGroupEnvelope(memberHash, "hello", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(nameIn(direct[1]).state, "absent");
-    assert.match(methodBody("_deliverGroupEnvelope(memberHash, fullLxmfBytes, publicKeyHex, onDelivered = null)"),
+    void self._sendGroupEnvelope(memberHash, "hello", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
+    await edge.sending(2);
+    assert.equal(nameIn(edge.sent[1].bytes).state, "absent");
+    assert.match(methodBody("_deliverGroupEnvelope(memberHash, message, onDelivered = null)"),
         /if \(method === "direct" && onDelivered\) onDelivered\(\);/, "never on a propagation fulfil");
 });
 
 test("§10 the group envelope: old fields now, the 0xD1 map after the switch; the app reads both back the same", async () => {
-    const me = Identity.create(), member = Identity.create();
+    const me = await Identity.create(), member = await Identity.create();
     const memberHash = lxmfHash(member);
-    const contact = { destHash: memberHash, publicKey: member.getPublicKey().toString("hex") };
+    const contact = { destHash: memberHash, publicKey: hex(member.publicKey) };
     const sendWith = async (groupFields) => {
         const storage = memory();
         const env = {
             ContactStore: { get: () => contact, add: () => contact, keep: () => contact },
-            Identity, Buffer, Destination, LXMessage, applyGroupFields: groupFields, GroupDeliveryEvidence, Link,
-            console: quiet, IdMgr: { id: me }, applyDisplayName: DN.applyToFields,
+            Buffer, Date, fromHex, Field, reactionField, packMessage, applyGroupFields: groupFields, GroupDeliveryEvidence,
+            crypto: globalThis.crypto, console: quiet, IdMgr: { id: me }, applyDisplayName: DN.applyToFields,
             NameLedgerStore: new NameLedger({ get: storage.sGet, set: storage.sSet }), OwnNames: { message: "Me" },
         };
-        const direct = [];
+        const edge = lxmfEdge(me);
         const self = {
-            _pendingPacketHashes: new Map(),
-            _lxmfRouter: { destination: { hash: Destination.hash(me, "lxmf", "delivery") } },
-            _rns: { registerDestination: (identity) => ({ hash: Destination.hash(identity, "lxmf", "delivery") }) },
+            _lxmf: edge,
+            _rememberLxmfKey: async () => {},
             _groupFallbacks: { schedule() { return true; }, prove() {} },
-            _ensureGroupLink: async () => ({ link: { send: (bytes) => { direct.push(bytes); return { packetHash: Buffer.alloc(32, direct.length) }; } } }),
         };
-        for (const signature of [
+        install(self, env, [
             "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-            "_deliverGroupEnvelope(memberHash, fullLxmfBytes, publicKeyHex, onDelivered = null)",
+            "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
             "_decideMessageName(sourceHex, recipientHex)",
-        ]) self[methodName(signature)] = compile(signature, env)(self);
-        self._sendGroupEnvelope(memberHash, "", {
+        ]);
+        void self._sendGroupEnvelope(memberHash, "", {
             groupId: "9".repeat(32), groupAction: "relay_req", groupSender: lxmfHash(me),
             groupRelaySeen: `${"1".repeat(32)},${"2".repeat(32)}`, groupRelayDone: false,
         });
-        await new Promise((r) => setTimeout(r, 0));
-        const received = LXMessage.fromBytes(direct[0].subarray(16), direct[0].subarray(0, 16), () => me);
+        await edge.sending(1);
+        // As the member's app records it: read by lib/lxmf, checked under the sender's key.
+        const received = await recordOf(edge.sent[0].bytes, me);
         assert.equal(received.signatureValidated, true);
         return received;
     };
@@ -776,7 +821,7 @@ test("§10 the group envelope: old fields now, the 0xD1 map after the switch; th
         "the app sends the form GROUP_ENTRIES_IN_RETICHAT_FIELD selects (false until the switch)");
     for (const received of [oldForm, newForm, shipped]) {
         assert.deepEqual(received.displayName, DN.nameState("Me"));
-        const g = LXMessage.extractGroupFields(received.fields);
+        const g = received.groupInfo;
         assert.equal(g.groupId, "9".repeat(32));
         assert.equal(g.groupAction, "relay_req");
         assert.equal(g.groupSender, lxmfHash(me));
@@ -787,45 +832,31 @@ test("§10 the group envelope: old fields now, the 0xD1 map after the switch; th
 
 // ── §5.2 the distro path ───────────────────────────────────────────────────
 
-test("§5.2 a message unwrapped from the distro names its sender by the same table", () => {
-    const distro = Identity.create(), alice = Identity.create(), mallory = Identity.create();
-    const D = Buffer.from(lxmfHash(distro), "hex");
-    const storage = memory();
-    const ContactStore = contactStore(storage);
+test("§5.2 a message unwrapped from the distro names its sender by the same table", async () => {
+    const distro = await Identity.create(), alice = await Identity.create(), mallory = await Identity.create();
+    const D = lxmfHash(distro);
+    // A device holding the distro (test_group_net.mjs): its Distro path
+    // (_handleDistroBlob) over the real stores, the signature checked under
+    // the key its endpoint holds for the source (_recordOfRead).
+    const u = await groupClient({ distro });
     const A = lxmfHash(alice);
-    ContactStore.add(A, false, alice.getPublicKey().toString("hex"));
-    const recall = recallFor({ contacts: ContactStore, distro });
-    const body = methodBody("_handleDistroBlob(distroHash, blob)").replaceAll("this.", "self.");
-    const env = {
-        DistroManager: { has: true, identity: distro, lxmfDeliveryHash: lxmfHash(distro) },
-        MsgPack, Buffer, DistroSeen: { check: () => false }, Harness, ContactStore, MsgStore: msgStore(storage),
-        LXMF, Cryptography, ownLxmfDestinationHash: () => "e".repeat(32), decodeDisplayName: DN.decodePayload,
-        console: quiet, sentTimeMs,
-        LXMessage: new Proxy(LXMessage, { get: (t, k) => (k === "verify"
-            ? (d, s, sig, p) => LXMessage.verify(d, s, sig, p, recall) : t[k]) }),
-    };
-    const run = new Function(...Object.keys(env), "self", "distroHash", "blob", body);
-    const self = { ownHash: "e".repeat(32), _pendingTickets: new Map(), _onMsg: [], _learnDistroSibling() {} };
-    const blob = (signer, name, timestamp = tick()) => {
-        const m = new LXMessage();
-        m.timestamp = timestamp;
-        m.sourceHash = Buffer.from(A, "hex"); m.destinationHash = D; m.title = ""; m.content = "via distro";
-        m.fields = named(name);
-        const packed = m.pack(signer, false);
-        return Buffer.concat([D, distro.encrypt(packed.subarray(16))]);
-    };
-    assert.equal(run(...Object.values(env), self, null, blob(alice, "Alice")), true);
-    assert.equal(ContactStore.get(A).messageName, "Alice", "validated");
-    assert.equal(run(...Object.values(env), self, null, blob(mallory, "Mallory")), true);
-    assert.equal(ContactStore.get(A).messageName, "Alice", "a forged signature is ignored");
+    u.ContactStore.add(A, false, hex(alice.publicKey));
+    await u.self._rememberLxmfKey(alice.publicKey);
+    const blob = (signer, name, timestamp = tick()) => lxm(alice, D, "via distro", named(name), signer, timestamp);
+    await u.receiveDistro(await blob(alice, "Alice"));
+    assert.equal(u.distroKept.at(-1), true);
+    assert.equal(u.ContactStore.get(A).messageName, "Alice", "validated");
+    await u.receiveDistro(await blob(mallory, "Mallory"));
+    assert.equal(u.distroKept.at(-1), true);
+    assert.equal(u.ContactStore.get(A).messageName, "Alice", "a forged signature is ignored");
 
     // §5.2 order on the distro path: the LXMF timestamp of the unwrapped
     // message, not the time it was pulled.
     const t = tick() + 1000;
-    run(...Object.values(env), self, null, blob(alice, "Alicia", t));
-    assert.deepEqual([ContactStore.get(A).messageName, ContactStore.get(A).messageNameAt], ["Alicia", t]);
-    run(...Object.values(env), self, null, blob(alice, "Alice again", t - 500));
-    assert.equal(ContactStore.get(A).messageName, "Alicia", "an older message pulled late does not undo a newer name");
+    await u.receiveDistro(await blob(alice, "Alicia", t));
+    assert.deepEqual([u.ContactStore.get(A).messageName, u.ContactStore.get(A).messageNameAt], ["Alicia", t]);
+    await u.receiveDistro(await blob(alice, "Alice again", t - 500));
+    assert.equal(u.ContactStore.get(A).messageName, "Alicia", "an older message pulled late does not undo a newer name");
 });
 
 // ── channels: §2.3 binding, §5.2 channel names, §4.2 posting ───────────────
@@ -851,45 +882,47 @@ function makeChannelReceiver(me, log = quiet) {
         ...stores,
     };
     const self = { _channelPublishes: new ChannelPublishes(), _onMsg: [], channelOnScreen: () => null };
-    const handle = compile("_handleChannelPacket(packetData)", env)(self);
+    const handle = compile("async _handleChannelPacket(packetData)", env)(self);
     return { handle, ContactStore, posts, ...stores };
 }
 
-test("§2.3 a channel post that fails the key binding is dropped and plants no key (audit H3)", () => {
-    const me = Identity.create(), alice = Identity.create(), mallory = Identity.create();
+test("§2.3 a channel post that fails the key binding is dropped and plants no key (audit H3)", async () => {
+    const me = await Identity.create(), alice = await Identity.create(), mallory = await Identity.create();
     const r = makeChannelReceiver(me);
-    const destHash = channelDeliveryHash(CHANNEL);
-    const payload = MsgPack.pack([Date.now() / 1000, Buffer.alloc(0), Buffer.from("I am Alice"), named("Alice")]);
-    const hashed = Buffer.concat([destHash, Buffer.from(lxmfHash(alice), "hex"), payload]);
-    const signature = mallory.sign(Buffer.concat([hashed, Cryptography.fullHash(hashed)]));
-    const plain = Buffer.concat([Buffer.from("RTID"), mallory.getPublicKey(), Buffer.from(lxmfHash(alice), "hex"), signature, payload]);
-    const { identity, hash } = channelIdentity(CHANNEL);
-    assert.equal(r.handle(Buffer.concat([hash, identity.encrypt(plain)])), false);
+    const destHash = await channelDeliveryHash(CHANNEL);
+    const payload = msgpack.encode([msgpack.float64(Date.now() / 1000), new Uint8Array(0), utf8("I am Alice"), named("Alice")]);
+    const hashed = concat(destHash, fromHex(lxmfHash(alice)), payload);
+    const signature = await mallory.sign(concat(hashed, sha256(hashed)));
+    const plain = concat(utf8("RTID"), mallory.publicKey, fromHex(lxmfHash(alice)), signature, payload);
+    const { identity, hash } = await channelIdentity(CHANNEL);
+    assert.equal(await r.handle(Buffer.concat([hash, await identity.encrypt(plain)])), false);
     assert.equal(r.ContactStore.get(lxmfHash(alice)), null, "no contact, no key under Alice's hash");
     assert.equal(r.posts.length, 0);
 });
 
-test("SPEC §17.14 \"Repeated keys\": a channel post whose payload repeats a key is refused whole, as LXMF-rust's channel unpack refuses it, with one line: nothing stored, no key or name remembered; the same post without the repeat is kept", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("SPEC §17.14 \"Repeated keys\": a channel post whose payload repeats a key is refused whole, as LXMF-rust's channel unpack refuses it, with one line: nothing stored, no key or name remembered; the same post without the repeat is kept", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const lines = [];
     const push = (...a) => lines.push(a.map(String).join(" "));
     const r = makeChannelReceiver(me, { log: push, warn: push, error: push });
     const A = lxmfHash(alice);
-    const post = (fieldsHex) => {
-        const destHash = channelDeliveryHash(CHANNEL);
-        const payload = Buffer.concat([Buffer.from([0x94]), MsgPack.pack(Date.now() / 1000), MsgPack.pack(Buffer.alloc(0)), MsgPack.pack(Buffer.from("hello")), Buffer.from(fieldsHex, "hex")]);
-        const hashed = Buffer.concat([destHash, Buffer.from(A, "hex"), payload]);
-        const signature = alice.sign(Buffer.concat([hashed, Cryptography.fullHash(hashed)]));
-        const plain = Buffer.concat([Buffer.from("RTID"), alice.getPublicKey(), Buffer.from(A, "hex"), signature, payload]);
-        const { identity, hash } = channelIdentity(CHANNEL);
-        return Buffer.concat([hash, identity.encrypt(plain)]);
+    const post = async (fieldsHex) => {
+        const destHash = await channelDeliveryHash(CHANNEL);
+        const payload = concat(Uint8Array.of(0x94), msgpack.encode(msgpack.float64(Date.now() / 1000)), msgpack.encode(new Uint8Array(0)),
+            msgpack.encode(utf8("hello")), fromHex(fieldsHex));
+        const hashed = concat(destHash, fromHex(A), payload);
+        const signature = await alice.sign(concat(hashed, sha256(hashed)));
+        const plain = concat(utf8("RTID"), alice.publicKey, fromHex(A), signature, payload);
+        const { identity, hash } = await channelIdentity(CHANNEL);
+        return Buffer.concat([hash, await identity.encrypt(plain)]);
     };
     // { 0xD1: { 0: bin "Pseud" }, 0x0F: "a", 0x0F: "b" }
+    const repeated = await post("83" + "ccd1" + "81" + "00" + "c405" + Buffer.from("Pseud").toString("hex") + "cc0f" + "a161" + "cc0f" + "a162");
     const saved = { log: console.log, warn: console.warn, error: console.error };
     Object.assign(console, { log: push, warn: push, error: push });
     let kept;
     try {
-        kept = r.handle(post("83" + "ccd1" + "81" + "00" + "c405" + Buffer.from("Pseud").toString("hex") + "cc0f" + "a161" + "cc0f" + "a162"));
+        kept = await r.handle(repeated);
     } finally {
         Object.assign(console, saved);
     }
@@ -899,83 +932,89 @@ test("SPEC §17.14 \"Repeated keys\": a channel post whose payload repeats a key
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), null, "no name");
     assert.equal(lines.length, 1, `one line: ${lines.join(" | ")}`);
     assert.match(lines[0], /^\[LXMF\] channel post from [0-9a-f]{12} on #public\.names refused whole: a map at depth 1 repeats a key \(15\)/);
-    assert.equal(r.handle(post("82" + "ccd1" + "81" + "00" + "c405" + Buffer.from("Pseud").toString("hex") + "cc0f" + "a161")), true, "without the repeat: kept");
+    assert.equal(await r.handle(await post("82" + "ccd1" + "81" + "00" + "c405" + Buffer.from("Pseud").toString("hex") + "cc0f" + "a161")), true, "without the repeat: kept");
     assert.equal(r.posts.length, 1);
 });
 
-test("§5.2 a post's 0xD1 sets that sender's channel name, never the contact's name", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("§5.2 a post's 0xD1 sets that sender's channel name, never the contact's name", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const r = makeChannelReceiver(me);
     const A = lxmfHash(alice);
-    const hello = channelLxmPack(CHANNEL, alice, "hello", DN.nameState("Pseud"));
-    assert.equal(r.handle(hello.wire), true);
+    const hello = await channelLxmPack(CHANNEL, alice, "hello", DN.nameState("Pseud"));
+    assert.equal(await r.handle(hello.wire), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "Pseud");
     assert.equal(r.ContactStore.get(A).messageName, null, "never the contact's messageName");
-    assert.equal(r.ContactStore.get(A).publicKey, alice.getPublicKey().toString("hex"), "the bound key is kept");
+    assert.equal(r.ContactStore.get(A).publicKey, hex(alice.publicKey), "the bound key is kept");
     assert.deepEqual(r.posts[0], { dir: "in", content: "hello", status: "delivered", srcHash: A, timestamp: hello.tsMs },
         "no frozen label; the time the poster sent it");
     assert.equal(r.ChannelPostNamesStore.channels[CHANNEL].senders.includes(A), true, "noted as a sender (§4.2 rule 2)");
-    r.handle(channelLxmPack(CHANNEL, alice, "bye", DN.CLEAR).wire);
+    // A later post (its own millisecond: a post is known by its source and time).
+    await r.handle((await channelLxmPack(CHANNEL, alice, "bye", DN.CLEAR, hello.tsMs + 1)).wire);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), null, "cleared");
 });
 
 test("§4.2 own posts carry the Channel Display Name by the channel rule, recorded once RFed has them", async () => {
-    const me = Identity.create();
+    const me = await Identity.create();
     const storage = memory();
     const posts = new ChannelPostNames({ get: storage.sGet, set: storage.sSet });
     const sent = [];
     const records = [];
     const env = {
-        IdMgr: { has: true, id: me }, DistroManager: { has: false }, Destination, Link, Buffer, MsgPack, Rfed, console: quiet, channelLxmPack,
+        IdMgr: { has: true, id: me }, DistroManager: { has: false }, Buffer, msgpack, Rfed, addressHexOf, toHex: (b) => Buffer.from(b).toString("hex"), console: quiet, channelLxmPack,
         ChannelMsgStore: { add: (c, m) => { records.push(m); return { id: String(records.length), ...m }; }, updateStatus: () => ({}), held: () => null },
         ChannelStore: { get: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelPostNamesStore: posts, OwnNames: { channel: "Pseud", message: "Not this one" },
-        rfedRequestTimeoutMs: () => 10_000, CHANNEL_PUBLISH_PATH,
+        CHANNEL_PUBLISH_PATH,
     };
     const closed = [];
     // rfed.link. RFed has the post once it answers the /channel/publish
     // request (lib/channel_publish.js): `[channel, post, stamp | nil]`
     // (RFed.md §4.2), the channel's wire form split after its 16 bytes.
     const link = {
-        sendRequestPacked: (path, packed, { onDelivered }) => {
+        request: (path, data) => {
             assert.equal(path, "/channel/publish");
-            const [channel, body, stamp] = Rfed.decode(packed);
+            const [channel, body, stamp] = Rfed.decode(data.bytes);
             assert.equal(stamp, null, "the node's announce asks no stamp here");
             sent.push(Buffer.concat([channel, body]));
-            onDelivered?.();
-            return Buffer.alloc(16, sent.length);
+            return {
+                once: (event, f) => { if (event === "delivered") f(); },
+                response: Promise.resolve({ data: [true] }),
+            };
         },
-        responseFor: () => Promise.resolve([true]),
     };
     const self = {
-        _onMsg: [], _rfedSendChain: Promise.resolve(), _chanSeenIds: new Set(), _pendingPacketHashes: new Map(),
+        _onMsg: [], _rfedSendChain: Promise.resolve(), _chanSeenIds: new Set(),
         _channelPublishes: new ChannelPublishes(),
         _exchangeIsDown: () => false,
         _ensureChannelSubscribed: async () => {},
         // The node's announce asks no cost of a post, and no hello gave a VIP's own.
         _rfedNode: { cost: null }, _rfedHello: null,
+        // No backup: the link is no home link to note an answer on.
+        _homeLinks: new Set(),
+        // The requests whose packet loss the app decides (none lost here).
+        _lossWatch: new Map(),
         _rfedLinkFor: async (path) => { assert.equal(path, CHANNEL_PUBLISH_PATH); return link; },
         _askRfedAnnounce: (why) => closed.push(`announce asked: ${why}`),
         _closeRefusedRfedLink: (key, what) => closed.push(`${key} closed: ${what}`),
     };
-    self._setChannelPostStatus = compile("_setChannelPostStatus(channelName, msgId, status)", env)(self);
-    self.sendingIdentity = compile("sendingIdentity()", env)(self);
-    self._rfedPostCost = compile("_rfedPostCost()", env)(self);
-    self._rfedRefusalClosesLink = compile("_rfedRefusalClosesLink(read, what)", env)(self);
+    install(self, env, [
+        "_setChannelPostStatus(channelName, msgId, status)", "sendingIdentity()", "_rfedPostCost()",
+        "_rfedRefusalClosesLink(read, what)", "_heardOn(link)", "_requestKeptWhenLost(link, path, data, options, heardLost)",
+    ]);
     const post = compile("async sendChannelMessage(channelName, content)", env)(self);
-    const nameOf = (wire) => channelLxmUnpack(CHANNEL, wire).displayName;
+    const nameOf = async (wire) => (await channelLxmUnpack(CHANNEL, wire)).displayName;
     await post(CHANNEL, "first");
-    assert.deepEqual(nameOf(sent[0]), DN.nameState("Pseud"), "first post; the channel name, never the message name");
+    assert.deepEqual(await nameOf(sent[0]), DN.nameState("Pseud"), "first post; the channel name, never the message name");
     await post(CHANNEL, "second");
-    assert.equal(nameOf(sent[1]).state, "absent");
+    assert.equal((await nameOf(sent[1])).state, "absent");
     posts.noteSender(CHANNEL, "c0ffee".padEnd(32, "0"), lxmfHash(me), Date.now() + 1);
     await post(CHANNEL, "third");
-    assert.deepEqual(nameOf(sent[2]), DN.nameState("Pseud"), "a new sender posted since");
+    assert.deepEqual(await nameOf(sent[2]), DN.nameState("Pseud"), "a new sender posted since");
     env.OwnNames.channel = null;
     await post(CHANNEL, "fourth");
-    assert.equal(nameOf(sent[3]).state, "clear", "unset after a real name: clear once");
+    assert.equal((await nameOf(sent[3])).state, "clear", "unset after a real name: clear once");
     await post(CHANNEL, "fifth");
-    assert.equal(nameOf(sent[4]).state, "absent");
+    assert.equal((await nameOf(sent[4])).state, "absent");
     assert.deepEqual(closed, [], "each post accepted: nothing asked again, nothing closed");
 });
 
@@ -1007,87 +1046,79 @@ test("§5.3 the open DM's header follows a name that arrives while it is open (a
 
 // ── §3 rule 1 on received str values (review JS-DN-1) ──────────────────────
 
-/** A signed LXMF message whose fields map is `fieldsBytes`, raw: msgpackr
- *  cannot write a str holding invalid UTF-8, a foreign packer can. */
-function rawLxm(from, toHash, fieldsBytes, signer = from, timestamp = tick()) {
-    const payload = Buffer.concat([Buffer.from([0x94]), MsgPack.pack(timestamp),
-        MsgPack.pack(Buffer.alloc(0)), MsgPack.pack(Buffer.from("raw")), fieldsBytes]);
-    const hashed = Buffer.concat([Buffer.from(toHash, "hex"), Buffer.from(lxmfHash(from), "hex"), payload]);
-    const signature = signer.sign(Buffer.concat([hashed, Cryptography.fullHash(hashed)]));
-    return Buffer.concat([hashed.subarray(0, 32), signature, payload]);
+/** A signed LXMF message whose fields map is `fieldsBytes`, raw: a str
+ *  holding invalid UTF-8 is not one this client writes, a foreign packer
+ *  can. Its full packing (destination | source | signature | payload). */
+async function rawLxm(from, toHash, fieldsBytes, signer = from, timestamp = tick()) {
+    const payload = concat(Uint8Array.of(0x94), msgpack.encode(msgpack.float64(timestamp)),
+        msgpack.encode(new Uint8Array(0)), msgpack.encode(utf8("raw")), fieldsBytes);
+    const hashed = concat(fromHex(toHash), fromHex(lxmfHash(from)), payload);
+    const signature = await signer.sign(concat(hashed, sha256(hashed)));
+    return Buffer.from(concat(hashed.subarray(0, 32), signature, payload));
 }
 const strName = (hexBytes) => Buffer.from(`81ccd18100${(0xa0 | (hexBytes.length / 2)).toString(16)}${hexBytes}`, "hex");
 const ALICE_BAD = "416c696365ed";   // "Alice" + a stray 0xED
 const ALICIA_STR = "416c69636961";  // "Alicia", valid UTF-8, as str
 
-test("§3 rule 1: a str 0xD1 holding invalid UTF-8 is absent on the direct path; a valid str is a name", () => {
-    const me = Identity.create(), alice = Identity.create();
-    const r = makeReceiver(me);
+test("§3 rule 1: a str 0xD1 holding invalid UTF-8 is absent on the direct path; a valid str is a name", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
+    const r = await makeReceiver(me);
     const A = lxmfHash(alice);
-    r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICE_BAD)));
+    await r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICE_BAD)));
     assert.equal(r.ContactStore.get(A).messageName, null, "unknown source, but nothing to fill: the value is absent");
-    r.ContactStore.get(A).publicKey = alice.getPublicKey().toString("hex");
-    r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICIA_STR)));
+    r.ContactStore.get(A).publicKey = hex(alice.publicKey);
+    await keyKnown(r, alice);
+    await r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICIA_STR)));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia", "a str name is accepted (§2.1)");
-    r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICE_BAD)));
+    await r.deliver(rawLxm(alice, lxmfHash(me), strName(ALICE_BAD)));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia", "validated, but absent changes nothing — never \"Alice\\uFFFD\"");
     assert.equal(r.MsgStore.get(A).filter((m) => m.dir === "in").length, 3, "the messages themselves are kept");
 });
 
-test("§3 rule 1 on channel posts: an invalid str 0xD1 sets no channel name", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("§3 rule 1 on channel posts: an invalid str 0xD1 sets no channel name", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const r = makeChannelReceiver(me);
     const A = lxmfHash(alice);
-    const post = (fieldsBytes) => {
-        const destHash = channelDeliveryHash(CHANNEL);
-        const packed = rawLxm(alice, destHash.toString("hex"), fieldsBytes);
-        const plain = Buffer.concat([Buffer.from("RTID"), alice.getPublicKey(), packed.subarray(16)]);
-        const { identity, hash } = channelIdentity(CHANNEL);
-        return Buffer.concat([hash, identity.encrypt(plain)]);
+    const post = async (fieldsBytes) => {
+        const destHash = await channelDeliveryHash(CHANNEL);
+        const packed = await rawLxm(alice, destHash.toString("hex"), fieldsBytes);
+        const plain = concat(utf8("RTID"), alice.publicKey, packed.subarray(16));
+        const { identity, hash } = await channelIdentity(CHANNEL);
+        return Buffer.concat([hash, await identity.encrypt(plain)]);
     };
-    assert.equal(r.handle(post(strName(ALICIA_STR))), true);
+    assert.equal(await r.handle(await post(strName(ALICIA_STR))), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "Alicia");
-    assert.equal(r.handle(post(strName(ALICE_BAD))), true);
+    assert.equal(await r.handle(await post(strName(ALICE_BAD))), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "Alicia", "absent: unchanged");
 });
 
 // ── §5.2 the propagated-fetch path ─────────────────────────────────────────
 
 test("§5.2 a message fetched from the propagation node is verified and named by the same table", async () => {
-    const me = Identity.create(), alice = Identity.create(), mallory = Identity.create();
-    const r = makeReceiver(me);
+    const me = await Identity.create(), alice = await Identity.create(), mallory = await Identity.create();
+    const r = await makeReceiver(me);
     const A = lxmfHash(alice);
-    const myHash = Buffer.from(lxmfHash(me), "hex");
-    r.ContactStore.add(A, false, alice.getPublicKey().toString("hex"));
-    const recall = recallFor({ contacts: r.ContactStore, device: me });
-    const handle = messageHandler({
-        Buffer, LxmfSeen: { check: () => false }, Harness, console: quiet,
-        RnsClient: { ownHash: lxmfHash(me) }, LXMF, LXMessage, ContactStore: r.ContactStore, MsgStore: r.MsgStore,
-        decodeDisplayName: DN.decodePayload, sentTimeMs,
-    })(r.self);
-    const ACTIVE = 2;
+    r.ContactStore.add(A, false, hex(alice.publicKey));
+    await keyKnown(r, alice);
+    // The propagation node (lxmf-tests/helpers.js addNode), lib/lxmf's,
+    // holding what was sent to this device: lib/lxmf's client fetches it
+    // (/get), and hands each message to the app as any other.
+    const node = await addNode(r.medium);
+    await r.lxmf.setPropagationNode(node.dest.hash);
+    await r.endpoint.remember({ publicKey: node.identity.publicKey, name: "lxmf.propagation" });
     const fetchAll = async (packedMessages) => {
-        const stored = packedMessages.map((p) => Buffer.concat([myHash, me.encrypt(p.subarray(16))]));
-        const ids = stored.map((_, i) => Buffer.from([i]));
-        const link = { status: ACTIVE, sendRequest: (path, data) => data };
-        const self = {
-            _propLink: link,
-            _lxmfRouter: {
-                destination: { hash: myHash }, emit: (event, message) => handle(message),
-                decryptPropagated: (ciphertext) => me.decrypt(ciphertext),
-                acceptsSource: () => true, acceptsMessage: () => true,   // no privacy filter here
-            },
-            async _waitForResponse(l, request) {
-                if (request[0] === null && request[1] === null) return ids;
-                if (request[0]) return [stored[request[0][0][0]]];
-                return true; // purge
-            },
-        };
-        await installPropagated(self, {
-            Link: { ACTIVE }, Buffer, MsgPack, console: quiet, IdMgr: { id: me },
-            LXMessage: new Proxy(LXMessage, { get: (t, k) => (k === "fromBytes"
-                ? (d, h) => LXMessage.fromBytes(d, h, recall) : t[k]) }),
-        })._fetchPropagatedMessages();
+        const held = node.held.get(r.address) ?? new Map();
+        node.held.set(r.address, held);
+        for (const packed of await Promise.all(packedMessages)) {
+            // Its LXMF data, as the node keeps it: encrypted for this device.
+            const data = await lxmfData(await readMessage(Uint8Array.from(packed)), me);
+            held.set(toHex(await transientIdOf(data)), data);
+        }
+        const run = r.lxmf.fetch();
+        await r.medium.advance(10);
+        const fetched = await run;
+        await r.settle();
+        return fetched;
     };
     await fetchAll([lxm(alice, me, "stored for you", named("Alice"))]);
     assert.equal(r.ContactStore.get(A).messageName, "Alice", "validated");
@@ -1100,7 +1131,7 @@ test("§5.2 a message fetched from the propagation node is verified and named by
     // §5.2 order: a propagated copy that lands after a later direct message
     // does not bring the old name back.
     const t = tick() + 1000;
-    r.deliver(lxm(alice, me, "direct, later", named("Alicia"), alice, t));
+    await r.deliver(lxm(alice, me, "direct, later", named("Alicia"), alice, t));
     assert.equal(r.ContactStore.get(A).messageName, "Alicia");
     await fetchAll([lxm(alice, me, "sent earlier, stored at the node", named("Alice"), alice, t - 60)]);
     assert.equal(r.ContactStore.get(A).messageName, "Alicia");
@@ -1109,21 +1140,21 @@ test("§5.2 a message fetched from the propagation node is verified and named by
 
 // ── audit L4: this device is never its own contact ────────────────────────
 
-test("audit L4: group member keys and own channel posts never add this device as a contact", () => {
-    const me = Identity.create(), bob = Identity.create();
+test("audit L4: group member keys and own channel posts never add this device as a contact", async () => {
+    const me = await Identity.create(), bob = await Identity.create();
     const store = contactStore(memory());
     const remember = compile("_rememberGroupMemberKeys(memberKeys, mine = null)", {
-        Buffer, Identity, Destination, ContactStore: store, console: quiet, ownLxmfDestinationHash: () => lxmfHash(me),
-    })({ ownHash: lxmfHash(me) });
+        Buffer, addressHexOf, ContactStore: store, console: quiet, ownLxmfDestinationHash: () => lxmfHash(me),
+    })({ ownHash: lxmfHash(me), _rememberLxmfKey: async () => {} });
     remember([
-        [lxmfHash(me), me.getPublicKey().toString("base64")],
-        [lxmfHash(bob), bob.getPublicKey().toString("base64")],
+        [lxmfHash(me), Buffer.from(me.publicKey).toString("base64")],
+        [lxmfHash(bob), Buffer.from(bob.publicKey).toString("base64")],
     ]);
     assert.equal(store.get(lxmfHash(me)), null, "no yourself row");
-    assert.equal(store.get(lxmfHash(bob)).publicKey, bob.getPublicKey().toString("hex"), "other members still get their key");
+    assert.equal(store.get(lxmfHash(bob)).publicKey, hex(bob.publicKey), "other members still get their key");
 
     const r = makeChannelReceiver(me);
-    assert.equal(r.handle(channelLxmPack(CHANNEL, me, "my own post", DN.ABSENT).wire), true);
+    assert.equal(await r.handle((await channelLxmPack(CHANNEL, me, "my own post", DN.ABSENT)).wire), true);
     assert.equal(r.ContactStore.get(lxmfHash(me)), null, "an own post from the channel history");
     assert.equal(r.posts.length, 1, "the post itself is still shown");
 });
@@ -1192,25 +1223,26 @@ test("§5.3 system notices stored with a frozen name get an actor when the membe
 
 // ── §5.2 order on the direct path ──────────────────────────────────────────
 
-test("§5.2 order: a name is taken only from a message newer than the one that last set or cleared it", () => {
-    const me = Identity.create(), alice = Identity.create();
-    const r = makeReceiver(me);
+test("§5.2 order: a name is taken only from a message newer than the one that last set or cleared it", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
+    const r = await makeReceiver(me);
     const A = lxmfHash(alice);
-    r.ContactStore.add(A, false, alice.getPublicKey().toString("hex"));
+    r.ContactStore.add(A, false, hex(alice.publicKey));
+    await keyKnown(r, alice);
     const t = tick() + 1000;
-    r.deliver(lxm(alice, me, "newer", named("New"), alice, t));
+    await r.deliver(lxm(alice, me, "newer", named("New"), alice, t));
     assert.deepEqual([r.ContactStore.get(A).messageName, r.ContactStore.get(A).messageNameAt], ["New", t]);
-    r.deliver(lxm(alice, me, "older, arriving late", named("Old"), alice, t - 10));
+    await r.deliver(lxm(alice, me, "older, arriving late", named("Old"), alice, t - 10));
     assert.equal(r.ContactStore.get(A).messageName, "New");
-    r.deliver(lxm(alice, me, "older clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), alice, t - 5));
+    await r.deliver(lxm(alice, me, "older clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), alice, t - 5));
     assert.equal(r.ContactStore.get(A).messageName, "New", "an older clear is ignored too");
-    r.deliver(lxm(alice, me, "repeat", named("New"), alice, t + 10));
+    await r.deliver(lxm(alice, me, "repeat", named("New"), alice, t + 10));
     assert.equal(r.ContactStore.get(A).messageNameAt, t + 10, "a repeat of the current name advances the timestamp");
-    r.deliver(lxm(alice, me, "between", named("Mid"), alice, t + 5));
+    await r.deliver(lxm(alice, me, "between", named("Mid"), alice, t + 5));
     assert.equal(r.ContactStore.get(A).messageName, "New", "so one older than the repeat loses");
-    r.deliver(lxm(alice, me, "clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), alice, t + 20));
+    await r.deliver(lxm(alice, me, "clear", new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), alice, t + 20));
     assert.equal(r.ContactStore.get(A).messageName, null);
-    r.deliver(lxm(alice, me, "old name after the clear", named("New"), alice, t + 15));
+    await r.deliver(lxm(alice, me, "old name after the clear", named("New"), alice, t + 15));
     assert.equal(r.ContactStore.get(A).messageName, null, "the clear stands");
     assert.equal(r.ContactStore.get(A).messageNameAt, t + 20, "persisted with the row");
     assert.equal(JSON.parse(JSON.stringify(r.ContactStore.get(A))).messageNameAt, t + 20);
@@ -1220,9 +1252,9 @@ test("§5.2 order: a name is taken only from a message newer than the one that l
 
 const GROUP = "9".repeat(32);
 
-/** The router's handler with the real _handleGroupMessage behind it. */
-function makeGroupReceiver(me, memberHashes, { switched = false } = {}) {
-    const r = makeReceiver(me);
+/** The message handler with the real _handleGroupMessage behind it. */
+async function makeGroupReceiver(me, memberHashes, { switched = false } = {}) {
+    const r = await makeReceiver(me);
     const groups = new Map([[GROUP, {
         groupId: GROUP, groupName: "G", groupStatus: "active", lastActivity: 0,
         members: new Map([[lxmfHash(me), "accepted"], ...memberHashes.map((h) => [h, "invited"])]),
@@ -1253,30 +1285,30 @@ function makeGroupReceiver(me, memberHashes, { switched = false } = {}) {
         addSystem: (id, content, actor) => notices.push({ dir: "system", content, actor }),
         add: (id, m) => posts.push(m),
     };
-    const PrivacyFilter = privacyFilter(memory(), r.ContactStore, GroupStore);
+    const PrivacyFilter = privacyFilter(memory(), r.ContactStore, GroupStore, r.self);
     const own = () => lxmfHash(me);
     r.self.ownHash = own();
     r.self._performGroupRelay = () => {};
     installGroupSelf(r.self, { GroupStore, own: own(), me });
-    r.self._rememberGroupMemberKeys = compile("_rememberGroupMemberKeys(memberKeys, mine = null)", {
-        Buffer, Identity, Destination, ContactStore: r.ContactStore, console: quiet, ownLxmfDestinationHash: own,
-    })(r.self);
-    // LXMessage as the held accepts and leaves see it: checked against this
-    // receiver's identity store, as app.js installs it (LXMessage.recall).
-    const LXM = { SOURCE_UNKNOWN: LXMessage.SOURCE_UNKNOWN, signedPayload: (p) => LXMessage.signedPayload(p),
-        verify: (d, src, sig, p) => LXMessage.verify(d, src, sig, p, r.recall) };
+    install(r.self, {
+        Buffer, addressHexOf, ContactStore: r.ContactStore, console: quiet, ownLxmfDestinationHash: own,
+    }, ["_rememberGroupMemberKeys(memberKeys, mine = null)"]);
+    // The accepts and leaves held for their source's key are decided one
+    // after another (_heldDecisions), each checked under the key lib/lxmf's
+    // endpoint holds for its source (_checkSigned), as app.js decides them.
+    r.self._heldDecisions = Promise.resolve();
     const env = {
         GroupStore, GroupMsgStore, ContactStore: r.ContactStore, console: quiet, Date, ownLxmfDestinationHash: own,
-        PrivacyFilter, sentTimeMs, Buffer, LXMessage: LXM, Harness, ...groupStatusEnv({ GROUP_ENTRIES_IN_RETICHAT_FIELD: switched }),
+        PrivacyFilter, sentTimeMs, Buffer, fromHex, Harness, ...groupStatusEnv({ GROUP_ENTRIES_IN_RETICHAT_FIELD: switched }),
     };
-    for (const signature of [
+    installMethods(r.self, env, [
         "_handleGroupMessage(lxmfMsg, srcHash, content, groupInfo, arrival = null)",
         ...GROUP_STATUS_METHODS,
-    ]) r.self[signature.slice(0, signature.indexOf("("))] = compile(signature, env)(r.self);
+    ]);
     const systemText = fn("systemMessageText", "m", { ContactStore: r.ContactStore });
     const groupLabel = fn("groupSenderLabel", "m", { ContactStore: r.ContactStore });
     /** The user pressing Accept on a pending invite (the real _acceptGroupInvite). */
-    const acceptInvite = compile("_acceptGroupInvite(groupId)", {
+    const acceptInvite = compile("async _acceptGroupInvite(groupId)", {
         GroupStore, ContactStore: r.ContactStore, GroupMsgStore, console: quiet,
         RnsClient: { ownHash: own(), _requestGroupPeer() {}, _replayHeldGroupArrivals: () => 0, _syncGroupAction: () => false, _decideHeldGroupChanges: () => r.self._decideHeldGroupChanges(), sendGroupAccept: async () => {},
             _groupSelf: (g) => r.self._groupSelf(g), groupFormerDistroText: () => null },
@@ -1291,14 +1323,14 @@ const groupFields = (name, action = null, extra = []) => new Map([
     ...extra,
 ]);
 
-test("§5.2 a group member with no row still gets its name: a hidden row, named on every group surface", () => {
-    const me = Identity.create(), carol = Identity.create();
+test("§5.2 a group member with no row still gets its name: a hidden row, named on every group surface", async () => {
+    const me = await Identity.create(), carol = await Identity.create();
     const C = lxmfHash(carol);
-    const r = makeGroupReceiver(me, [C], { switched: true });   // from the switch an unverifiable accept is held (Group.md, Mixed versions)
+    const r = await makeGroupReceiver(me, [C], { switched: true });   // from the switch an unverifiable accept is held (Group.md, Mixed versions)
     assert.equal(r.ContactStore.get(C), null, "a member the web user has never added and holds no key for");
 
     const t = tick() + 1000;
-    r.deliver(lxm(carol, me, "", groupFields("Carol", "accept", [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t));
+    await r.deliver(lxm(carol, me, "", groupFields("Carol", "accept", [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t));
     const row = r.ContactStore.get(C);
     assert.ok(row, "the name has somewhere to live");
     assert.deepEqual([row.messageName, row.messageNameAt, row.hidden], ["Carol", null, true],
@@ -1311,50 +1343,51 @@ test("§5.2 a group member with no row still gets its name: a hidden row, named 
     assert.deepEqual([r.notices.length, r.groups.get(GROUP).members.get(C), r.ContactStore.allowlisted(C)], [0, "invited", false],
         "her accept is held until her key is here: no notice, no status, not allowed");
 
-    // The key arrives: her next message is validated, so her held accept is
-    // checked and counted first, then the message renames her, in order.
-    r.ContactStore.get(C).publicKey = carol.getPublicKey().toString("hex");
-    r.deliver(lxm(carol, me, "hi all", groupFields("Caz", null, [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t + 10));
+    // The key arrives: her next message is validated, so it renames her,
+    // and her held accept is checked under that key and counted.
+    r.ContactStore.get(C).publicKey = hex(carol.publicKey);
+    await keyKnown(r, carol);
+    await r.deliver(lxm(carol, me, "hi all", groupFields("Caz", null, [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t + 10));
     assert.equal(r.groups.get(GROUP).members.get(C), "accepted", "her held accept verifies and counts");
     assert.equal(r.systemText(r.notices.at(-1)), "Caz joined the group", "the system notice, named by the resolver");
     assert.equal(r.ContactStore.allowlisted(C), true,
         "a member's accept allowlists it (iOS handleGroupAccept, Android ACCEPT); the row stays hidden");
     assert.deepEqual(r.groupLabel(r.posts.at(-1)), { label: "Caz", secondary: null }, "the group sender label");
-    r.deliver(lxm(carol, me, "old, relayed late", groupFields("Carol", null, [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t + 5));
+    await r.deliver(lxm(carol, me, "old, relayed late", groupFields("Carol", null, [[GROUP_FIELDS.GROUP_SENDER, C]]), carol, t + 5));
     assert.equal(r.ContactStore.name(C), "Caz", "an older group message does not undo it");
 
     // A DM from her is a conversation, with what the row already holds; it
     // makes her no contact (James, 2026-10-02: only the user adds one).
-    r.deliver(lxm(carol, me, "a DM", new Map(), carol, t + 20));
+    await r.deliver(lxm(carol, me, "a DM", new Map(), carol, t + 20));
     assert.equal(r.ContactStore.isContact(C), false, "still no contact");
     assert.equal(r.ContactStore.listed().some((c) => c.destHash === C), false, "not in the contact list");
     assert.equal(r.ContactStore.chats(() => true).some((c) => c.destHash === C), true, "in the chat list, by its conversation");
     assert.equal(r.ContactStore.name(C), "Caz");
-    assert.equal(r.ContactStore.get(C).publicKey, carol.getPublicKey().toString("hex"));
+    assert.equal(r.ContactStore.get(C).publicKey, hex(carol.publicKey));
 });
 
-test("§5.2 a message the group branch drops creates no row; an invite needs an allowlisted inviter", () => {
-    const me = Identity.create(), dave = Identity.create(), bob = Identity.create(), alice = Identity.create();
-    const r = makeGroupReceiver(me, []);
+test("§5.2 a message the group branch drops creates no row; an invite needs an allowlisted inviter", async () => {
+    const me = await Identity.create(), dave = await Identity.create(), bob = await Identity.create(), alice = await Identity.create();
+    const r = await makeGroupReceiver(me, []);
     const D = lxmfHash(dave), B = lxmfHash(bob), A = lxmfHash(alice);
     const other = "8".repeat(32), third = "7".repeat(32), fourth = "6".repeat(32);
-    r.deliver(lxm(dave, me, "", new Map([[0xD1, new Map([[0, Buffer.from("Dave")]])], [GROUP_FIELDS.GROUP_ID, other],
+    await r.deliver(lxm(dave, me, "", new Map([[0xD1, new Map([[0, Buffer.from("Dave")]])], [GROUP_FIELDS.GROUP_ID, other],
         [GROUP_FIELDS.GROUP_ACTION, "invite"], [GROUP_FIELDS.GROUP_MEMBERS, `${D},${lxmfHash(me)}`]])));
     assert.equal(r.groups.has(other), false, "a stranger's invite is dropped, as before");
     assert.equal(r.ContactStore.get(D), null, "and leaves no row, so a second invite from him is dropped too");
-    r.deliver(lxm(dave, me, "to an unknown group", new Map([[0xD1, new Map([[0, Buffer.from("Dave")]])], [GROUP_FIELDS.GROUP_ID, other]])));
+    await r.deliver(lxm(dave, me, "to an unknown group", new Map([[0xD1, new Map([[0, Buffer.from("Dave")]])], [GROUP_FIELDS.GROUP_ID, other]])));
     assert.equal(r.ContactStore.get(D), null);
 
     // A key alone vouches for nothing: Bob's arrived with some invite and
     // gives him a hidden row, but he is not allowlisted, so while the
     // filter is on his invite is dropped (until 2026-09-30 any such row
     // could invite).
-    r.self._rememberGroupMemberKeys([[B, bob.getPublicKey().toString("base64")]]);
+    r.self._rememberGroupMemberKeys([[B, Buffer.from(bob.publicKey).toString("base64")]]);
     assert.deepEqual([r.ContactStore.get(B).hidden, r.ContactStore.allowlisted(B)], [true, false]);
     const inviteFrom = (who, groupId, members) => lxm(who, me, "", new Map([[0xD1, new Map([[0, Buffer.from("Inviter")]])],
         [GROUP_FIELDS.GROUP_ID, groupId], [GROUP_FIELDS.GROUP_ACTION, "invite"], [GROUP_FIELDS.GROUP_MEMBERS, members],
-        [GROUP_FIELDS.GROUP_MEMBER_KEYS, `${B}:${bob.getPublicKey().toString("base64")}`]]));
-    r.deliver(inviteFrom(bob, other, `${B},${lxmfHash(me)}`));
+        [GROUP_FIELDS.GROUP_MEMBER_KEYS, `${B}:${Buffer.from(bob.publicKey).toString("base64")}`]]));
+    await r.deliver(inviteFrom(bob, other, `${B},${lxmfHash(me)}`));
     assert.equal(r.groups.has(other), false, "a member's hidden row does not vouch for an invite");
 
     // Alice is a contact the user added: her invite is processed. The
@@ -1364,44 +1397,45 @@ test("§5.2 a message the group branch drops creates no row; an invite needs an 
     // considered allowed"). Until 2026-10-01 the invite itself allowlisted
     // him, as iOS handleGroupInvite and Android INVITE still do, and a
     // declined invite left him allowed.
-    r.ContactStore.add(A, false, alice.getPublicKey().toString("hex"));
+    r.ContactStore.add(A, false, hex(alice.publicKey));
+    await keyKnown(r, alice);
     r.ContactStore.allow(A);
-    r.deliver(inviteFrom(alice, other, `${A},${B},${lxmfHash(me)}`));
+    await r.deliver(inviteFrom(alice, other, `${A},${B},${lxmfHash(me)}`));
     assert.equal(r.groups.get(other)?.groupStatus, "pending", "the invite from an allowlisted contact arrives");
-    assert.deepEqual([r.ContactStore.get(B).publicKey, r.ContactStore.allowlisted(B)], [bob.getPublicKey().toString("hex"), false],
+    assert.deepEqual([r.ContactStore.get(B).publicKey, r.ContactStore.allowlisted(B)], [hex(bob.publicKey), false],
         "the co-member's key is kept, and he is not allowed by the invite");
     assert.equal(r.ContactStore.get(B).hidden, true, "and still not listed (audit L4)");
-    r.deliver(inviteFrom(bob, third, `${B},${lxmfHash(me)}`));
+    await r.deliver(inviteFrom(bob, third, `${B},${lxmfHash(me)}`));
     assert.equal(r.groups.has(third), false, "so Bob's own invite is still dropped");
     // The user accepts Alice's group: Bob is allowed, and his invite arrives.
-    r.acceptInvite(other);
+    await r.acceptInvite(other);
     assert.equal(r.groups.get(other).groupStatus, "active");
     assert.equal(r.ContactStore.allowlisted(B), true, "accepting allows every member");
-    r.deliver(inviteFrom(bob, third, `${B},${lxmfHash(me)}`));
+    await r.deliver(inviteFrom(bob, third, `${B},${lxmfHash(me)}`));
     assert.equal(r.groups.get(third)?.groupStatus, "pending", "now Bob's own invite arrives");
     assert.equal(r.systemText(r.notices.at(-1)), "Inviter invited you to \"Group\"", "named by the validated 0xD1");
 
     // A key for a hash the invite does not list is kept but not allowlisted
     // (iOS: memberList.contains).
-    const eve = Identity.create(), E = lxmfHash(eve);
-    r.deliver(lxm(alice, me, "", new Map([[GROUP_FIELDS.GROUP_ID, fourth], [GROUP_FIELDS.GROUP_ACTION, "invite"],
+    const eve = await Identity.create(), E = lxmfHash(eve);
+    await r.deliver(lxm(alice, me, "", new Map([[GROUP_FIELDS.GROUP_ID, fourth], [GROUP_FIELDS.GROUP_ACTION, "invite"],
         [GROUP_FIELDS.GROUP_MEMBERS, `${A},${lxmfHash(me)}`],
-        [GROUP_FIELDS.GROUP_MEMBER_KEYS, `${E}:${eve.getPublicKey().toString("base64")}`]])));
+        [GROUP_FIELDS.GROUP_MEMBER_KEYS, `${E}:${Buffer.from(eve.publicKey).toString("base64")}`]])));
     assert.equal(r.groups.get(fourth)?.groupStatus, "pending");
     assert.deepEqual([!!r.ContactStore.get(E)?.publicKey, r.ContactStore.allowlisted(E)], [true, false]);
 
     // With the filter off, as on iOS (allowlistDecision: filter-disabled),
     // an invite is processed whoever sends it.
     r.PrivacyFilter.set(false);
-    r.deliver(inviteFrom(dave, "5".repeat(32), `${D},${lxmfHash(me)}`));
+    await r.deliver(inviteFrom(dave, "5".repeat(32), `${D},${lxmfHash(me)}`));
     assert.equal(r.groups.get("5".repeat(32))?.groupStatus, "pending", "filter off: a stranger's invite arrives");
     assert.equal(r.ContactStore.allowlisted(D), false,
         "and allows nobody, the inviter included, until the user accepts it (iOS handleGroupInvite still allowlists him)");
 });
 
-test("§5.2 a row created only for a group sender's name never lets that sender invite; allowlisting does", () => {
-    const me = Identity.create(), zed = Identity.create();
-    const r = makeGroupReceiver(me, []);
+test("§5.2 a row created only for a group sender's name never lets that sender invite; allowlisting does", async () => {
+    const me = await Identity.create(), zed = await Identity.create();
+    const r = await makeGroupReceiver(me, []);
     const Z = lxmfHash(zed);
     const other = "8".repeat(32), third = "7".repeat(32);
     const invite = (groupId, t) => lxm(zed, me, "", new Map([[0xD1, new Map([[0, Buffer.from("Zed")]])], [GROUP_FIELDS.GROUP_ID, groupId],
@@ -1412,26 +1446,26 @@ test("§5.2 a row created only for a group sender's name never lets that sender 
     // (the group trust rule, 2026-10-01); a plain message is processed and
     // names him on a hidden row...
     const t = tick() + 1000;
-    r.deliver(lxm(zed, me, "", groupFields("Zed", "leave", [[GROUP_FIELDS.GROUP_SENDER, Z]]), zed, t - 1));
+    await r.deliver(lxm(zed, me, "", groupFields("Zed", "leave", [[GROUP_FIELDS.GROUP_SENDER, Z]]), zed, t - 1));
     assert.deepEqual([r.ContactStore.get(Z), r.notices.length], [null, 0], "a stranger's leave changes nothing");
-    r.deliver(lxm(zed, me, "hello", groupFields("Zed", null, [[GROUP_FIELDS.GROUP_SENDER, Z]]), zed, t));
+    await r.deliver(lxm(zed, me, "hello", groupFields("Zed", null, [[GROUP_FIELDS.GROUP_SENDER, Z]]), zed, t));
     assert.deepEqual([r.ContactStore.get(Z)?.messageName, r.ContactStore.get(Z)?.hidden, r.ContactStore.get(Z)?.nameOnly], ["Zed", true, true]);
     assert.equal(r.ContactStore.allowlisted(Z), false, "a name-only row is not allowlisted");
     // ...but his invites are still dropped.
-    r.deliver(invite(other, t + 1));
+    await r.deliver(invite(other, t + 1));
     assert.equal(r.groups.has(other), false, "the name-only row does not vouch for an invite");
     assert.equal(r.notices.some((n) => /invited you/.test(n.content)), false, "no invite notice");
 
     // His key arriving as a member does not make the row count either.
-    r.self._rememberGroupMemberKeys([[Z, zed.getPublicKey().toString("base64")]]);
+    r.self._rememberGroupMemberKeys([[Z, Buffer.from(zed.publicKey).toString("base64")]]);
     assert.equal(r.ContactStore.get(Z).nameOnly, false, "the key clears the name-only mark");
-    r.deliver(invite(third, t + 2));
+    await r.deliver(invite(third, t + 2));
     assert.equal(r.groups.has(third), false, "a key is no allowlisting");
 
     // The user allowlisting him (adding him, writing to him) does.
     r.ContactStore.allow(Z);
     assert.equal(r.ContactStore.get(Z).messageName, "Zed", "the name is kept");
-    r.deliver(invite(third, t + 3));
+    await r.deliver(invite(third, t + 3));
     assert.equal(r.groups.get(third)?.groupStatus, "pending");
 
     // allow() on a name-only row clears the mark and is persisted; it
@@ -1446,28 +1480,28 @@ test("§5.2 a row created only for a group sender's name never lets that sender 
     assert.equal(store.allowlisted("6".repeat(32)), false, "no row, not allowlisted");
 });
 
-test("audit L4: group members and channel posters are kept as hidden rows, never listed as contacts", () => {
-    const me = Identity.create(), bob = Identity.create(), alice = Identity.create();
+test("audit L4: group members and channel posters are kept as hidden rows, never listed as contacts", async () => {
+    const me = await Identity.create(), bob = await Identity.create(), alice = await Identity.create();
     const B = lxmfHash(bob), A = lxmfHash(alice);
     const store = contactStore(memory());
     compile("_rememberGroupMemberKeys(memberKeys, mine = null)", {
-        Buffer, Identity, Destination, ContactStore: store, console: quiet, ownLxmfDestinationHash: () => lxmfHash(me),
-    })({ ownHash: lxmfHash(me) })([[B, bob.getPublicKey().toString("base64")]]);
+        Buffer, addressHexOf, ContactStore: store, console: quiet, ownLxmfDestinationHash: () => lxmfHash(me),
+    })({ ownHash: lxmfHash(me), _rememberLxmfKey: async () => {} })([[B, Buffer.from(bob.publicKey).toString("base64")]]);
     assert.equal(store.get(B).hidden, true, "a group member's key");
     assert.equal(store.isContact(B), false);
     assert.deepEqual(store.listed(), []);
 
     // Accepting an invite keeps every member (their keys, their names)
     // without adding them as contacts.
-    const accept = compile("_acceptGroupInvite(groupId)", {
+    const accept = compile("async _acceptGroupInvite(groupId)", {
         GroupStore: { get: () => ({ groupName: "G", members: new Map([[B, "accepted"], [A, "invited"], [lxmfHash(me), "invited"]]) }), accept() {} },
         ContactStore: store, GroupMsgStore: { addSystem() {} }, console: quiet,
         RnsClient: { ownHash: lxmfHash(me), _requestGroupPeer() {}, _replayHeldGroupArrivals: () => 0, _syncGroupAction: () => false, _decideHeldGroupChanges() {}, sendGroupAccept: async () => {},
             _groupSelf: () => new Set([lxmfHash(me)]), groupFormerDistroText: () => null },
         alert: () => assert.fail("keys are all there"),
     });
-    store.keep(A, alice.getPublicKey().toString("hex"));
-    accept({ render() {}, _groupActionsReady: () => true })(GROUP);
+    store.keep(A, hex(alice.publicKey));
+    await accept({ render() {}, _groupActionsReady: () => true })(GROUP);
     assert.deepEqual([store.get(A).hidden, store.get(B).hidden], [true, true]);
     assert.deepEqual([store.allowlisted(A), store.allowlisted(B)], [true, true],
         "and allowlisted: every member passes the privacy filter (iOS acceptGroupInvite, Android)");
@@ -1475,9 +1509,9 @@ test("audit L4: group members and channel posters are kept as hidden rows, never
     assert.deepEqual(store.listed(), []);
 
     const c = makeChannelReceiver(me);
-    assert.equal(c.handle(channelLxmPack(CHANNEL, alice, "a post", DN.nameState("Pseud")).wire), true);
+    assert.equal(await c.handle((await channelLxmPack(CHANNEL, alice, "a post", DN.nameState("Pseud"))).wire), true);
     assert.equal(c.ContactStore.get(A).hidden, true, "a channel poster's bound key");
-    assert.equal(c.ContactStore.get(A).publicKey, alice.getPublicKey().toString("hex"));
+    assert.equal(c.ContactStore.get(A).publicKey, hex(alice.publicKey));
     assert.deepEqual(c.ContactStore.listed(), []);
 
     // Adding the contact by hand lists the row, names and key included.
@@ -1485,7 +1519,7 @@ test("audit L4: group members and channel posters are kept as hidden rows, never
     store.add(A);
     assert.equal(store.isContact(A), true);
     assert.deepEqual(store.listed().map((x) => x.destHash), [A]);
-    assert.deepEqual([store.get(A).messageName, store.get(A).publicKey], ["Alice", alice.getPublicKey().toString("hex")]);
+    assert.deepEqual([store.get(A).messageName, store.get(A).publicKey], ["Alice", hex(alice.publicKey)]);
     assert.equal(store.keep(A).hidden, false, "keeping a contact leaves it a contact");
 
     // Rows stored before the flag existed are contacts.
@@ -1503,36 +1537,36 @@ test("audit L4: group members and channel posters are kept as hidden rows, never
     assert.match(methodBody("_buildSidebarContent()"), /ContactStore\.chats\(\(hash\) => MsgStore\.get\(hash\)\.length > 0\)/);
     assert.doesNotMatch(methodBody("_buildSidebarContent()"), /ContactStore\.(getAll|listed)\(/);
     for (const method of ["async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)", "async openGroupConversation(groupId)",
-        "_rememberGroupMemberKeys(memberKeys, mine = null)", "_handleChannelPacket(packetData)", "_acceptGroupInvite(groupId)"]) {
+        "_rememberGroupMemberKeys(memberKeys, mine = null)", "async _handleChannelPacket(packetData)", "async _acceptGroupInvite(groupId)"]) {
         assert.doesNotMatch(methodBody(method), /ContactStore\.add\(/, `${method} never adds a contact`);
     }
 });
 
 // ── §5.2 order on channel posts ────────────────────────────────────────────
 
-test("§5.2 channel order: history pulled late never undoes a poster's newer channel name", () => {
-    const me = Identity.create(), alice = Identity.create();
+test("§5.2 channel order: history pulled late never undoes a poster's newer channel name", async () => {
+    const me = await Identity.create(), alice = await Identity.create();
     const r = makeChannelReceiver(me);
     const A = lxmfHash(alice);
-    const post = (fields, timestamp) => {
-        const destHash = channelDeliveryHash(CHANNEL);
-        const packed = rawLxm(alice, destHash.toString("hex"), MsgPack.pack(fields), alice, timestamp);
-        const plain = Buffer.concat([Buffer.from("RTID"), alice.getPublicKey(), packed.subarray(16)]);
-        const { identity, hash } = channelIdentity(CHANNEL);
-        return Buffer.concat([hash, identity.encrypt(plain)]);
+    const post = async (fields, timestamp) => {
+        const destHash = await channelDeliveryHash(CHANNEL);
+        const packed = await rawLxm(alice, destHash.toString("hex"), msgpack.encode(fields), alice, timestamp);
+        const plain = concat(utf8("RTID"), alice.publicKey, packed.subarray(16));
+        const { identity, hash } = await channelIdentity(CHANNEL);
+        return Buffer.concat([hash, await identity.encrypt(plain)]);
     };
     const t = tick() + 1000;
-    assert.equal(r.handle(post(named("New"), t)), true);
+    assert.equal(await r.handle(await post(named("New"), t)), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "New");
-    assert.equal(r.handle(post(named("Old"), t - 100)), true, "the older post is still shown");
+    assert.equal(await r.handle(await post(named("Old"), t - 100)), true, "the older post is still shown");
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "New", "but its name does not win");
-    assert.equal(r.handle(post(new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), t - 50)), true);
+    assert.equal(await r.handle(await post(new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), t - 50)), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "New", "nor does an older clear");
-    assert.equal(r.handle(post(named("New"), t + 100)), true);
+    assert.equal(await r.handle(await post(named("New"), t + 100)), true);
     assert.equal(r.ChannelSenderNamesStore.entry(CHANNEL, A).at, Math.round((t + 100) * 1000), "a newer repeat advances it");
-    assert.equal(r.handle(post(named("Mid"), t + 50)), true);
+    assert.equal(await r.handle(await post(named("Mid"), t + 50)), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), "New");
-    assert.equal(r.handle(post(new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), t + 200)), true);
+    assert.equal(await r.handle(await post(new Map([[0xD1, new Map([[0, Buffer.alloc(0)]])]]), t + 200)), true);
     assert.equal(r.ChannelSenderNamesStore.get(CHANNEL, A), null, "a newer clear");
 });
 
@@ -1552,5 +1586,5 @@ test("§3 the own Announce Display Name is cleaned with the announce rules: \"An
     const stored = memory();
     stored.sSet("announceDisplayName", "Anonymous Peer"); // saved by the build that cleaned it with clean()
     assert.equal(ownNames(stored).announce, null, "a stored one loads as no name");
-    assert.match(methodBody("applyAnnounceName()"), /setAnnounceName\(OwnNames\.announce\)/, "what the router announces");
+    assert.match(methodBody("applyAnnounceName()"), /this\._lxmf\.displayName = OwnNames\.announce;/, "what lib/lxmf announces");
 });
