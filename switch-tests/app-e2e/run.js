@@ -14,7 +14,9 @@
 //
 // Environment: RETICULUM_POST (a Reticulum-post checkout; by default
 // ../Reticulum-post), RETICULUM_VENV (by default ../.venv), PHP_BINARY
-// (default php), E2E_DIR (the work folder; a new temporary one by default).
+// (default php), E2E_DIR (the work folder; a new temporary one by default),
+// RFED_POST_COST (the stamp cost the RFed node asks of a channel post; 8 by
+// default, more to watch a post's stamp being made).
 // No RNS instance ever uses ~/.reticulum.
 
 import { spawn } from 'node:child_process';
@@ -37,6 +39,7 @@ const peerScript = path.join(repo, 'lxmf-tests', 'e2e', 'peer.py');
 // started, and read only through its log and status.json.
 const rfedSource = path.resolve(process.env.RFED_PYTHON || path.join(repo, '..', 'RFed', 'python'));
 const work = process.env.E2E_DIR ? path.resolve(process.env.E2E_DIR) : mkdtempSync(path.join(os.tmpdir(), 'retichat-app-e2e-'));
+const postCost = Number.parseInt(process.env.RFED_POST_COST || '8', 10);
 mkdirSync(work, { recursive: true });
 const children = [];
 
@@ -87,7 +90,7 @@ async function startRfed(tcpPort) {
   mkdirSync(path.join(dir, 'reticulum'), { recursive: true });
   writeFileSync(
     path.join(dir, 'config'),
-    ['[node]', 'name = rfed', '', '[policy.default]', 'stamp_cost = 8', 'stamp_flexibility = 3', '', '[propagation]', 'autopeer = no', ''].join('\n'),
+    ['[node]', 'name = rfed', '', '[policy.default]', `stamp_cost = ${postCost}`, 'stamp_flexibility = 3', '', '[propagation]', 'autopeer = no', ''].join('\n'),
   );
   writeFileSync(
     path.join(dir, 'reticulum', 'config'),

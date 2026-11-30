@@ -12,6 +12,9 @@ say yet (the coordinator has them):
   hourglass. The same for propagation stamps: the propagation node's stamp
   is made the same way, in a Web Worker, and its message shows the same
   mark while it is made.
+- 2026-11-30, later: channel posts the same. A post's stamp (RFed.md §4.2,
+  the cost the RFed node announces) is made by the same worker as the
+  node's other stamps, and the post shows the same mark meanwhile.
 
 The tests that compile `app.js` methods one by one need the new members
 below in their sandboxes (the hot paths call them with `?.`), and a
@@ -65,9 +68,10 @@ send, and its waits, start once the message's stamp is on it.
 - `_stampingSends` (a Map: message id → `{ contactHash, outgoing }`): the
   DMs whose message stamp is being made.
 - `_stampingNow` (a Map: message id → how many of its sends wait for a
-  stamp), `isStamping(msgId)`, and `_showStamping(outgoing,
-  conversationHash, messageId)`: follows a send's `stamping` and `stamped`
-  (and `failed`), counts it, and redraws the conversation's marks.
+  stamp), `isStamping(msgId)`, `_countStamping(conversationHash,
+  messageId, on)` (one more or one fewer, and the conversation's marks
+  redrawn), and `_showStamping(outgoing, conversationHash, messageId)`:
+  follows a send's `stamping` and `stamped` (and `failed`) and counts it.
 - `_postEnvelopes` (a Map: an envelope's LXMF hash → `{ groupId, postId }`):
   a Group post's envelopes while they are handed to delivery.
 - `_stampAllowance` (`{ contactHash, cost }` or null): the user's yes to a
@@ -111,6 +115,11 @@ Gone since 2026-11-30: `_stampProgress`, `_onStampProgress`,
 - `_computePropagationStamp` (Distro Sync): made by lib/lxmf's
   `nodeStamps` (a `StampMaker` of its own before connect), with
   `PROPAGATION_STAMP_ROUNDS`, not on the page; at cost 0, 32 zero bytes.
+- `sendChannelMessage`: a post's stamp, when the node asks one, is made by
+  the same maker (`Rfed.postStamp(channel, post, cost, { maker })`, which
+  `lib/rfed_channel.js` `channelComputeStamp` hands SHA-256(channel | post)
+  and its 16 rounds), the post counted stamping meanwhile
+  (`_countStamping`).
 - `sendReaction` and `_dispatchReaction`: above the setting only with the
   user's yes; without one it is not sent, nor applied.
 - `connect()`: lib/lxmf's `maxStampCost` is the setting.
@@ -137,7 +146,8 @@ Gone since 2026-11-30: `_stampProgress`, `_onStampProgress`,
   `_statusIcon("stamping")` is an em space that style.css draws a rubber
   stamp over (`.msg-status.stamping`, pressing down and lifting; still for
   reduced motion), with the hover text "Making a stamp for this message"
-  (`_statusTitle`). The bubble, `_updateMsgStatusDOM`,
+  (`_statusTitle`). DMs, Group posts and channel posts alike. The bubble,
+  `_updateMsgStatusDOM`,
   `_syncOpenChatStatuses` and the status redraw in `_wire` show
   `_shownStatus`. No note, no bar, no time left, no Cancel button.
 - `_packDM` is unchanged, its signature too.
@@ -171,12 +181,26 @@ Gone since 2026-11-30: `_stampProgress`, `_onStampProgress`,
   `nodeStamps`), the mark showing for 49 ms; then sending, then ✓ once the
   node took it.
 
+2026-11-30, later (channel posts):
+
+- `npm test`: 1,356 tests, 1,330 pass, 26 skipped, none failing; `npm run
+  test:full`: 1,356 of 1,356. The sandboxes of `channel_send_status.test.mjs`
+  and `distro_channels.test.mjs` gained `StampMaker` (a subagent, under the
+  old-tests rule; what they check is unchanged).
+  `switch-tests/rfed_channel.test.js` checks a post's stamp made by a
+  `StampMaker`: SHA-256(channel | post), 16 rounds, worth the cost.
+- The real app, the rig's RFed node asking 22 of a post (`RFED_POST_COST`,
+  new in `switch-tests/app-e2e/run.js`): a post showed the stamp mark for
+  the 4 s its stamp took, then sending, then ✓ once the node had it. The
+  first try showed none: the redraw of a channel's marks (the status redraw
+  in `_wire`) still drew the plain status. It draws `_shownStatus` now, as
+  for DMs and Group posts.
+
 ## Open
 
-- Channel posts' stamps (RFed.md §4.2) are still made on the page, with
-  yields.
-- The max stamp setting covers what contacts ask; the propagation node's
-  stamp is made whatever it asks (the stock lxmd here announces 13 with a
-  flexibility of 3, so the web client stamps at 10).
+- The max stamp setting covers what contacts ask; the stamps a node asks,
+  its propagation stamp and a channel post's, are made whatever it asks
+  (the stock lxmd here announces 13 with a flexibility of 3, so the web
+  client stamps at 10; the rig's RFed node asks 8 of a post).
 - A page in the background makes stamps more slowly (a hidden tab here: a
   few times slower).

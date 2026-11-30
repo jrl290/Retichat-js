@@ -52,7 +52,7 @@ import * as msgpack from "./lib/reticulum/msgpack.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf, sha256, truncatedHash } from "./lib/hashes.js";
 import {
-    Field, PayloadRefused, Validity, isDeliveryNotification, notificationTicketOf, packMessage, readMessage, validityOf,
+    Field, PayloadRefused, StampMaker, Validity, isDeliveryNotification, notificationTicketOf, packMessage, readMessage, validityOf,
 } from "./lib/lxmf/index.js";
 import { receivedRecord } from "./lib/retichat_message.js";
 import { DISTRO_SENT_TYPE, distroControlType, distroSentCopyFromFields, reactionField, sentHashFromFields } from "./lib/message_fields.js";
@@ -280,7 +280,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
     };
     const env = {
         Buffer, msgpack, toHex, fromHex, Rfed, Identity, LinkState, console: log, sGet, sSet,
-        Field, Validity, PayloadRefused, isDeliveryNotification, notificationTicketOf,
+        Field, Validity, PayloadRefused, StampMaker, isDeliveryNotification, notificationTicketOf,
         packMessage: tracked(packMessage), readMessage: tracked(readMessage), validityOf: tracked(validityOf),
         receivedRecord: tracked(receivedRecord), addressHexOf, sha256, reactionField, setSentHash, DISTRO_SENT_TYPE,
         distroSentCopyFromFields, distroControlType, sentHashFromFields, isRefusal, refuseAsPython,

@@ -62,6 +62,7 @@ import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { packetHash } from "./lib/reticulum/packet.js";
 import { addressHexOf } from "./lib/hashes.js";
 import { channelHash, channelLxmPack, channelLxmUnpack } from "./lib/rfed_channel.js";
+import { StampMaker } from "./lib/lxmf/index.js";
 import * as Rfed from "./lib/rfed.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
@@ -175,7 +176,7 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
     });
 
     const env = {
-        IdMgr: { has: true, id: me, hash: me.hashHex }, Buffer, msgpack, Rfed, console: quiet, Date: AppDate, addressHexOf, fromHex, toHex,
+        IdMgr: { has: true, id: me, hash: me.hashHex }, Buffer, msgpack, Rfed, StampMaker, console: quiet, Date: AppDate, addressHexOf, fromHex, toHex,
         LinkState, rttMs, RFED_LINK_MAX_REQUEST_SIZE, RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"),
         RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"), RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"),
         RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"), RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),

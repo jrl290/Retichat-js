@@ -4436,9 +4436,19 @@ const RnsClient = {
     },
 
     /** Whether a stamp is being made for message `msgId` now, or waits its
-     *  turn (LXMF_BEHAVIOUR.md §8.3, §8.4): its bubble shows it. */
+     *  turn (LXMF_BEHAVIOUR.md §8.3, §8.4; RFed.md §4.2): its bubble shows
+     *  it. */
     isStamping(msgId) {
         return this._stampingNow.has(msgId);
+    },
+
+    /** One more (`on`) or one fewer of message `messageId`'s sends waits for
+     *  a stamp; the marks of its conversation are redrawn. */
+    _countStamping(conversationHash, messageId, on) {
+        const count = (this._stampingNow.get(messageId) ?? 0) + (on ? 1 : -1);
+        if (count > 0) this._stampingNow.set(messageId, count);
+        else this._stampingNow.delete(messageId);
+        this._onMsg.forEach(fn => fn(null, conversationHash));
     },
 
     /** Follows the stamps lib/lxmf makes for `outgoing`, one of the sends of
@@ -4451,10 +4461,7 @@ const RnsClient = {
         const show = (on) => {
             if (on === shown) return;
             shown = on;
-            const count = (this._stampingNow.get(messageId) ?? 0) + (on ? 1 : -1);
-            if (count > 0) this._stampingNow.set(messageId, count);
-            else this._stampingNow.delete(messageId);
-            this._onMsg.forEach(fn => fn(null, conversationHash));
+            this._countStamping(conversationHash, messageId, on);
         };
         if (outgoing.stamping) show(true);
         outgoing.on("stamping", () => show(true));
@@ -10687,7 +10694,18 @@ const RnsClient = {
             const channelBytes = wire.subarray(0, 16);
             const postBytes = wire.subarray(16);
             const stampCost = this._rfedPostCost();
-            const stamp = await Rfed.postStamp(channelBytes, postBytes, stampCost);
+            // Made as every stamp the node asks is (lib/lxmf's nodeStamps:
+            // off the page, one at a time), the post showing the stamping
+            // mark meanwhile (_shownStatus), as every message does.
+            let stamp = null;
+            if (stampCost) {
+                this._countStamping?.(channelName, outMsg.id, true);
+                try {
+                    stamp = await Rfed.postStamp(channelBytes, postBytes, stampCost, { maker: this._lxmf?.nodeStamps ?? (this._nodeStampMaker ??= new StampMaker()) });
+                } finally {
+                    this._countStamping?.(channelName, outMsg.id, false);
+                }
+            }
             // Only its size is kept below: a post that fails stays tracked,
             // and must not hold its bytes.
             const publish = Rfed.channelPublish(channelBytes, postBytes, stamp);
@@ -13111,7 +13129,8 @@ const App = {
     /** The status a message of the user's shows: "stamping" while a stamp
      *  is being made for it, or waits its turn (LXMF_BEHAVIOUR.md §8.4, the
      *  recipient's; §8.3, the propagation node's, for its copy through the
-     *  node), until it is delivered; otherwise its status. */
+     *  node; RFed.md §4.2, a channel post's), until it is delivered;
+     *  otherwise its status. */
     _shownStatus(m) {
         const stamping = (m.status === "queued" && m.waitFor === "stamp")
             || ((m.status === "queued" || m.status === "sending") && RnsClient.isStamping?.(m.id));
@@ -14777,7 +14796,7 @@ const App = {
                     const msgs = ChannelMsgStore.get(peerHash);
                     for (const m of msgs) {
                         if (m.dir !== "out") continue;
-                        this._updateMsgStatusDOM(peerHash, m.id, m.status);
+                        this._updateMsgStatusDOM(peerHash, m.id, this._shownStatus?.(m) ?? m.status);
                     }
                 } else {
                     const msgs = MsgStore.get(peerHash);

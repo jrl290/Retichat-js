@@ -13,6 +13,7 @@ import { concat, fromHex, toHex, utf8 } from '../lib/reticulum/bytes.js';
 import * as msgpack from '../lib/reticulum/msgpack.js';
 import { sha256 } from '../lib/hashes.js';
 import { stampValue, workblock } from '../lib/lxmf/stamps.js';
+import { StampMaker } from '../lib/lxmf/stamp_maker.js';
 import { channelIdentity, channelHash, channelDeliveryHash, channelLxmPack, channelLxmUnpack, channelComputeStamp, CHANNEL_POST_REFUSED } from '../lib/rfed_channel.js';
 import { ABSENT, CLEAR, nameState } from '../lib/display_name.js';
 
@@ -81,4 +82,16 @@ test("a post's stamp: LXMF's workblock over SHA-256(channel | post), 16 rounds, 
   const stamp = await channelComputeStamp(material, 8);
   assert.equal(stamp.length, 32);
   assert.ok((await stampValue(await workblock(sha256(material), 16), stamp)) >= 8);
+  // Made by a StampMaker when one is given (in the browser, off the page): the same rule.
+  const asked = [];
+  const maker = new StampMaker({ worker: () => null });
+  const make = maker.make.bind(maker);
+  maker.make = (m, cost, rounds) => {
+    asked.push([toHex(m), cost, rounds]);
+    return make(m, cost, rounds);
+  };
+  const made = await channelComputeStamp(material, 8, { maker });
+  assert.deepEqual(asked, [[toHex(sha256(material)), 8, 16]]);
+  assert.equal(made.length, 32);
+  assert.ok((await stampValue(await workblock(sha256(material), 16), made)) >= 8);
 });
