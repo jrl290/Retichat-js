@@ -47,7 +47,7 @@ import { linkIdOf } from "./lib/reticulum/link.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { packets, rfedPair, until } from "./test_link_pair.mjs";
-import { compile, constValue, fn, install, methodBody, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+import { compile, constValue, fn, install, methodBody, withoutBackup, until as untilRun, events, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -94,25 +94,28 @@ test("a failed operation is parked, not lost", () => {
 test("the service announce re-drives the parked operation exactly once", async () => {
     const c = makeClient();
     let ran = 0;
-    c.defer("distro.register", "distro registration", () => { ran++; });
+    const runs = events();
+    c.defer("distro.register", "distro registration", () => { ran++; runs.notify(); });
     c.run("distro.register");
     // run() is dispatched through Promise.resolve() on purpose: a throwing
     // operation must not break the announce handler that re-drove it.
-    await Promise.resolve();
+    await untilRun(runs.watch, () => ran === 1, "the announce re-drives it");
     assert.equal(ran, 1, "the announce must re-drive it");
+    // Consumed: the next announce finds nothing parked, within run() itself.
     c.run("distro.register");
-    await Promise.resolve();
+    assert.equal(c.self._rfedPending.size, 0);
     assert.equal(ran, 1, "a second announce must not run it again — the intent is consumed");
 });
 
 test("only one intent is held per aspect", async () => {
     const c = makeClient();
     let first = 0, second = 0;
-    c.defer("distro.register", "registration", () => { first++; });
-    c.defer("distro.register", "pull", () => { second++; });
+    const runs = events();
+    c.defer("distro.register", "registration", () => { first++; runs.notify(); });
+    c.defer("distro.register", "pull", () => { second++; runs.notify(); });
     assert.equal(c.self._rfedPending.size, 1);
     c.run("distro.register");
-    await Promise.resolve();
+    await untilRun(runs.watch, () => first + second > 0, "the announce re-drives the parked intent");
     assert.equal(first, 1, "the first intent wins");
     assert.equal(second, 0, "re-driving the same intent twice is duplicate work, not resilience");
 });
@@ -133,8 +136,7 @@ test("home's rfed.link (a persistent key): its parked re-open never expires, and
     let ran = 0;
     c.defer("link", "rfed.link re-open", () => { ran++; });
     c.self._now += 46 * 60 * 1000; // past RFED_PENDING_TIMEOUT_MS
-    c.run("link");
-    await Promise.resolve();
+    c.run("link"); // decided within run(): nothing is dispatched for it
     assert.equal(ran, 0, "not run: the announce re-drives the link itself (_markRfedServiceReady, one attempt)");
     assert.equal(c.self._rfedPending.size, 0, "consumed by that announce");
     assert.equal(c.warnings.filter((w) => /expired/.test(w)).length, 0, "never said to have expired");

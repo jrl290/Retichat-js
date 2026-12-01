@@ -23,7 +23,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PostInterface } from "./lib/post/post_interface.js";
-import { captureLog, eventually, fakePage, fakeTimers, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { captureLog, eventually, fakePage, fakeTimers, microtasksRun, record, signingInterface, stage1Node, upSigned } from "./test_stage1_node.mjs";
 import { failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
@@ -197,8 +197,7 @@ test("online, visible and pageshow each make the next attempt at once and leave 
     const exchanges = node.count("exchange");
     page.pageshow(false);
     page.document.visibilityState = "hidden";
-    page.document.dispatchEvent(new Event("visibilitychange"));
-    await tick(); await tick();
+    page.document.dispatchEvent(new Event("visibilitychange")); // the interface's hooks decide within each event
     assert.equal(node.count("exchange"), exchanges);
     assert.equal(clock.live()[0].cleared, false);
 
@@ -252,7 +251,7 @@ test("terminal codes stop with no backoff, whatever the backoff had reached", as
     await node.serveNext("challenge");
     (await node.pending("register")).respond(403, { error: "bad_registration_signature", message: "The registration's signature does not verify." });
     await eventually(() => seen.stopped().length === 1, "stopped");
-    await tick(); await tick();
+    await microtasksRun(); // what is left of the run that stopped
     assert.equal(clock.live().length, 0, "the stop waits for nothing");
 
     // After failures on an exchange, the session is superseded.
@@ -264,7 +263,7 @@ test("terminal codes stop with no backoff, whatever the backoff had reached", as
     node.supersede(up.hash);
     await node.serveNext("exchange");
     await eventually(() => up.events.stopped().length === 1, "stopped");
-    await tick(); await tick();
+    await microtasksRun(); // what is left of the run that stopped
     assert.equal(clock.live().length, 0, "the stop waits for nothing");
     assert.deepEqual(up.events.stopped(), [PostInterface.STOP_SUPERSEDED]);
 });

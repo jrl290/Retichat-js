@@ -34,18 +34,32 @@ import { Identity } from "./lib/reticulum/index.js";
 import { concat, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { packetHash } from "./lib/reticulum/packet.js";
 import { PostInterface } from "./lib/post/post_interface.js";
+import { WAIT_BOUND_MS } from "./test_app_source.mjs";
 
 const realSetTimeout = globalThis.setTimeout;
 export const tick = () => new Promise((resolve) => realSetTimeout(resolve, 0));
 
-/** Wait (a couple of seconds of macrotasks at most) for `probe` to return something truthy. A failure mechanism only. */
-export async function eventually(probe, what) {
-    for (let i = 0; i < 2000; i++) {
+/**
+ * For a check that nothing more happens: every microtask queued so far, and
+ * every one they queue, has run (one turn of the event loop drains them all).
+ * Exact, never a guess at time, where what could still happen runs on
+ * microtasks alone: the interface on fakeTimers' clock and this node's fetch,
+ * which answers only when the test serves a request, or fails it when its
+ * signal aborts. Not for anything that takes real time (WebCrypto): wait for
+ * that by its own event (eventually).
+ */
+export const microtasksRun = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+
+/** Wait for `probe` to return something truthy, looked at between turns of the event loop. Its bound is real
+ *  time (test_app_source.mjs WAIT_BOUND_MS), a failure mechanism only: a count of turns measures no time, and
+ *  on a loaded machine the interface's WebCrypto work can outlast any count. */
+export async function eventually(probe, what, ms = WAIT_BOUND_MS) {
+    for (const started = Date.now(); ;) {
         const value = probe();
         if (value) return value;
+        if (Date.now() - started > ms) throw new Error(`never happened within ${ms / 1000} s (real time): ${what}`);
         await tick();
     }
-    throw new Error(`never happened: ${what}`);
 }
 
 /** What the next interface is made with: the test's clock, fetch, page and log, as set up last. */

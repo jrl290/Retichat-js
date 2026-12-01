@@ -52,7 +52,7 @@ import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } fr
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
 import { SendTransfers } from "./lib/send_progress.js";
-import { appImports, build, compile, constValue, fn, install, installMethods, memoryStorage, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+import { appImports, build, compile, constValue, fn, install, installMethods, memoryStorage, withoutBackup, until as untilSaid, events as signals, failOnSilentThrows } from "./test_app_source.mjs";
 import { T0, rfedPair, until } from "./test_link_pair.mjs";
 import { groupClient, settle as settleClients } from "./test_group_net.mjs";
 
@@ -322,8 +322,6 @@ test("a DM carried on after the session stopped in its stamp, its sent copy owed
     assert.equal(sentHashFromFields((await readMessage(Uint8Array.from(Buffer.from(copies[0].packed, "base64")))).fields), cut.lxmfHash);
 });
 
-/** Every macrotask queued before this one has run. */
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** LXMF's terms at the RFed node, as its lxmf.propagation announce gives
  *  them: a Distro Sync is stamped at 16 less 8 (RFed.md §5.5). */
@@ -435,9 +433,11 @@ async function makeSend({ distro, deviceHash, answers = "auto", linkUp = true })
     const DistroManager = distro
         ? { has: true, identity: distro, lxmfDeliveryHash: lxmfHash(distro), pubKey: toHex(distro.publicKey) }
         : { has: false, identity: null, lxmfDeliveryHash: null, pubKey: null };
+    // What the page says of a copy's outcome, and its outbox's writes: what a test waits on (`until`).
+    const said = signals();
     const Harness = {
-        event: (kind, detail) => events.push({ kind, detail }),
-        error: (where, e) => events.push({ kind: "error", detail: { where, message: e.message } }),
+        event: (kind, detail) => { events.push({ kind, detail }); said.notify(); },
+        error: (where, e) => { events.push({ kind: "error", detail: { where, message: e.message } }); said.notify(); },
     };
     const quiet = { log() {}, warn() {}, error() {} };
     const env = {
@@ -447,10 +447,18 @@ async function makeSend({ distro, deviceHash, answers = "auto", linkUp = true })
         sealForSync, sGet: storage.sGet,
     };
     install(self, env, OUTBOX_METHODS);
+    // The upload that owing the copy starts while rfed.link is up (_oweDistro)
+    // is not awaited there: each one is kept, so that run() waits for it.
+    const uploads = [];
+    const uploadOwed = self._uploadOwed;
+    self._uploadOwed = (...args) => { const upload = uploadOwed(...args); uploads.push(upload); return upload; };
     return {
-        run: async (to, content) => { await self._sendDistroSentCopy(to, "", content); await tick(); },
+        /** The copy owed, and handed to rfed.link when it is up (its upload's promise), by the time this settles. */
+        run: async (to, content) => { await self._sendDistroSentCopy(to, "", content); await Promise.allSettled(uploads); },
         /** rfed.link comes up: the node accepts the hello on a new link, and the run after it sends what is owed. */
-        up: async (on = link) => { self._rfedLinks.set("link", on); await self._sendDistroOutbox(on, "hello"); await tick(); },
+        up: async (on = link) => { self._rfedLinks.set("link", on); await self._sendDistroOutbox(on, "hello"); },
+        /** Until `check()` holds, looked at each thing the page says (Harness) and each write of its storage. */
+        until: (check, what) => untilSaid([storage.watch, said.watch], check, what),
         owed: () => env.DistroOutboxStore.list(),
         sent, self, events, link,
         /** The node answers the request `request` (the last one unless given) with `value`, `[true]` unless given. */
@@ -499,7 +507,7 @@ test("the copy is said sent when the node's [true] answers its Distro Sync, neve
     assert.deepEqual(send.events, [], "not said sent while unanswered");
     assert.equal(send.owed().length, 1, "owed until the node's [true]");
     assert.equal(send.answer([false, "failed"]), true);
-    await tick();
+    await send.until(() => send.events.length === 1, "the refusal said");
     assert.deepEqual(send.events.map((e) => [e.kind, e.detail.where ?? null, e.detail.message ?? null]),
         [["error", "distro-sent-copy", "the node did not take it (refused: failed)"]], "a refusal is no proof: a loss, said");
     assert.equal(send.owed().length, 1, "still owed");
@@ -509,7 +517,7 @@ test("the copy is said sent when the node's [true] answers its Distro Sync, neve
     assert.equal(send.sent.length, 2);
     assert.deepEqual(send.events, []);
     assert.equal(send.answer([true]), true);
-    await tick();
+    await send.until(() => send.events.length === 1 && send.owed().length === 0, "proved by the [true]: said, and owed no more");
     assert.deepEqual(send.events, [{ kind: "distro-sent-copy", detail: { to: R.slice(0, 12), how: "packet" } }]);
     assert.deepEqual(send.owed(), []);
 });
@@ -534,7 +542,7 @@ test("with no rfed.link up the copy is owed, never lost and never a reason to st
     const contents = [];
     for (const request of send.sent) contents.push(Buffer.from(msgpack.decode((await copyOf(request, distro)).subarray(96))[2]).toString());
     assert.deepEqual(contents, ["while the link is down", "while the link is STALE"], "oldest first");
-    await tick();
+    await send.until(() => send.owed().length === 0 && send.events.length === 2, "both proved by the node's answers, and said");
     assert.deepEqual(send.owed(), []);
     assert.deepEqual(send.events.map((e) => e.kind), ["distro-sent-copy", "distro-sent-copy"]);
 });
@@ -1640,7 +1648,7 @@ test("an accepted hello on a new link runs the Distro's step and its queue, then
         install(self, env, ["_onRfedLinkEstablished(key, link, hello)", "_takeHello(link, hello, comingUp)", "async _runAfterHello(link, hello, comingUp)", "_rfedOwn()"]);
         return { self, link };
     };
-    const settled = async (self) => { while (self._rfedHelloRun) await self._rfedHelloRun; await tick(); };
+    const settled = async (self) => { while (self._rfedHelloRun) await self._rfedHelloRun; };
     // The node lists this device's Distro, and two messages wait under it.
     const hello = Rfed.readHello([true, [], [[D, true]], [], [[D, 2]], 0, null]);
     assert.equal(hello.ok, true);
@@ -1717,14 +1725,14 @@ test("at most one Distro Sync of an entry is in flight: a newer rfed.link that r
     assert.equal(send.sent.length, 1, "the newer link's coming-up leaves it to the open one: no second Distro Sync, one stamp, one fan-out");
     assert.deepEqual(send.events, [], "and decides nothing");
     send.self._distroUploads.cut("rfed.link closed before the node answered it", old);
-    await tick();
+    await send.until(() => send.events.length === 1, "the old link's loss said");
     assert.equal(send.sent.length, 1, "the old link's close: nothing goes at once");
     assert.deepEqual(send.events.map((e) => [e.kind, e.detail.message]), [["error", "rfed.link closed before the node answered it"]], "the old one's loss, said");
     await send.up(newer);
     assert.equal(send.sent.length, 2, "the next coming-up: it goes once");
     assert.equal(send.sent[1].link, newer, "on the newer link");
     assert.equal(send.answer([true], send.sent[1]), true);
-    await tick();
+    await send.until(() => send.owed().length === 0, "proved: owed no more");
     assert.deepEqual(send.owed(), []);
     await send.up(newer);
     assert.equal(send.sent.length, 2, "proved: nothing more goes");

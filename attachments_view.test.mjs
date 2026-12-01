@@ -27,7 +27,7 @@ import { ObjectUrls, blobType, INLINE_TYPES } from "./lib/object_urls.js";
 import { SendTransfers } from "./lib/send_progress.js";
 import { bubbleText } from "./lib/message_text.js";
 import { UNCONFIRMED } from "./lib/unconfirmed.js";
-import { compile, fn, install, failOnSilentThrows } from "./test_app_source.mjs";
+import { compile, fn, install, settles, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -73,11 +73,17 @@ const document = {
 };
 const h = fn("h", "tag, a={}, ...kids", { document });
 const byClass = (root, name) => root.all((e) => e.className.split(" ").includes(name));
-const settle = () => new Promise((r) => setTimeout(r, 0));
 
 function view() {
     const backend = memoryBackend({ persistent: true });
     const Attachments = new AttachmentStore(backend, { warn() {} });
+    // Each read of the bytes a bubble starts (_loadAttachment), kept: once
+    // they have settled, what the bubble does with each has run (it took
+    // each one's promise first).
+    const reads = [];
+    const get = Attachments.get.bind(Attachments);
+    Attachments.get = (key) => { const read = get(key); reads.push(read); return read; };
+    const settle = () => settles(Promise.all(reads), "the bubble's reads of its attachments' bytes");
     const created = [];
     const revoked = [];
     const AttachmentUrls = new ObjectUrls({
@@ -101,7 +107,7 @@ function view() {
         row.parent = ROOT;
         return row;
     };
-    return { app, Attachments, AttachmentUrls, created, revoked, transfers, show };
+    return { app, Attachments, AttachmentUrls, created, revoked, transfers, show, settle };
 }
 
 const meta = (over) => ({ key: "m:0", name: "cat.png", mime: "image/png", size: 1234, sha256: "x", field: 5, stored: "persisted", ...over });
@@ -116,7 +122,7 @@ test("an image attachment is an inline <img> from an object URL, inside .msg-row
     assert.ok(img, "an <img>");
     assert.equal(img.className, "msg-image");
     assert.equal(img.getAttribute("alt"), "cat.png");
-    await settle();
+    await v.settle();
     assert.equal(img.src, "blob:1");
     assert.equal(v.created[0].type, "image/png");
     assert.equal(Buffer.from(v.created[0].bytes).toString(), "png bytes", "the stored bytes, not a copy of something else");
@@ -131,7 +137,7 @@ test("FIELD_IMAGE is shown as an image whatever its name; a file and FIELD_AUDIO
         meta({ key: "a:1", name: "report.pdf", mime: "application/pdf", size: 2_500_000 }),
         meta({ key: "a:2", name: "audio.ogg", mime: "audio/ogg", size: 900, field: 7 }),
     ] });
-    await settle();
+    await v.settle();
     const imgs = row.all((e) => e.tagName === "IMG");
     const links = row.all((e) => e.tagName === "A");
     assert.equal(imgs.length, 1);
@@ -162,7 +168,7 @@ test("an object URL is typed as an image, audio or video only; anything else is 
         meta({ key: "s:1", name: "page.html", mime: "text/html" }),
         meta({ key: "s:2", name: "cat.png", mime: "image/png" }),
     ] });
-    await settle();
+    await v.settle();
     assert.deepEqual(v.created.map((b) => b.type), ["application/octet-stream", "application/octet-stream", "image/png"]);
 });
 
@@ -170,10 +176,10 @@ test("an image the browser cannot decode becomes its download link, and its firs
     const v = view();
     await v.Attachments.put("m:0", Buffer.from("heic bytes"));
     const row = v.show({ id: "m", dir: "in", content: "", timestamp: 0, attachments: [meta({ name: "IMG_1.HEIC", mime: "image/heic" })] });
-    await settle();
+    await v.settle();
     const [img] = row.all((e) => e.tagName === "IMG");
     img.fire("error");
-    await settle();
+    await v.settle();
     assert.equal(row.all((e) => e.tagName === "IMG").length, 0);
     const [link] = row.all((e) => e.tagName === "A");
     assert.equal(link.getAttribute("download"), "IMG_1.HEIC");
@@ -184,7 +190,7 @@ test("an image the browser cannot decode becomes its download link, and its firs
 test("bytes that are gone say so, with the name and size", async () => {
     const v = view();
     const row = v.show({ id: "m", dir: "in", content: "", timestamp: 0, attachments: [meta({ stored: "session" })] });
-    await settle();
+    await v.settle();
     assert.match(row.textContent, /cat\.png · 1 KB — no longer available \(it was kept for that session only\)/);
     assert.match(row.textContent, /Kept for this session only/);
 });
@@ -208,7 +214,7 @@ test("an object URL lives as long as its bubble is on the page", async () => {
     const v = view();
     await v.Attachments.put("m:0", Buffer.from("x"));
     const row = v.show({ id: "m", dir: "in", content: "", timestamp: 0, attachments: [meta()] });
-    await settle();
+    await v.settle();
     assert.equal(v.AttachmentUrls.sweep(), 0);
     row.parent = null;   // the chat re-rendered: this bubble is gone
     assert.equal(v.AttachmentUrls.sweep(), 1);
@@ -219,7 +225,7 @@ test("a bubble built for a page it never reaches makes no URL", async () => {
     const v = view();
     await v.Attachments.put("m:0", Buffer.from("x"));
     v.app._buildMsgBubble({ id: "m", dir: "in", content: "", timestamp: 0, attachments: [meta()] });
-    await settle();
+    await v.settle();
     assert.deepEqual(v.created, []);
 });
 

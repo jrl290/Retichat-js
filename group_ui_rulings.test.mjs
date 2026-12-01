@@ -315,8 +315,7 @@ test("\"Delete from this device\" works before the start finishes: it needs no c
     former.u.GroupMsgStore.addSystem(former.id, "x");
     former.u.DistroManager.set(null);
     starting(former.u);
-    former.u.page._deleteGroupFromDevice(former.id);
-    await new Promise((r) => setTimeout(r, 0));
+    former.u.page._deleteGroupFromDevice(former.id); // asks, removes and records within itself
     assert.deepEqual(former.u.confirms, ["This removes the group from this device only. You stay in the group on your other devices and for the other members."]);
     assert.equal(former.u.GroupStore.get(former.id), null, "gone from this device");
     assert.deepEqual(former.u.GroupMsgStore.get(former.id), []);

@@ -32,7 +32,7 @@ import { Buffer } from "node:buffer";
 
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
-import { constValue, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+import { constValue, install, methodBody, until, events, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -51,6 +51,7 @@ const asSent = (value) => msgpack.decode(msgpack.encode(value));
 function makePull({ response, responses = [response], gate = null, linkState = null } = {}) {
     const closed = [];
     const requests = [];
+    const asked = events(); // each request, as it is made
     const handled = [];
     const deferred = [];
     const logged = { log: [], warn: [], error: [] };
@@ -65,7 +66,9 @@ function makePull({ response, responses = [response], gate = null, linkState = n
         _stopReasons: new WeakMap(),
         _rfedRequest: async (path, packed) => {
             requests.push({ path, data: Buffer.from(packed).toString("hex") });
-            if (gate) await gate();
+            const held = gate ? gate() : null;
+            asked.notify();
+            if (held) await held;
             const answer = responses[Math.min(requests.length, responses.length) - 1];
             if (answer instanceof Error) throw answer;
             return asSent(answer);
@@ -91,7 +94,7 @@ function makePull({ response, responses = [response], gate = null, linkState = n
         pull.outcome = self._distroPullInFlight?.outcome;
         return pull;
     };
-    return { run, closed, requests, handled, deferred, logged, self };
+    return { run, closed, requests, asked, handled, deferred, logged, self };
 }
 
 test("a pull refused no_identity closes the link it came on, rfed.link, and disarms its re-open", async () => {
@@ -178,16 +181,17 @@ test("no answer (the request failed by its own events) is said as failed, closes
 
 test("a pull asked for while one is in flight is that pull, not a second request", async () => {
     let release;
-    const { self, requests } = makePull({
+    const { self, requests, asked } = makePull({
         responses: [[true, [message("blob-1")], false]],
         gate: () => new Promise((resolve) => { release = resolve; }),
     });
     const first = self._pullDistroMessages();
     const second = self._pullDistroMessages();
-    await new Promise((r) => setImmediate(r));
+    await until(asked.watch, () => release, "the first pull's request, held");
     assert.equal(requests.length, 1, "one /distro/pull on the wire");
     release();
     const [a, b] = await Promise.all([first, second]);
+    assert.equal(requests.length, 1, "and none after it");
     assert.equal(a.length, 1);
     assert.deepEqual(b, a, "the second caller gets the first pull's page");
     assert.equal(self._distroPullInFlight, null, "the guard is released when the pull ends");
@@ -206,7 +210,8 @@ test("a page that brought something and says more is followed by one more pull, 
     const request = self._rfedRequest;
     self._rfedRequest = (path, packed) => { order.push(path); return request(path, packed); };
     const got = await self._pullDistroMessages();
-    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    // The pull follows "more" within itself: once it has ended, nothing of it is in flight.
+    assert.equal(self._distroPullInFlight, null, "ended, and nothing follows it");
     assert.equal(requests.length, 2, "more: exactly one follow-up");
     assert.deepEqual(requests.map((r) => r.data), ["c0", "c0"], "each `/distro/pull nil`");
     assert.deepEqual(handled, ["page-1a", "page-1b", "page-2"], "each message handled, in order");
@@ -219,7 +224,7 @@ test("a page that brought nothing is not followed, whatever it says", async () =
     // Finite answers, so that code which did follow would stop and show it.
     const { self, requests } = makePull({ responses: [[true, [], true], [true, [], false]] });
     await self._pullDistroMessages();
-    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(self._distroPullInFlight, null, "ended, and nothing follows it");
     assert.equal(requests.length, 1, "an empty page that says more would repeat the same answer forever");
 });
 

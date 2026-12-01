@@ -47,7 +47,7 @@ import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
-import { build, constValue, fn, install, installMethods, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+import { build, constValue, fn, install, installMethods, memoryStorage, until, events, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -225,11 +225,12 @@ test("the group propagation fallback uploads the exact direct envelope, so the s
     const { sent, client } = sendingClient();
     client.addressHex = lxmfHash(me);
     let fallback = null;
+    const scheduled = events();
     const self = {
         _lxmf: client,
         _decideMessageName: () => ABSENT,
         _rememberLxmfKey: async () => {},
-        _groupFallbacks: { schedule: (key, ms, fn) => { fallback = fn; return true; }, prove() {} },
+        _groupFallbacks: { schedule: (key, ms, fn) => { fallback = fn; scheduled.notify(); return true; }, prove() {} },
     };
     installMethods(self, {
         ContactStore: { get: () => contact, keep: () => contact }, IdMgr: { id: me }, Buffer, console: quiet, crypto: globalThis.crypto,
@@ -241,8 +242,8 @@ test("the group propagation fallback uploads the exact direct envelope, so the s
         "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
     ]);
     self._sendGroupEnvelope(memberHash, "group words", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
-    for (let i = 0; i < 50 && !fallback; i++) await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(fallback, "the fallback is scheduled");
+    // The envelope is packed (WebCrypto) and goes direct; its fallback is scheduled then.
+    await until(scheduled.watch, () => fallback, "the group fallback scheduled");
     fallback(); // no direct proof within the fallback window
     assert.deepEqual(sent.map((s) => s.method), ["direct", "propagated"]);
     assert.ok(Buffer.from(sent[1].message.packed).equals(Buffer.from(sent[0].message.packed)), "the same bytes go both ways");

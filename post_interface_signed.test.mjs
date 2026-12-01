@@ -28,10 +28,9 @@ import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import {
-    SUPERSEDED_MESSAGE, captureLog, eventually, fakePage, fakeTimers, rawPacket, record, signedBytesOf,
-    signingInterface, stage1Node, tick, upSigned,
+    SUPERSEDED_MESSAGE, captureLog, eventually, fakePage, fakeTimers, rawPacket, record, signedBytesOf, signingInterface, stage1Node, upSigned,
 } from "./test_stage1_node.mjs";
-import { failOnSilentThrows } from "./test_app_source.mjs";
+import { settles, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -40,10 +39,11 @@ const URL_BASE = "https://node.example/reticulum";
 const LEGACY_METADATA = (hash) => ({ client: "rns-js", implementation: "PostInterface", mode: 1, identity_hash: hash });
 const BACKOFF_FIRST_MS = PostInterface.BACKOFF_FIRST_SECONDS * 1000;
 
-/** The interface stopped, once, saying `reason`, with nothing armed and nothing more asked of the PHP node. */
+/** The interface stopped, once, saying `reason`, with nothing armed and nothing more asked of the PHP node.
+ *  What it is asked after the stop ends by its own promises (start(), disconnect()'s last send), before the
+ *  last looks. */
 async function assertStopped(seen, iface, clock, node, reason, label) {
     await eventually(() => seen.stopped().length > 0, `${label}: stopped`);
-    await tick(); await tick();
     assert.deepEqual(seen.stopped(), [reason], `${label}: stopped once, saying why`);
     assert.equal(iface.stoppedReason, reason, label);
     assert.equal(clock.live().length, 0, `${label}: no backoff, nothing armed`);
@@ -51,9 +51,8 @@ async function assertStopped(seen, iface, clock, node, reason, label) {
     const asked = node.requests.length;
     iface.check("online");
     iface.check("visible");
-    iface.start();
-    iface.disconnect();
-    await tick(); await tick();
+    await iface.start();
+    await settles(iface.disconnect(), `${label}: the stopped interface's last send`);
     assert.equal(node.requests.length, asked, `${label}: nothing more is asked of the PHP node, a check, a start, a disconnect or a goodbye included`);
     assert.deepEqual(seen.stopped(), [reason], `${label}: still once`);
 }
@@ -287,7 +286,7 @@ test("Superseded: the interface stops with §8's message, reports what it held l
     const c = await rawPacket(0xc3);
     const asked = node.requests.length;
     assert.throws(() => iface.send(c.raw, c.hash), (e) => e.code === "no-interface" && e.message === SUPERSEDED_MESSAGE);
-    await tick(); await tick();
+    // Refused within send(): nothing of it was queued.
     assert.equal(events.lost().length, 1, "refused, not taken and lost");
     assert.equal(node.requests.length, asked, "nothing is sent for it");
     assert.equal(iface.isRegistered, false, "the superseded token is no one's");
@@ -393,10 +392,11 @@ test("a stop sets its state, then emits down, unless already down, then stopped:
     const node = stage1Node(t);
     const { iface, events, hash } = await upSigned(t, node, clock);
     const inDown = [];
+    const starts = []; // what start() gives in the handler: the end of what it does
     iface.on("down", (reason) => {
         inDown.push({ reason, stopped: iface.stoppedReason, down: iface.isDown });
         iface.check("online");
-        iface.start();
+        starts.push(iface.start());
     });
 
     node.supersede(hash);
@@ -405,7 +405,7 @@ test("a stop sets its state, then emits down, unless already down, then stopped:
     const asked = node.requests.length;
     assert.equal((await node.serve(exchanging)).json.error, "session_superseded");
     await eventually(() => events.stopped().length === 1, "stopped");
-    await tick(); await tick();
+    await settles(Promise.all(starts), "the down handler's start()");
     assert.deepEqual(events.kinds(), ["registered", "up", "down", "stopped"], "down, once, then stopped");
     assert.deepEqual(inDown, [{ reason: PostInterface.STOP_SUPERSEDED, stopped: PostInterface.STOP_SUPERSEDED, down: true }],
         "the down handler finds the interface stopped already, and the down says why");

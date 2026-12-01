@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Identity } from "./lib/reticulum/index.js";
-import { captureLog, eventually, fakePage, fakeTimers, rawPacket, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { captureLog, eventually, fakePage, fakeTimers, rawPacket, signingInterface, stage1Node, upSigned } from "./test_stage1_node.mjs";
 import { failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
@@ -103,8 +103,8 @@ test("start hooks goodbye to pagehide once, a back/forward-cache pagehide sends 
     const packet = await rawPacket(0x5a);
     iface.send(packet.raw, packet.hash);
     const carrying = await node.pending("exchange");
+    // disconnect() decides within itself: the goodbye waits for the exchange in flight.
     const last = iface.disconnect();
-    await tick();
     assert.equal(sent.length, 2, "no goodbye while the last exchange is in flight");
     assert.equal(carrying.body.packets.length, 1);
     await node.serve(carrying);
