@@ -606,3 +606,49 @@ test("a received message's fields are keyed as the phones key them: any integer 
   assert.equal(message.fields.get(12), '0123456789abcdef');
   assert.equal(message.fields.has(5), false);
 });
+
+test("a send says when it is handed to the network, each way it goes, and not before: 'going' (LXMF_BEHAVIOUR.md §11.1)", async () => {
+  const medium = new Medium();
+  const a = await addClient(medium, 'alice');
+  const b = await addClient(medium, 'bob');
+  const node = await addNode(medium, { stampCost: 1, flexibility: 0 });
+  await introduce(a, b);
+  await a.client.setPropagationNode(node.dest.hash);
+  await node.announce();
+  await medium.settle();
+  const said = (outgoing) => {
+    const ways = [];
+    outgoing.on('going', (way) => ways.push({ way, sentBefore: a.sent.length }));
+    return ways;
+  };
+  // One packet: said just before the packet is handed on.
+  const small = a.client.send(await a.client.compose({ to: b.client.address, content: 'small', notify: false }));
+  const smallWays = said(small);
+  const before = a.sent.length;
+  await medium.advance(2);
+  assert.deepEqual(smallWays.map((w) => w.way), ['opportunistic']);
+  assert.equal(smallWays[0].sentBefore, before, 'nothing of it had gone before');
+  assert.deepEqual(small.went, ['opportunistic']);
+  assert.equal(small.state, 'delivered');
+  // Over a link: said once the link is up, before the message goes on it.
+  const big = a.client.send(await a.client.compose({ to: b.client.address, content: text(400), notify: false }));
+  const bigWays = said(big);
+  await medium.advance(3);
+  assert.deepEqual(bigWays.map((w) => w.way), ['direct']);
+  assert.deepEqual(big.went, ['direct']);
+  assert.equal(big.state, 'delivered');
+  // An upload to the propagation node: said before the upload goes.
+  const upload = a.client.send(await a.client.compose({ to: b.client.address, content: 'through the node', notify: false }), { method: 'propagated' });
+  const uploadWays = said(upload);
+  await medium.advance(10);
+  assert.deepEqual(uploadWays.map((w) => w.way), ['propagated']);
+  assert.equal(upload.state, 'sent');
+  // A send that never goes (its stamp cancelled while it waits) never says it.
+  const never = a.client.send(await a.client.compose({ to: b.client.address, content: 'never', notify: false }), { method: 'propagated', stamp: null });
+  const neverWays = said(never);
+  never.cancel('the user cancelled it');
+  await medium.advance(5);
+  assert.deepEqual(neverWays, []);
+  assert.deepEqual(never.went, []);
+  assert.equal(never.state, 'failed');
+});

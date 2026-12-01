@@ -116,10 +116,45 @@ time and Cancel added once the shared session worked.
   of a change can lose that change. A message whose "waiting for its stamp"
   was lost so comes back as "sending", and stays so, as today's sends with
   no proof do.
-- A DM or Group post that was already out with no proof keeps today's
-  behaviour, and stays "sending", until James decides.
-- Channel and Group posts left in the middle of their stamp when the session
-  ends are not restarted. That is today's behaviour too.
+- **Unconfirmed** (James, 2026-11-30: "Mark it unconfirmed"; §11.1). As
+  each connection starts, every send still "sending" in storage that this
+  session did not make (`_liveSends`) is a stopped session's, and
+  lib/unconfirmed.js decides it (`_decideStoppedSends`):
+  - One that had not gone out yet carries on, as the same message: a DM
+    queued again (resumed), a channel post published again, a Group post to
+    the members it had not been sent to. So channel and Group posts left in
+    the middle of their stamp now carry on too.
+  - One that had gone out with no answer is unconfirmed (mark "?"): its
+    bubble says that the session stopped before its delivery was confirmed,
+    and offers Send again. Nothing sends it again by itself, and no timer
+    decides it.
+  - "Gone out" is marked just before the send is handed to the network:
+    lib/lxmf's `going` event (a packet, a link packet or Resource, an upload)
+    sets `wentOut` on a DM; a Group member's envelope goes from "packed" to
+    "out"; a channel post gets `wentOut` and its bytes (`postWire`) just
+    before its publish goes on rfed.link. So one that might have left is
+    never sent again by itself. (A browser killed within milliseconds of the
+    mark can lose it, as any write: then the send carries on, as the same
+    message, which a recipient keeps once.)
+  - A DM: its delivery-notification ticket is waited on again at every
+    connection, so a notification that comes later marks it delivered (§9).
+    Send again sends the same message (signer, name, time, ticket: the same
+    hash), so a recipient that has it keeps one.
+  - A Group post keeps the members it is for (`targets`) and, for each, its
+    envelope's time and name state and where it got to (`sends`: "packed",
+    "out", "confirmed", "failed", "unconfirmed"). Its status follows them
+    (`groupPostStatus`). Send again goes to the unconfirmed members only,
+    each the envelope it had (the same hash). A post kept before this (no
+    `targets`) is unconfirmed for members not known, and Send again goes to
+    the group's members as they are then.
+  - A channel post is unconfirmed until the node's echo of it comes, in a
+    push or a pull, which makes it "sent" as before. Send again publishes the
+    same bytes, which a node that has it answers without storing again.
+  - A tab that is taken over (no shared workers) lets go of its sends, so
+    the tab that takes the session decides them, and so does this one should
+    it take the session back.
+  - Not changed: a reconnect within a session (`reconnect()`) leaves that
+    session's sends as they were.
 
 ## Stamps in Chrome's shared worker
 
@@ -144,6 +179,7 @@ runs use Playwright's headless Chromium against the local rig:
     node switch-tests/app-e2e/session/restart.mjs <url> <rfed identity> 24
     node switch-tests/app-e2e/session/uiprobe.mjs <url> <rfed identity>
     node switch-tests/app-e2e/session/misnamed.mjs <url> <rfed identity>
+    node switch-tests/app-e2e/session/unconfirmed.mjs <url> <rfed identity>
     node switch-tests/app-e2e/session/profile.mjs <url> <rfed identity> <client folder> <name>
 
 `PLAYWRIGHT_DIR` names a folder whose node_modules has Playwright (by default
@@ -164,6 +200,7 @@ finding below.
 - `restart.mjs`: the browser closes while a stamp is being made. At the next open the session starts again from storage, the stamp is made again, and the message is delivered once.
 - `uiprobe.mjs`: the composer in a tab. Asked first, above the max stamp setting, with the time it takes here; drawn in both tabs; delivered; the answer drawn in both.
 - `misnamed.mjs`: a worker whose code is not its named version sends the tab to reload and runs no session.
+- `unconfirmed.mjs`: the browser closes while a DM to the stock peer, then a channel post, has gone out with no answer (the peer, then the RFed node, paused with SIGSTOP and always resumed). At the next open each is unconfirmed, says so, and is not sent again by itself (ten seconds on, the DM is still unconfirmed: its propagated copy would have gone after 5 s); Send again delivers the DM as the same message, which the peer keeps once, and the post as the same post.
 - `csp.mjs` (no rig): the client served with .htaccess's Content-Security-Policy on index.html and lib/session_worker.js, its config.json naming an exchange the policy does not allow. The browser refuses the worker, and the page says so under the status dot, as today. With the policy on index.html alone, the worker connects anywhere: the header on the worker's script is what keeps the policy's wall (.htaccess).
 - `profile.mjs`, from main (f550fce) and from web-stamps (8a54654):
   - upgrade with today's tab still open: web-session waits, and "Use here" moves the session across;

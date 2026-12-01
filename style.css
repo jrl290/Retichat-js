@@ -804,6 +804,7 @@ html, body {
 .msg-status.proved      { color: var(--primary); opacity: 1; }
 .msg-status.sent        { color: var(--primary); opacity: 0.7; }
 .msg-status.failed      { color: var(--danger); opacity: 1; }
+.msg-status.unconfirmed { color: var(--warning); opacity: 1; }
 /* A stamp being made for it (LXMF_BEHAVIOUR.md §8.3, §8.4): a rubber stamp
    that presses down and lifts while the work goes on. The span's text is a
    space; the stamp is drawn by its ::before, the line it leaves by its
@@ -1070,6 +1071,28 @@ a.msg-file:hover { border-color: var(--primary); }
     cursor: pointer;
 }
 .msg-stamp-cancel:disabled { opacity: 0.5; cursor: default; }
+/* LXMF_BEHAVIOUR.md §11.1: an unconfirmed send says so, and offers Send
+   again (App._buildUnconfirmed), as the stamp's Cancel is offered. */
+.msg-unconfirmed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px 8px;
+    margin-top: 4px;
+}
+.msg-unconfirmed .msg-attach-note { margin-top: 0; flex: 1 1 12em; }
+.msg-send-again {
+    font: inherit;
+    font-size: 11px;
+    padding: 2px 10px;
+    border-radius: 10px;
+    border: 1px solid currentColor;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+.msg-send-again:disabled { opacity: 0.5; cursor: default; }
 .msg-progress {
     width: 120px;
     max-width: 100%;

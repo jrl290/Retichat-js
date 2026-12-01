@@ -92,6 +92,7 @@ import { bubbleText, enterSends, TOUCH_FIRST } from "./lib/message_text.js";
 import { QUICK_REACTIONS, applyReaction, reactionChips, reactionOf } from "./lib/reactions.js";
 import { exchangeUrlRefusal, exchangeRefusalFromViolation } from "./lib/connect_policy.js";
 import { openStoredKey } from "./lib/stored_keys.js";
+import { UNCONFIRMED, channelPostAtOpen, directMessageAtOpen, groupPostAtOpen, groupPostStatus, unconfirmedMembers, unconfirmedText } from "./lib/unconfirmed.js";
 import { IN_SESSION_WORKER, openWorkerStorage, sessionLock, startTabSession } from "./lib/session_boot.js";
 import { SessionHost } from "./lib/session_link.js";
 import { takePorts } from "./lib/session_ports.js";
@@ -2946,6 +2947,10 @@ const RnsClient = {
     _groupPathsRequested: new Set(),
     _groupFallbacks: new GroupFallbackRegistry(),
     _pendingTickets: new Map(),  // ticket → {contactHash, messageId}
+    // The sends this session made (DMs, Group posts, channel posts, by
+    // record id): every other one still "sending" in storage is a stopped
+    // session's, which _decideStoppedSends decides (LXMF_BEHAVIOUR.md §11.1).
+    _liveSends: new Set(),
     _pendingTimeouts: new Map(),  // messageId → timeoutId
     // The initialization-complete signal (DESIGN_PRINCIPLES §5): false until
     // this connection's exchange interface has registered, reset by
@@ -3581,6 +3586,8 @@ const RnsClient = {
         // exchange. A second registration rotates the node's session token
         // and knocks the other tab's session out.
         if (!ActiveTab.held) throw new Error("Retichat is active in another tab");
+        // LXMF_BEHAVIOUR.md §11.1: what a stopped session left on its way.
+        this._decideStoppedSends();
         this._cfg = await loadConfig();
         // Taken over while the config loaded: disconnect() has already run
         // and the lock is gone, so this connection must not start.
@@ -4429,6 +4436,8 @@ const RnsClient = {
      * "online" dispatching every failed DM again passed every test).
      */
     async _dispatchMessage(contact, outMsg) {
+        // A send of this session's (§11.1: never decided as a stopped one's).
+        this._liveSends.add(outMsg.id);
         const content = outMsg.content;
         // §11.1: a DM carried on after the session stopped in the middle of
         // its stamp (_dispatchQueued) goes as the same message it was first
@@ -4858,6 +4867,9 @@ const RnsClient = {
      * it alone meanwhile.
      */
     async _propagateMessage(contact, outMsg) {
+        // A send of this session's (§11.1), a copy parked across a reload
+        // too (_flushPropagation).
+        this._liveSends.add(outMsg.id);
         const stored = () => MsgStore.get(contact.destHash).find(m => m.id === outMsg.id);
         // Gone, proved or propagated: nothing left to upload. Failed: the
         // user was shown it failed (a lost batch, _onPacketsLost), and a
@@ -4962,6 +4974,8 @@ const RnsClient = {
             ...(decided === "" ? { stamp: null } : {}),
             ...(record.stampAllowed ? { maxStampCost: record.stampAllowed } : {}),
         });
+        // §11.1: its upload handed to the link: it may have left.
+        outgoing.once("going", () => MsgStore.update(contact.destHash, outMsg.id, { wentOut: true }));
         if (decided === undefined) this._followStamp(outgoing, contact.destHash, outMsg.id);
         // Its bubble shows the stamps made for it: the propagation node's
         // (§8.3), and the recipient's when none was decided (§8.4).
@@ -5201,6 +5215,131 @@ const RnsClient = {
     },
 
     /**
+     * LXMF_BEHAVIOUR.md §11.1, "Unconfirmed" (James, 2026-11-30): as each
+     * connection starts (connect), every send still "sending" in storage
+     * that this session did not make (_liveSends) is a stopped session's:
+     * its worker closed with the send on its way (the last tab, a reload, a
+     * newer version), or another tab took the session over. lib/unconfirmed
+     * .js decides each. One that had not gone out yet carries on, as the
+     * same message (queued for _dispatchQueued). One that had gone out with
+     * no answer is unconfirmed: nothing sends it again but the user (Send
+     * again, sendAgain), and no timer decides it. An unconfirmed DM's
+     * delivery-notification ticket is waited on again, at every connection,
+     * so a notification that comes later still marks it delivered (§9). A
+     * channel post is decided by the node's echo of it: when the echo comes
+     * it shows as sent (_handleChannelPost), unconfirmed until then.
+     */
+    _decideStoppedSends() {
+        const changed = new Set();
+        const said = (id, to, update, what) => console.log(update.status === UNCONFIRMED
+            ? `[retichat] ? ${what} ${id.slice(0,8)} to ${to.slice(0,8)} had gone out when the session that sent it stopped, with no answer: unconfirmed, and not sent again`
+            : `[retichat] ⏳ ${what} ${id.slice(0,8)} to ${to.slice(0,8)} had not gone out when the session that sent it stopped: it carries on`);
+        for (const contact of ContactStore.getAll()) {
+            for (const msg of MsgStore.get(contact.destHash)) {
+                let record = msg;
+                const update = this._liveSends.has(msg.id) ? null : directMessageAtOpen(msg);
+                if (update) {
+                    record = MsgStore.update(contact.destHash, msg.id, update) ?? msg;
+                    changed.add(contact.destHash);
+                    said(msg.id, contact.destHash, update, "DM");
+                }
+                if (record.dir === "out" && record.status === UNCONFIRMED && record.lxmfTicket && !this._pendingTickets.has(record.lxmfTicket)) {
+                    this._pendingTickets.set(record.lxmfTicket, { contactHash: contact.destHash, messageId: record.id, onProof: null });
+                }
+            }
+        }
+        for (const group of GroupStore.getAll()) {
+            for (const msg of GroupMsgStore.get(group.groupId)) {
+                const update = this._liveSends.has(msg.id) ? null : groupPostAtOpen(msg);
+                if (!update) continue;
+                GroupMsgStore.update(group.groupId, msg.id, update);
+                changed.add(group.groupId);
+                const unconfirmed = unconfirmedMembers({ ...msg, ...update }).length;
+                console.log(`[retichat] 👥 Post ${msg.id.slice(0,8)} in group ${group.groupId.slice(0,8)} was on its way when the session that sent it stopped: `
+                    + `${unconfirmed} member(s) unconfirmed, not sent again${update.status === "queued" ? "; it carries on to the members it had not gone to" : ""}`);
+            }
+        }
+        for (const channel of ChannelStore.getAll()) {
+            for (const msg of ChannelMsgStore.get(channel.channelName)) {
+                const update = this._liveSends.has(msg.id) ? null : channelPostAtOpen(msg);
+                if (!update) continue;
+                ChannelMsgStore.update(channel.channelName, msg.id, update);
+                changed.add(channel.channelName);
+                said(msg.id, `#${channel.channelName}`, update, "Channel post");
+            }
+        }
+        for (const id of changed) this._onMsg.forEach(fn => fn(null, id));
+    },
+
+    /**
+     * Send again (LXMF_BEHAVIOUR.md §11.1): the user's own action on an
+     * unconfirmed send, the only thing that sends one again. A direct
+     * message goes as the same message, with the same hash, so a recipient
+     * that has it already keeps one (§6.3). A Group post goes to the members
+     * it was not confirmed for, each the envelope it had, with the same
+     * hash. A channel post goes as the same post, which a node that has it
+     * already answers `[true]` without storing it or fanning it out again
+     * (RFed.md §4.2). Throws, saying why, when it cannot go now; it stays
+     * unconfirmed then.
+     */
+    async sendAgain(conversationHash, msgId) {
+        const isGroup = GroupStore.isGroupChat(conversationHash);
+        const channel = !isGroup && ChannelStore.get(conversationHash);
+        const records = isGroup ? GroupMsgStore.get(conversationHash) : channel ? ChannelMsgStore.get(conversationHash) : MsgStore.get(conversationHash);
+        const record = records.find(m => m.id === msgId);
+        if (record?.dir !== "out" || record.status !== UNCONFIRMED) throw new Error("Only a message whose delivery was not confirmed can be sent again");
+        if (this._exchangeIsDown()) throw new Error("The exchange is down: send it again once it is back");
+        this._liveSends.add(record.id);
+        console.log(`[retichat] ↻ ${record.id.slice(0,8)} in ${conversationHash.slice(0,8)}: sent again, by the user`);
+        Harness.event("send-again", { conversation: conversationHash.slice(0, 12), id: record.id, kind: isGroup ? "group" : channel ? "channel" : "dm" });
+        if (isGroup) {
+            const sends = { ...(record.sends ?? {}) };
+            for (const member of unconfirmedMembers(record)) sends[member] = { ...sends[member], state: "packed" };
+            if (!this._initialized) {
+                GroupMsgStore.update(conversationHash, record.id, { status: "queued", waitFor: "init", sends });
+                this._onMsg.forEach(fn => fn(null, conversationHash));
+                return;
+            }
+            GroupMsgStore.update(conversationHash, record.id, { sends });
+            await this._dispatchGroupMessage(conversationHash, GroupMsgStore.get(conversationHash).find(m => m.id === record.id));
+            return;
+        }
+        if (channel) {
+            if (!record.postWire) throw new Error("Its bytes were not kept, so it cannot go again as the same post");
+            const poster = this._signerFor(record.srcHash);
+            if (!poster) throw new Error("The identity it was posted as is not this device's any more");
+            this._setChannelPostStatus(conversationHash, record.id, "sending");
+            await this._publishChannelPost(conversationHash, record, poster, { again: true });
+            return;
+        }
+        const contact = ContactStore.get(conversationHash);
+        if (!contact?.publicKey) throw new Error("No public key is known for this contact yet");
+        // The same message: its signer, name, time and ticket as first
+        // packed (_dispatchMessage, resumed). Not gone out again yet.
+        const again = { resumed: true, wentOut: false, sendError: undefined };
+        if (!this._initialized) {
+            MsgStore.update(conversationHash, record.id, { ...again, status: "queued", waitFor: "init" });
+            this._onMsg.forEach(fn => fn(null, conversationHash));
+            return;
+        }
+        // Its attachments' bytes in memory while it is packed, as
+        // _dispatchQueued reads them (_sendPacket packs from memory).
+        const keys = (record.attachments ?? []).map(a => a.key);
+        const missing = keys.length ? await Attachments.warm(keys) : [];
+        try {
+            if (missing.length) {
+                const why = `${missing.length === 1 ? "an attachment was" : "attachments were"} kept for an earlier session only and ${missing.length === 1 ? "is" : "are"} gone`;
+                throw new Error(`It cannot go again as the same message: ${why}`);
+            }
+            MsgStore.update(conversationHash, record.id, again);
+            this._dispatchMessage(contact, MsgStore.get(conversationHash).find(m => m.id === record.id)).catch(error =>
+                console.warn(`[retichat] ✗ ${record.id.slice(0,8)} to ${conversationHash.slice(0,8)}, sent again, did not go: ${error.message}`));
+        } finally {
+            if (keys.length) Attachments.cool(keys);
+        }
+    },
+
+    /**
      * Dispatch every message stored "queued" until initialization finished
      * (waitFor "init"): DMs and group messages, oldest first. Each record is
      * claimed — waitFor cleared and persisted — in the same tick it is
@@ -5266,10 +5405,31 @@ const RnsClient = {
         for (const group of GroupStore.getAll()) {
             for (const msg of GroupMsgStore.get(group.groupId).filter(isQueued)) {
                 queued.push({ msg, keys: [], dispatch: () => {
-                    if (!isQueued(GroupMsgStore.get(group.groupId).find(m => m.id === msg.id))) return;
+                    const stored = GroupMsgStore.get(group.groupId).find(m => m.id === msg.id);
+                    if (!isQueued(stored)) return;
                     GroupMsgStore.update(group.groupId, msg.id, { waitFor: null });
-                    this._dispatchGroupMessage(group.groupId, msg).catch(error =>
+                    this._dispatchGroupMessage(group.groupId, stored).catch(error =>
                         console.warn(`[retichat] 👥 Queued group send to ${group.groupId.slice(0,8)} failed:`, error.message));
+                }});
+            }
+        }
+        // §11.1: a channel post that had not gone out when its session
+        // stopped (_decideStoppedSends) carries on, as the post it was.
+        for (const channel of ChannelStore.getAll()) {
+            for (const msg of ChannelMsgStore.get(channel.channelName).filter(isQueued)) {
+                queued.push({ msg, keys: [], dispatch: () => {
+                    const stored = ChannelMsgStore.get(channel.channelName).find(m => m.id === msg.id);
+                    if (!isQueued(stored)) return;
+                    const poster = this._signerFor(stored.srcHash);
+                    if (!poster) {
+                        ChannelMsgStore.update(channel.channelName, msg.id, { waitFor: null, sendError: "the identity it was to be posted as is not this device's any more" });
+                        this._setChannelPostStatus(channel.channelName, msg.id, "failed");
+                        return;
+                    }
+                    ChannelMsgStore.update(channel.channelName, msg.id, { waitFor: null });
+                    this._setChannelPostStatus(channel.channelName, msg.id, "sending");
+                    this._publishChannelPost(channel.channelName, stored, poster).catch(error =>
+                        console.warn(`[retichat] 📡 Post to #${channel.channelName}, carried on, failed:`, error.message));
                 }});
             }
         }
@@ -6628,6 +6788,10 @@ const RnsClient = {
         }
         // Above the max stamp setting only with the user's yes (stampAllowed).
         const outgoing = this._lxmf.send(message, { method, ...(record?.stampAllowed ? { maxStampCost: record.stampAllowed } : {}) });
+        // §11.1: from the moment it is handed to the network it may have
+        // left, and a session that stops before its answer leaves it
+        // unconfirmed rather than sending it again (_decideStoppedSends).
+        outgoing.once("going", () => MsgStore.update(contactHash, messageId, { wentOut: true }));
         this._followStamp(outgoing, contactHash, messageId);
         this._showStamping?.(outgoing, contactHash, messageId);
         this._followTransfer(outgoing, contactHash, messageId, "direct");
@@ -7404,17 +7568,36 @@ const RnsClient = {
             this._onMsg.forEach(fn => fn(null, groupId));
             return outMsg;
         }
+        // A send of this session's (§11.1: never decided as a stopped one's).
+        this._liveSends.add(outMsg.id);
         const ownHash = signer.hash;
         // A post queued by an app.js older than reactions has no id: it
         // gets one now, before any copy goes (REACTIONS-DESIGN.md §4).
         const postId = outMsg.postId ?? Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-        GroupMsgStore.update(groupId, outMsg.id, { status: "sending", srcHash: ownHash, postId });
-        if (outMsg.status !== "sending") this._onMsg.forEach(fn => fn(null, groupId));
 
+        // LXMF_BEHAVIOUR.md §11.1: the members the post is for (`targets`,
+        // decided at its first send) and what each one's envelope came to
+        // (`sends`: its time and name, then "packed", "out" once handed to
+        // the network, "confirmed" or "failed"; lib/unconfirmed.js) are kept
+        // on the post. A session that stops leaves its "out" members
+        // unconfirmed and its others to the next; a post sent again or
+        // carried on goes only to the members it has not reached, each the
+        // envelope it had (the same time, name and group name, so the same
+        // hash).
         const mine = this._groupSelf(group);
-        const targets = [...group.members.entries()]
-            .filter(([hash, status]) => !mine.has(hash) && status === "accepted")
-            .map(([hash]) => hash);
+        const fresh = !Array.isArray(outMsg.targets);
+        const targets = fresh
+            ? [...group.members.entries()].filter(([hash, status]) => !mine.has(hash) && status === "accepted").map(([hash]) => hash)
+            : outMsg.targets;
+        const sends = { ...(outMsg.sends ?? {}) };
+        const toGo = targets.filter(member => !sends[member] || sends[member].state === "packed");
+        const groupName = (fresh ? null : outMsg.groupName) ?? group.groupName;
+        GroupMsgStore.update(groupId, outMsg.id, { status: "sending", waitFor: null, srcHash: ownHash, postId, targets, sends, groupName });
+        if (outMsg.status !== "sending") this._onMsg.forEach(fn => fn(null, groupId));
+        const setSend = (member, change) => {
+            const record = GroupMsgStore.get(groupId).find(m => m.id === outMsg.id);
+            if (record) GroupMsgStore.update(groupId, outMsg.id, { sends: { ...(record.sends ?? {}), [member]: { ...(record.sends?.[member] ?? {}), ...change } } });
+        };
         // GROUPS-DISTRO-DESIGN.md §10.6: a post in a D-group is owed to D's
         // other devices as one post sync, once, when its fan-out has handed
         // its first member envelope on (_fanoutGroupEnvelope's
@@ -7424,22 +7607,29 @@ const RnsClient = {
         // built (every member's key missing): it never left, so the
         // siblings must not show it. Until the review of 96fffd9 it was
         // owed once the fan-out was called, which never throws, so a post
-        // this device showed failed showed as sent on every sibling.
-        const owePost = () => this._syncGroupAction("post", groupId, { text: outMsg.content, atMs: outMsg.timestamp, postId });
-        const fanout = this._fanoutGroupEnvelope(targets, outMsg.content, {
+        // this device showed failed showed as sent on every sibling. Once
+        // per post (`postSynced`), however many times it goes.
+        const owePost = outMsg.postSynced ? null : () => {
+            GroupMsgStore.update(groupId, outMsg.id, { postSynced: true });
+            this._syncGroupAction("post", groupId, { text: outMsg.content, atMs: outMsg.timestamp, postId });
+        };
+        const fanout = this._fanoutGroupEnvelope(toGo, outMsg.content, {
             groupId,
-            groupName: group.groupName,
+            groupName,
             groupSender: ownHash,
             groupPostId: postId,
-        }, signer, owePost);
-        if (targets.length === 0) owePost();
+        }, signer, owePost, (member) => ({
+            at: sends[member]?.at,
+            name: sends[member]?.name,
+            onPacked: ({ at, name }) => setSend(member, { at, name, state: "packed" }),
+            onGoing: () => setSend(member, { state: "out" }),
+        }));
+        if (targets.length === 0 && owePost) owePost();
         const delivery = await fanout;
+        for (const { target, ok } of delivery.outcomes) setSend(target, { state: ok ? "confirmed" : "failed" });
 
-        if (delivery.fulfilled === delivery.total) {
-            GroupMsgStore.updateStatus(groupId, outMsg.id, "sent");
-        } else {
-            GroupMsgStore.updateStatus(groupId, outMsg.id, "failed");
-        }
+        const record = GroupMsgStore.get(groupId).find(m => m.id === outMsg.id);
+        GroupMsgStore.updateStatus(groupId, outMsg.id, groupPostStatus(targets, record?.sends ?? {}));
         group.lastActivity = Date.now();
         GroupStore._save();
         this._onMsg.forEach(fn => fn(null, groupId));
@@ -7726,7 +7916,7 @@ const RnsClient = {
      *  group signer, _groupSigner; the device when null). `onSubmitted`,
      *  when given, is called once, when the first envelope was built and
      *  handed on for delivery (_sendGroupEnvelope), never when none was. */
-    async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null) {
+    async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null, perMember = null) {
         let submitted = false;
         const first = onSubmitted ? () => {
             if (submitted) return;
@@ -7734,7 +7924,7 @@ const RnsClient = {
             onSubmitted();
         } : null;
         const results = await Promise.allSettled(
-            targets.map(target => this._sendGroupEnvelope(target, content, fields, signer, first))
+            targets.map(target => this._sendGroupEnvelope(target, content, fields, signer, first, perMember?.(target) ?? {}))
         );
         results.forEach((result, index) => {
             if (result.status === "rejected") {
@@ -7748,6 +7938,7 @@ const RnsClient = {
             methods: results
                 .filter(result => result.status === "fulfilled")
                 .map(result => result.value.method),
+            outcomes: results.map((result, index) => ({ target: targets[index], ok: result.status === "fulfilled" })),
         };
     },
 
@@ -7755,8 +7946,12 @@ const RnsClient = {
      *  `signer` (GROUPS-DISTRO-DESIGN.md §8.2: the group signer; the device
      *  when null, as every envelope was before 2026-10-10). `onSubmitted`
      *  is called once the envelope is built and handed to delivery, never
-     *  when this throws before that (no key for the member, say). */
-    async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null) {
+     *  when this throws before that (no key for the member, say). A post's
+     *  envelope (_dispatchGroupMessage, LXMF_BEHAVIOUR.md §11.1) may give
+     *  `at` and `name`, the time and name state it had, to be the same
+     *  envelope again, and hears `onPacked({ at, name })` once it is built
+     *  and `onGoing()` once it is handed to the network. */
+    async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {}) {
         let contact = ContactStore.keep(memberHash);
         if (!contact.publicKey) {
             this._requestGroupPeer(memberHash);
@@ -7775,7 +7970,7 @@ const RnsClient = {
         // §8.3). Recorded once this member's copy is delivered directly; a
         // propagated copy is never confirmed.
         const sourceHex = by.hash;
-        const nameState = this._decideMessageName(sourceHex, memberHash);
+        const nameState = name ?? this._decideMessageName(sourceHex, memberHash);
         applyDisplayName(msgFields, nameState);
         // DISPLAY_NAMES.md §10: the group entries, in the old top-level
         // fields 0xA0-0xA8 or in the Retichat field 0xD1 beside the name, as
@@ -7785,21 +7980,24 @@ const RnsClient = {
         // the 16 bytes of the post's id.
         if (fields.reaction) msgFields.set(Field.REACTION, reactionField(fields.reaction.to, fields.reaction.content));
         await this._rememberLxmfKey(fromHex(contact.publicKey));
+        const timestamp = typeof at === "number" ? at : Date.now() / 1000;
         const message = await packMessage({
             source: by.identity,
             destinationHash: fromHex(memberHash),
             sourceHash: fromHex(sourceHex),
-            timestamp: Date.now() / 1000,
+            timestamp,
             title: "",
             content: String(content ?? ""),
             fields: msgFields,
         });
+        onPacked?.({ at: timestamp, name: nameState });
         // A post's envelope: the stamps made for it show on the post.
         if (fields.groupPostId) this._postEnvelopes?.set(message.hashHex, { groupId: fields.groupId, postId: fields.groupPostId });
         const delivery = this._deliverGroupEnvelope(
             memberHash,
             message,
             () => NameLedgerStore.recordDelivered(sourceHex, memberHash, nameState, Math.floor(Date.now() / 1000)),
+            onGoing,
         );
         onSubmitted?.();
         return delivery;
@@ -7814,7 +8012,7 @@ const RnsClient = {
      *  (GROUPS-DISTRO-DESIGN.md §8.4): a distro is reached only through the
      *  propagation node. Resolves on the first proof of it, as
      *  GroupDeliveryEvidence says. */
-    _deliverGroupEnvelope(memberHash, message, onDelivered = null) {
+    _deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null) {
         const deliveryKey = `${memberHash}:${crypto.randomUUID()}`;
         const evidence = new GroupDeliveryEvidence(memberHash);
         // The post this envelope carries, if it is one of the user's posts
@@ -7844,6 +8042,7 @@ const RnsClient = {
         const propagate = (sent = null) => {
             if (evidence.settled || !this._lxmf) return;
             const copy = this._lxmf.send(sent ?? message, { method: "propagated", ...(sent && !sent.stamp ? { stamp: null } : {}) });
+            if (onGoing) copy.once("going", onGoing);
             showStamping(copy);
             copy.once("sent", () => fulfill("propagation"));
             copy.once("failed", (error) => {
@@ -7857,6 +8056,8 @@ const RnsClient = {
             return evidence.promise;
         }
         const direct = this._lxmf.send(message, { method: "direct" });
+        // §11.1: handed to the network, it may have left.
+        if (onGoing) direct.once("going", onGoing);
         showStamping(direct);
         // LXMF_BEHAVIOUR.md §8.4: the fallback's wait starts once the
         // envelope's stamp, if it takes one, is made. A stamp that could not
@@ -10038,6 +10239,9 @@ const RnsClient = {
             const held = ChannelMsgStore.held(ch.channelName, srcHashHex, postAt);
             if (held) {
                 if (held.dir === "out" && !this._channelPublishes.echoed(dedupKey) && held.status !== "sent") {
+                    // An unconfirmed post among them (LXMF_BEHAVIOUR.md
+                    // §11.1): its bytes, kept to send it again, go.
+                    if (held.postWire) ChannelMsgStore.update(ch.channelName, held.id, { postWire: undefined });
                     this._setChannelPostStatus(ch.channelName, held.id, "sent");
                 }
                 console.log(`[retichat] 📡 Channel dedup: already stored ${srcHashHex.slice(0,8)} ts=${tsMs}`);
@@ -11103,7 +11307,24 @@ const RnsClient = {
         const outMsg = ChannelMsgStore.add(channelName, { ...record, status: "sending" });
         ChannelStore.touch(channelName);
         this._onMsg.forEach(fn => fn({kind: "channel-send-pending"}, channelName));
+        return this._publishChannelPost(channelName, outMsg, poster);
+    },
 
+    /**
+     * Publishes the stored channel post `outMsg`, signed by `poster`
+     * (sendChannelMessage; or, LXMF_BEHAVIOUR.md §11.1, one carried on from
+     * a stopped session, _dispatchQueued). `again`: the user's Send again of
+     * an unconfirmed post (sendAgain), which goes as the same post, the
+     * bytes it went with (`postWire`). Just before its publish is handed to
+     * rfed.link, the post is marked as gone out, with those bytes, so a
+     * session that stops before rfed's answer leaves it unconfirmed
+     * (_decideStoppedSends); they are let go once it is sent or failed.
+     */
+    async _publishChannelPost(channelName, outMsg, poster, { again = false } = {}) {
+        // A send of this session's (§11.1: never decided as a stopped one's).
+        this._liveSends.add(outMsg.id);
+        const posterHash = outMsg.srcHash;
+        const content = outMsg.content;
         const previousSend = this._rfedSendChain;
         let releaseSend;
         this._rfedSendChain = new Promise(resolve => { releaseSend = resolve; });
@@ -11122,9 +11343,19 @@ const RnsClient = {
             // never falls back to the Message Display Name.
             // The rule's state is kept per posting identity (§4.2): readers
             // have never had a name from a distro this device just took up.
-            const nameDecidedAt = Date.now();
-            const postName = ChannelPostNamesStore.decide(channelName, posterHash, OwnNames.channel, nameDecidedAt);
-            const { wire, tsMs } = await channelLxmPack(channelName, poster.identity, content, postName, postedAt);
+            // Sent again (§11.1), it is the post it was: its bytes and the
+            // name state they carry.
+            let wire, postName, nameDecidedAt;
+            if (again) {
+                wire = Buffer.from(outMsg.postWire, "hex");
+                postName = outMsg.postName ?? null;
+                nameDecidedAt = outMsg.nameDecidedAt ?? Date.now();
+            } else {
+                nameDecidedAt = Date.now();
+                postName = ChannelPostNamesStore.decide(channelName, posterHash, OwnNames.channel, nameDecidedAt);
+                ({ wire } = await channelLxmPack(channelName, poster.identity, content, postName, outMsg.timestamp));
+            }
+            const tsMs = outMsg.timestamp;
 
             // RFed.md §4.2: `/channel/publish [channel, post, stamp or nil]`,
             // the channel being the wire form's first 16 bytes and the post
@@ -11178,13 +11409,15 @@ const RnsClient = {
                 sent: ({ via, late }) => {
                     // RFed has the post, so what it carried is recorded for
                     // the channel rule (§4.2).
-                    ChannelPostNamesStore.recordIncluded(channelName, posterHash, postName, nameDecidedAt);
+                    if (postName) ChannelPostNamesStore.recordIncluded(channelName, posterHash, postName, nameDecidedAt);
+                    ChannelMsgStore.update(channelName, outMsg.id, { postWire: undefined });
                     this._setChannelPostStatus(channelName, outMsg.id, "sent");
                     console.log(`[retichat] 📡 Channel message accepted by RFed on #${channelName} (${via}`
                         + `${post.leftAt === null ? "" : `, ${Date.now() - post.leftAt} ms after rfed held it`}; ${payloadBytes}B, stamp=${!!stamp})`
                         + (late ? "; it had been shown failed" : ""));
                 },
                 failed: (why) => {
+                    ChannelMsgStore.update(channelName, outMsg.id, { postWire: undefined });
                     this._setChannelPostStatus(channelName, outMsg.id, "failed");
                     console.warn(`[retichat] 📡 Channel post to #${channelName} failed: ${why}`);
                 },
@@ -11197,6 +11430,9 @@ const RnsClient = {
             // Kept waiting when the exchange reports its packet lost: the post
             // fails then, at once, and rfed's answer, should it still come,
             // makes it "sent" (_onPacketsLost).
+            // §11.1: handed to rfed.link now, it may have left: marked so,
+            // with the bytes it goes as, so it can go again as the same post.
+            ChannelMsgStore.update(channelName, outMsg.id, { wentOut: true, postWire: toHex(wire), postName, nameDecidedAt });
             const request = this._requestKeptWhenLost(link, CHANNEL_PUBLISH_PATH, msgpack.raw(publish), { watch: false },
                 ({ reason }) => this._channelPublishes.failed(tracked, `its packet was lost (${reason})`));
             request.once("delivered", () => this._channelPublishes.left(tracked));
@@ -11646,7 +11882,7 @@ const SessionViewBridge = {
     // What the session does, asked of the worker: each gives a promise.
     CALLS: ["reconnect", "sendMessage", "sendReaction", "sendGroupMessage", "sendGroupReaction", "sendGroupAccept", "sendGroupLeave",
         "sendChannelMessage", "createGroup", "joinChannel", "leaveChannel", "openChannel", "openGroupConversation", "pullChannel",
-        "allowStamp", "stampAskedAbove", "stopStampsFor", "dismissRfedNotice", "sendDistroIdentity", "stampEstimate", "cancelStamp",
+        "allowStamp", "stampAskedAbove", "stopStampsFor", "dismissRfedNotice", "sendDistroIdentity", "stampEstimate", "cancelStamp", "sendAgain",
         "_backupSettingsChanged", "_decideHeldGroupChanges", "_forgetAtNode", "_forgetEverywhere", "_forgetHeldGroupArrivals",
         "_registerDistro", "_unregisterDistro", "_rememberLxmfKey", "_replayHeldGroupArrivals", "_requestGroupPeer", "_requestPath",
         "_syncGroupAction", "_announce", "_pullDistroMessages", "_fetchPropagatedMessages"],
@@ -12079,6 +12315,10 @@ const ActiveTab = {
     _takenOver() {
         console.log("[retichat] Retichat was opened in another tab — stopping here");
         RnsClient._stopWhy = "another tab taking over";
+        // LXMF_BEHAVIOUR.md §11.1: this tab's session stops here, and its
+        // sends on their way are the next session's to decide, should this
+        // tab take it back (_decideStoppedSends).
+        RnsClient._liveSends.clear();
         const lastSends = RnsClient.disconnect();
         Harness.event("tab", { state: "taken-over" });
         this._show("taken-over");
@@ -13206,6 +13446,7 @@ const App = {
                     text ? h("div", { className: "msg-text" }, text) : null,
                     progress !== null ? this._buildProgressBar(progress) : null,
                     isOwn && m.status === "failed" && m.sendError ? h("div", { className: "msg-attach-note" }, `Not sent: ${m.sendError}`) : null,
+                    isOwn && m.status === UNCONFIRMED ? this._buildUnconfirmed(m) : null,
                     h("div", { className: "msg-meta" },
                         h("span", { className: "msg-time" }, fmtTime(m.timestamp)),
                         statusIcon ? h("span", { className: `msg-status ${shown}`, "data-msg-status": shown, ...this._statusTitle?.(shown) }, statusIcon) : null,
@@ -14187,7 +14428,38 @@ const App = {
 
     /** The hover text of a status mark that needs one, as attributes. */
     _statusTitle(status) {
-        return status === "stamping" ? { title: "Making a stamp for this message" } : {};
+        return status === "stamping" ? { title: "Making a stamp for this message" }
+            : status === UNCONFIRMED ? { title: "Not confirmed: the session stopped before its delivery was confirmed" }
+            : {};
+    },
+
+    /** The kind of conversation `id` is: "group", "channel" or "dm". */
+    _chatKind(id) {
+        if (GroupStore.isGroupChat(id)) return "group";
+        if (ChannelStore.get(id)) return "channel";
+        return "dm";
+    },
+
+    /** LXMF_BEHAVIOUR.md §11.1: what an unconfirmed send of the open chat
+     *  says (lib/unconfirmed.js), and its Send again, the user's own action,
+     *  the only one that sends it again. */
+    _buildUnconfirmed(m) {
+        return h("div", { className: "msg-unconfirmed" },
+            h("span", { className: "msg-attach-note" }, unconfirmedText(m, this._chatKind(this.state.activeHash))),
+            h("button", { className: "msg-send-again", type: "button", onClick: (e) => {
+                e.stopPropagation();
+                this._sendAgain(m.id, e.currentTarget);
+            } }, "Send again"));
+    },
+
+    /** Send again (RnsClient.sendAgain): it says so in the composer when it cannot go now. */
+    _sendAgain(messageId, button) {
+        if (button) button.disabled = true;
+        Promise.resolve(RnsClient.sendAgain(this.state.activeHash, messageId)).catch((e) => {
+            if (button?.isConnected) button.disabled = false;
+            console.warn(`[retichat] ${messageId.slice(0, 8)} could not be sent again: ${e.message}`);
+            this._composerNotice?.(`Not sent again: ${e.message}`);
+        });
     },
 
     /** Returns the icon character for a given message status. */
@@ -14200,6 +14472,7 @@ const App = {
             case "proved":      return "✓✓";  // double check — direct proof received
             case "sent":        return "✓";   // single check — published to RFed
             case "failed":      return "✗";   // cross — failed
+            case "unconfirmed": return "?";   // question mark — gone out, its delivery never confirmed (§11.1)
             default:            return "";
         }
     },
@@ -15760,6 +16033,15 @@ const App = {
         if (newStatus === "failed" && record?.sendError && !row.querySelector(".msg-send-error")) {
             row.querySelector(".msg-meta")?.before(h("div", { className: "msg-attach-note msg-send-error" }, `Not sent: ${record.sendError}`));
         }
+        // §11.1: an unconfirmed send says so and offers Send again; once it
+        // is anything else, that goes.
+        const unconfirmed = row.querySelector(".msg-unconfirmed");
+        const stored = newStatus === UNCONFIRMED ? (record ?? this._chatRecords(this.state.activeHash ?? contactHash).find(m => m.id === msgId)) : null;
+        if (stored) {
+            const built = this._buildUnconfirmed(stored);
+            if (unconfirmed) unconfirmed.replaceWith(built);
+            else row.querySelector(".msg-meta")?.before(built);
+        } else unconfirmed?.remove();
         // Remove old status span if present
         const oldStatus = row.querySelector(".msg-status");
         if (oldStatus) oldStatus.remove();
@@ -16090,7 +16372,7 @@ window.RetichatTest = {
     },
     /** A channel's stored records, oldest first. */
     channelMessages(name) {
-        return ChannelMsgStore.get(name).map(m => ({ id: m.id, dir: m.dir, content: m.content, status: m.status, srcHash: m.srcHash ?? null, timestamp: m.timestamp }));
+        return ChannelMsgStore.get(name).map(m => ({ id: m.id, dir: m.dir, content: m.content, status: m.status, srcHash: m.srcHash ?? null, timestamp: m.timestamp, wentOut: m.wentOut === true }));
     },
     /** The lxmf.delivery hash this device signs its channel posts with: the
      *  distro's when it holds one, otherwise its own. */
