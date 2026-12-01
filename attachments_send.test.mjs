@@ -196,7 +196,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         withoutLocation: strip, IdMgr: { id: me },
         applyDisplayName: DN.applyToFields, crypto: globalThis.crypto, Harness: { error() {} },
         ContactStore: { allow() {}, touch() {}, setReachable() {}, propagationDelay: (h) => (contacts.get(h)?.isDistro ? 0 : 5), getAll: () => [...contacts.values()] },
-        GroupStore: { getAll: () => [] }, GroupMsgStore: { get: () => [] },
+        GroupStore: { getAll: () => [] }, GroupMsgStore: { get: () => [] }, ChannelStore: { getAll: () => [] }, ChannelMsgStore: { get: () => [] },
         setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; }, clearTimeout() {},
         sGet: () => null,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
@@ -205,6 +205,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         ownHash: lxmfHash(me),
         _initialized: initialized, _onMsg: [], _onSendProgress: [], _onAttachmentState: [],
         _pendingTickets: new Map(), _pendingTimeouts: new Map(),
+        _liveSends: new Set(), // the sends this session made (LXMF_BEHAVIOUR.md §11.1)
         _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
         _stampingSends: new Map(), // the DMs whose stamp lib/lxmf is making (§8.4)
@@ -555,6 +556,7 @@ test("queued messages go oldest first, a text queued after a photo after the pho
     GroupMsgStore.update(groupId, GroupMsgStore.get(groupId)[0].id, { timestamp: 1001.5 });
     install(s.self, {
         ContactStore: { getAll: () => [c] }, MsgStore: s.MsgStore, GroupStore: { getAll: () => [{ groupId }] }, GroupMsgStore,
+        ChannelStore: { getAll: () => [] }, ChannelMsgStore: { get: () => [] },
         Attachments: s.Attachments, Harness: { error() {} }, console: quiet,
     }, ["_dispatchQueued()"]);
     const order = [];
@@ -659,6 +661,7 @@ function dispatcher() {
     const transfers = new SendTransfers({ now: clock.now });
     const self = {
         _onMsg: [], _pendingTimeouts: new Map(), _sendTransfers: transfers, _propagationCopies: new Map(), _stampingSends: new Map(),
+        _liveSends: new Set(), // the sends this session made (LXMF_BEHAVIOUR.md §11.1)
         _decideMessageName: () => null, _recordNameDelivered() {},
         sendingIdentity: () => ({ hash: "a".repeat(32), isDistro: false }),
     };

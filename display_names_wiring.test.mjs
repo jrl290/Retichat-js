@@ -634,6 +634,8 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
     };
     const self = {
         _onMsg: [], _pendingTickets: new Map(), _pendingTimeouts: new Map(),
+        // The sends this session made (LXMF_BEHAVIOUR.md §11.1).
+        _liveSends: new Set(),
         // The propagated copies still to go, by message (RnsClient._propagationCopies).
         _propagationCopies: new Map(),
         // The DMs whose stamp is being made (RnsClient._stampingSends, §8.4).
@@ -769,9 +771,9 @@ test("§4.1 group envelopes (invites included) carry the name per member; only a
         _rememberLxmfKey: async () => {},
         _groupFallbacks: { schedule() { return true; }, prove() {} },
     };
-    install(self, env, [
-        "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-        "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
+    installMethods(self, env, [
+        "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
+        "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
         "_decideMessageName(sourceHex, recipientHex)",
     ]);
 
@@ -786,7 +788,7 @@ test("§4.1 group envelopes (invites included) carry the name per member; only a
     void self._sendGroupEnvelope(memberHash, "hello", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
     await edge.sending(2);
     assert.equal(nameIn(edge.sent[1].bytes).state, "absent");
-    assert.match(methodBody("_deliverGroupEnvelope(memberHash, message, onDelivered = null)"),
+    assert.match(methodBody("_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)"),
         /if \(method === "direct" && onDelivered\) onDelivered\(\);/, "never on a propagation fulfil");
 });
 
@@ -808,9 +810,9 @@ test("§10 the group envelope: old fields now, the 0xD1 map after the switch; th
             _rememberLxmfKey: async () => {},
             _groupFallbacks: { schedule() { return true; }, prove() {} },
         };
-        install(self, env, [
-            "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-            "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
+        installMethods(self, env, [
+            "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
+            "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
             "_decideMessageName(sourceHex, recipientHex)",
         ]);
         void self._sendGroupEnvelope(memberHash, "", {
@@ -975,7 +977,7 @@ test("§4.2 own posts carry the Channel Display Name by the channel rule, record
     const records = [];
     const env = {
         IdMgr: { has: true, id: me }, DistroManager: { has: false }, Buffer, msgpack, Rfed, addressHexOf, toHex: (b) => Buffer.from(b).toString("hex"), console: quiet, channelLxmPack,
-        ChannelMsgStore: { add: (c, m) => { records.push(m); return { id: String(records.length), ...m }; }, updateStatus: () => ({}), held: () => null },
+        ChannelMsgStore: { add: (c, m) => { records.push(m); return { id: String(records.length), ...m }; }, update: () => ({}), updateStatus: () => ({}), held: () => null },
         ChannelStore: { get: () => ({ channelName: CHANNEL }), touch() {} },
         ChannelPostNamesStore: posts, OwnNames: { channel: "Pseud", message: "Not this one" },
         CHANNEL_PUBLISH_PATH,
@@ -997,7 +999,7 @@ test("§4.2 own posts carry the Channel Display Name by the channel rule, record
         },
     };
     const self = {
-        _onMsg: [], _rfedSendChain: Promise.resolve(), _chanSeenIds: new Set(),
+        _onMsg: [], _rfedSendChain: Promise.resolve(), _chanSeenIds: new Set(), _liveSends: new Set(),
         _channelPublishes: new ChannelPublishes(),
         _exchangeIsDown: () => false,
         _ensureChannelSubscribed: async () => {},
@@ -1014,6 +1016,7 @@ test("§4.2 own posts carry the Channel Display Name by the channel rule, record
     install(self, env, [
         "_setChannelPostStatus(channelName, msgId, status)", "sendingIdentity()", "_rfedPostCost()",
         "_rfedRefusalClosesLink(read, what)", "_heardOn(link)", "_requestKeptWhenLost(link, path, data, options, heardLost)",
+        "async _publishChannelPost(channelName, outMsg, poster, { again = false } = {})",
     ]);
     const post = compile("async sendChannelMessage(channelName, content)", env)(self);
     const nameOf = async (wire) => (await channelLxmUnpack(CHANNEL, wire)).displayName;
@@ -1550,7 +1553,7 @@ test("audit L4: group members and channel posters are kept as hidden rows, never
     // DM records), never a hidden row with none (contacts_explicit.test.mjs).
     assert.match(methodBody("_buildSidebarContent()"), /ContactStore\.chats\(\(hash\) => MsgStore\.get\(hash\)\.length > 0\)/);
     assert.doesNotMatch(methodBody("_buildSidebarContent()"), /ContactStore\.(getAll|listed)\(/);
-    for (const method of ["async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)", "async openGroupConversation(groupId)",
+    for (const method of ["async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})", "async openGroupConversation(groupId)",
         "_rememberGroupMemberKeys(memberKeys, mine = null)", "async _handleChannelPacket(packetData)", "async _acceptGroupInvite(groupId)"]) {
         assert.doesNotMatch(methodBody(method), /ContactStore\.add\(/, `${method} never adds a contact`);
     }

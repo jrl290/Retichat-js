@@ -943,7 +943,8 @@ test("a start: LXMF goes to the lxmf.propagation of the node in use, and a key k
     const quiet = { log() {}, warn() {}, error() {} };
     const run = async ({ using, keptKey }) => {
         const STOP = new Error("the endpoint is being built (the test stops here)");
-        const self = { _setStatus() {}, _backupInUseAtStart: () => using };
+        // No stopped session left a send on its way here (LXMF_BEHAVIOUR.md §11.1).
+        const self = { _setStatus() {}, _backupInUseAtStart: () => using, _decideStoppedSends() {} };
         install(self, {}, ["_rfedNodeInUse()"]);
         const env = {
             IdMgr: { has: true, id: null }, ActiveTab: { held: true }, console: quiet, Rfed, addressHexOf, fromHex,

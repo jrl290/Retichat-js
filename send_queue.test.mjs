@@ -51,6 +51,7 @@ import { setAttachmentFields } from "./lib/message_fields.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { propagationFailure } from "./lib/send_progress.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
+import { groupPostStatus } from "./lib/unconfirmed.js";
 import { constValue, withoutBackup } from "./test_app_source.mjs";
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
@@ -116,7 +117,7 @@ function makeStorage() {
  * A stub RnsClient carrying the real bodies of `methods`, over the real
  * message stores. Timers are captured, not run: `timers` holds {fn, ms}.
  */
-function makeClient({ storage = makeStorage(), contacts = [], groups = [], methods = [], env: extra = {} } = {}) {
+function makeClient({ storage = makeStorage(), contacts = [], groups = [], channels = [], methods = [], env: extra = {} } = {}) {
     let clock = 1_000;
     const FakeDate = { now: () => ++clock };
     const Harness = { recordInbound() {}, event() {}, error() {} };
@@ -132,21 +133,28 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], metho
     };
     const groupMap = new Map(groups.map((g) => [g.groupId, g]));
     const GroupStore = { get: (id) => groupMap.get(id) ?? null, getAll: () => [...groupMap.values()], _save() {} };
+    // The channels' posts (none unless given): a post queued when its session stopped carries on too (§11.1).
+    const ChannelMsgStore = new Function("sGet", "sSet", "Date", "addInOrder", `return ${extractObject("ChannelMsgStore")};`)(
+        storage.sGet, storage.sSet, FakeDate, addInOrder);
+    const channelMap = new Map(channels.map((c) => [c.channelName, c]));
+    const ChannelStore = { get: (name) => channelMap.get(name) ?? null, getAll: () => [...channelMap.values()], touch() {} };
     const logs = [];
     const quiet = { log: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) };
     const timers = [];
     const cleared = [];
     const env = {
-        MsgStore, GroupMsgStore, ContactStore, GroupStore, Harness, console: quiet,
+        MsgStore, GroupMsgStore, ContactStore, GroupStore, ChannelStore, ChannelMsgStore, Harness, console: quiet,
         setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
         clearTimeout: (id) => { if (id !== undefined) cleared.push(id); },
-        Identity, Buffer, applyDisplayName,
+        Identity, Buffer, applyDisplayName, groupPostStatus,
         ...extra,
     };
     const self = {
         ...withoutBackup(),
         _initialized: false,
         _onMsg: [],
+        // The sends this session made (LXMF_BEHAVIOUR.md §11.1).
+        _liveSends: new Set(),
         _pendingTimeouts: new Map(),
         _pendingPacketHashes: new Map(),
         // The transfers a send waits on (lib/send_progress.js), on no clock.
@@ -161,7 +169,7 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], metho
         _recordNameDelivered() {},
     };
     for (const signature of methods) self[methodName(signature)] = compile(signature, env)(self);
-    return { self, MsgStore, GroupMsgStore, storage, logs, timers, cleared };
+    return { self, MsgStore, GroupMsgStore, ChannelMsgStore, storage, logs, timers, cleared };
 }
 
 const peer = await Identity.create();
@@ -274,7 +282,7 @@ test("a group message sent before initialization is queued and fanned out once w
     const fanouts = [];
     c.self._fanoutGroupEnvelope = async (targets, content, fields) => {
         fanouts.push({ targets, content, fields });
-        return { fulfilled: targets.length, total: targets.length, methods: [] };
+        return { fulfilled: targets.length, total: targets.length, methods: [], outcomes: targets.map((target) => ({ target, ok: true })) };
     };
 
     const stored = await c.self.sendGroupMessage(group.groupId, "hello group");

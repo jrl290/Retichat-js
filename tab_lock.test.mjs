@@ -315,7 +315,8 @@ function openTab(label, b, log, sessionStorage = new Map(), { storageRefuses = f
         },
         IdMgr: { hash: "ab".repeat(16) },
         Harness: { event: (kind, detail) => events.push(detail.state) },
-        RnsClient: { disconnect: () => log.push(`${label} disconnect`) },
+        // The tab's session: its stop, and the sends it made (LXMF_BEHAVIOUR.md §11.1), which a takeover lets go.
+        RnsClient: { disconnect: () => log.push(`${label} disconnect`), _liveSends: new Set() },
         sessionStorage: {
             getItem: (k) => sessionStorage.get(k) ?? null,
             setItem: (k, v) => {
@@ -485,6 +486,8 @@ function compile(signature, env) {
 async function runConnect({ held, takenOverWhileLoading = false, storage = undefined }) {
     const made = [];
     let configLoads = 0;
+    // When connect() decided what a stopped session left on its way (LXMF_BEHAVIOUR.md §11.1), as configLoads counts.
+    let decided = 0;
     const STOP = new Error("the interface exists (the test stops here)");
     const activeTab = { held };
     const env = {
@@ -512,24 +515,28 @@ async function runConnect({ held, takenOverWhileLoading = false, storage = undef
         localStorage: storage,
     };
     const self = { _setStatus() {}, _followExchange() {}, _watchExchangeRefusal() {}, _backupInUseAtStart: () => null,
-        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {} };
+        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {},
+        _decideStoppedSends: () => { decided++; if (configLoads > 0) made.push("decided after the config"); } };
     let outcome;
     try {
         outcome = await compile("async connect()", env)(self)();
     } catch (e) {
         outcome = e;
     }
-    return { made, configLoads, outcome, STOP };
+    return { made, configLoads, decided, outcome, STOP };
 }
 
 test("no tab registers with the exchange before it holds the lock", async () => {
     const holder = await runConnect({ held: true });
     assert.equal(holder.outcome, holder.STOP, "control: a tab holding the lock gets as far as its interface");
     assert.deepEqual(holder.made, ["Endpoint", "PostInterface", "attach"]);
+    // LXMF_BEHAVIOUR.md §11.1: the tab that holds the lock decides what a stopped session left on its way, once, first.
+    assert.equal(holder.decided, 1, "the sends a stopped session left are decided once, before the config loads");
 
     const blocked = await runConnect({ held: false });
     assert.match(blocked.outcome?.message ?? "", /Retichat is active in another tab/, "refused, and says why");
     assert.equal(blocked.configLoads, 0, "refused before anything else");
+    assert.equal(blocked.decided, 0, "a tab without the lock decides no other session's sends");
     assert.deepEqual(blocked.made, [], "no interface, so no registration");
 
     const takenOver = await runConnect({ held: true, takenOverWhileLoading: true });

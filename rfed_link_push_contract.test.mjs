@@ -258,7 +258,11 @@ test("every request's answer is checked for the refusals that end the link", () 
     for (const signature of readers) {
         assert.match(methodBody(signature), /this\._rfedRefusalClosesLink\(/, signature);
     }
-    const send = methodBody("async sendChannelMessage(channelName, content)");
+    // A channel post's publish is _publishChannelPost's, which sendChannelMessage hands the post it stored to (as
+    // a post carried on or sent again reaches it, LXMF_BEHAVIOUR.md §11.1).
+    assert.match(methodBody("async sendChannelMessage(channelName, content)"), /return this\._publishChannelPost\(channelName, outMsg, poster\);\s*$/,
+        "a channel post's send ends in its publish");
+    const send = methodBody("async _publishChannelPost(channelName, outMsg, poster, { again = false } = {})");
     assert.match(send, /this\._rfedRefusalClosesLink\(read, CHANNEL_PUBLISH_PATH\)/, "a channel post's publish");
     const refusal = methodBody("_rfedRefusalClosesLink(read, what)");
     assert.match(refusal, /Rfed\.REASON\.NO_IDENTITY/);

@@ -26,6 +26,7 @@ import { AttachmentStore, memoryBackend } from "./lib/attachment_store.js";
 import { ObjectUrls, blobType, INLINE_TYPES } from "./lib/object_urls.js";
 import { SendTransfers } from "./lib/send_progress.js";
 import { bubbleText } from "./lib/message_text.js";
+import { UNCONFIRMED } from "./lib/unconfirmed.js";
 import { compile, fn, install } from "./test_app_source.mjs";
 
 // ── a fake DOM, just enough for h() and the bubble ──────────────────────────
@@ -86,7 +87,7 @@ function view() {
     const app = { _statusIcon: (s) => ({ sending: "●", failed: "✗", proved: "✓✓" }[s] ?? "") };
     install(app, {
         h, document, Attachments, AttachmentUrls, isImageAttachment, formatSize, bubbleText,
-        fmtTime: () => "12:00", RnsClient: { _sendTransfers: transfers }, console: { warn() {} },
+        fmtTime: () => "12:00", RnsClient: { _sendTransfers: transfers }, console: { warn() {} }, UNCONFIRMED,
     }, [
         "_buildMsgBubble(m, sender = null)", "_buildAttachments(m)", "_attachmentLink(a)", "_loadAttachment(el, a)",
         "_buildProgressBar(progress)", "_buildSenderLabel(sender)",

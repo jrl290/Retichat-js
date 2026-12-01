@@ -47,7 +47,7 @@ import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
-import { build, constValue, fn, install, memoryStorage } from "./test_app_source.mjs";
+import { build, constValue, fn, install, installMethods, memoryStorage } from "./test_app_source.mjs";
 
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -94,6 +94,7 @@ function makeSender({ storage, me }) {
         ownHash: lxmfHash(me),
         _onMsg: [],
         _pendingTickets: new Map(),
+        _liveSends: new Set(), // the sends this session made (LXMF_BEHAVIOUR.md §11.1)
         _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
         _stampingSends: new Map(), // the DMs whose stamp lib/lxmf is making (§8.4)
@@ -227,13 +228,13 @@ test("the group propagation fallback uploads the exact direct envelope, so the s
         _rememberLxmfKey: async () => {},
         _groupFallbacks: { schedule: (key, ms, fn) => { fallback = fn; return true; }, prove() {} },
     };
-    install(self, {
+    installMethods(self, {
         ContactStore: { get: () => contact, keep: () => contact }, IdMgr: { id: me }, Buffer, console: quiet, crypto: globalThis.crypto,
         applyDisplayName, applyGroupFields, Field, reactionField, packMessage, fromHex, GroupDeliveryEvidence, Date,
         NameLedgerStore: { recordDelivered() {} },
     }, [
-        "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-        "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
+        "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
+        "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
     ]);
     self._sendGroupEnvelope(memberHash, "group words", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
     for (let i = 0; i < 50 && !fallback; i++) await new Promise((resolve) => setImmediate(resolve));

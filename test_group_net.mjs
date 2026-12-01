@@ -53,7 +53,7 @@ import { NameLedger } from "./lib/name_ledger.js";
 import { KnownSiblings, HeldGroupArrivals, FilteredInvites, DistroLeftGroups } from "./lib/group_distro.js";
 import {
     app, build, constValue, fn, memoryStorage, compileMethod, appImports, GROUP_STATUS_METHODS, groupStatusEnv, GROUP_SELF_METHODS,
-    groupSelfEnv, GROUP_DISTRO_METHODS, GROUP_SYNC_METHODS, groupSyncEnv, RECORD_METHODS, recordEnv,
+    groupSelfEnv, GROUP_DISTRO_METHODS, GROUP_SYNC_METHODS, groupSyncEnv, RECORD_METHODS, recordEnv, GROUP_SEND_METHODS,
 } from "./test_app_source.mjs";
 
 export { Identity };
@@ -290,6 +290,9 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
             // there is none to make: the send starts, and `ready` settles,
             // a microtask later, as lib/lxmf's does.
             Promise.resolve().then(() => { if (!outgoing.done) outgoing._ready(); });
+            // Once ready (its stamp made, when it takes one), it is handed
+            // to the network, as lib/lxmf hands it: its `going` (§11.1).
+            outgoing.ready.then(() => outgoing._going(via === "propagation" ? "propagated" : "direct"), () => {});
             return outgoing;
         },
         // No recipient asks a stamp, and none gave a ticket (§8.4).
@@ -304,6 +307,8 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
         _endpoint: side.endpoint,
         _requestPath: (hash) => { paths.push(hash); },
         _onMsg: [], _pendingTickets: new Map(),
+        // The sends this session made (LXMF_BEHAVIOUR.md §11.1).
+        _liveSends: new Set(),
         _groupPathsRequested: new Set(), _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),
         _messageChain: Promise.resolve(), _distroBlobs: Promise.resolve(), _heldDecisions: Promise.resolve(),
         // The DMs whose stamp is being made (§8.4; App._deleteContact reads it).
@@ -349,8 +354,7 @@ export async function groupClient({ me = null, storage = memoryStorage(), filter
         "async _sendGroupInviteChunks(invites)", "async sendGroupAccept(groupId)", "async sendGroupLeave(groupId)",
         "async sendGroupStatus(groupId, memberHash)", "_ownGroupMemberKey(signer = null)", "_groupMemberKeys(memberHashes, signer = null)",
         "createGroup(groupName, memberHashes)", "async sendGroupMessage(groupId, content)", "async _dispatchGroupMessage(groupId, outMsg)",
-        "async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null)", "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-        "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
+        ...GROUP_SEND_METHODS,
         "_decideMessageName(sourceHex, recipientHex)", "_requestGroupPeer(memberHash)", "_waitForGroupPeer(memberHash)",
         "_markGroupPeerReady(memberHash, { fresh = true } = {})", "async _ensureGroupLink(memberHash, publicKeyHex)",
     ]);

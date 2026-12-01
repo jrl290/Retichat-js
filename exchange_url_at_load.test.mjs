@@ -248,7 +248,9 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
     };
     // No backup activated: home is the node in use (RnsClient._backupInUseAtStart).
     self = { exchangeBlocked: "stale", _setStatus(s) { statuses.push(s); }, _followExchange() {}, _backupInUseAtStart: () => null,
-        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {} };
+        _rfedNodeInUse: () => "", _rememberLxmfKeys: async () => {}, _knowRfedNodes: async () => {},
+        // What a stopped session left on its way (LXMF_BEHAVIOUR.md §11.1): exchange_url_at_load has none.
+        _decideStoppedSends() {} };
     self._checkSavedExchange = compile("async _checkSavedExchange(iface, exchangeUrl)", { PagePolicy: p.PagePolicy })(self);
     self._watchExchangeRefusal = compile("_watchExchangeRefusal(iface, exchangeUrl)", { document: doc, location: { href: PAGE }, exchangeRefusalFromViolation })(self);
     self._exchangeIsBlocked = compile("_exchangeIsBlocked(iface, exchangeUrl, reason, found)", { Harness, console })(self);

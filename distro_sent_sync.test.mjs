@@ -172,6 +172,8 @@ function dmSends(u) {
         NameLedgerStore: u.NameLedgerStore, OwnNames: { message: u.name }, setTimeout: () => 0, clearTimeout() {},
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
         Attachments: { warm: async () => [], cool() {} },
+        // No channel here: no post of one to carry on (_dispatchQueued, LXMF_BEHAVIOUR.md §11.1).
+        ChannelStore: { getAll: () => [] }, ChannelMsgStore: { get: () => [] },
     };
     Object.assign(u.self, {
         _pendingTimeouts: new Map(), _propagationCopies: new Map(), _sendTransfers: new SendTransfers(), _onSendProgress: [],
@@ -1037,7 +1039,9 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     assert.deepEqual(sites(code, "_lossWatch", spans), ["RnsClient._lossWatch", "RnsClient._onPacketsLost", "RnsClient._onPacketsLost",
         "RnsClient._requestKeptWhenLost", "RnsClient._requestKeptWhenLost", "RnsClient._requestKeptWhenLost"],
         "the watches: made, told and taken out by the loss report, and set and forgotten by the request they watch, and nowhere else");
-    assert.deepEqual(sites(code, "_requestKeptWhenLost", spans), ["RnsClient._requestKeptWhenLost", "RnsClient._uploadForDistro", "RnsClient.sendChannelMessage"],
+    // A channel post's publish is _publishChannelPost's: its first send's (sendChannelMessage), and that of one carried
+    // on or sent again (LXMF_BEHAVIOUR.md §11.1).
+    assert.deepEqual(sites(code, "_requestKeptWhenLost", spans), ["RnsClient._requestKeptWhenLost", "RnsClient._uploadForDistro", "RnsClient._publishChannelPost"],
         "a Distro Sync's request and a channel post's publish, and no other");
     const kept = method("_requestKeptWhenLost(link, path, data, options, heardLost)");
     assert.match(kept, /^\s*const request = link\.request\(path, data, \{ \.\.\.options, failOnLost: false \}\);/,
@@ -1296,7 +1300,12 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
         _oweDistroMessage: ["RnsClient._sendDistroSentCopy", "RnsClient._oweDistroMessage", "RnsClient._sendDistroChannelSync", "RnsClient._sendDistroGroupSync"],
         _sendDistroSentCopy: ["RnsClient.sendReaction", "RnsClient._dispatchMessage", "RnsClient._sendDistroSentCopy"],
         _sendDistroChannelSync: ["RnsClient._syncChannelMembership", "RnsClient._sendDistroChannelSync"],
-        _dispatchMessage: ["RnsClient.sendMessage", "RnsClient._dispatchMessage", "RnsClient._dispatchQueued"],
+        // Send again (LXMF_BEHAVIOUR.md §11.1): the user's own action on an unconfirmed DM, the bubble's button, run
+        // in the session (SessionViewBridge.CALLS) as a tab asked it: below.
+        _dispatchMessage: ["RnsClient.sendMessage", "RnsClient._dispatchMessage", "RnsClient.sendAgain", "RnsClient._dispatchQueued"],
+        sendAgain: ["RnsClient.sendAgain", "SessionViewBridge.CALLS", "App._sendAgain"],
+        _sendAgain: ["App._buildUnconfirmed", "App._sendAgain"],
+        _buildUnconfirmed: ["App._buildMsgBubble", "App._buildUnconfirmed", "App._updateMsgStatusDOM"],
         sendMessage: ["RnsClient.sendMessage", "SessionWorker.call", "SessionViewBridge.CALLS", "App._buildDmChatView", "App._buildGroupChatView", "App._buildChannelChatView",
             "App._composerKeydown", "App.sendMessage", "App.sendMessage", "RetichatTest.send"],
         _composerKeydown: ["App._buildDmChatView", "App._buildGroupChatView", "App._buildChannelChatView", "App._composerKeydown"],
@@ -1340,6 +1349,15 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     assert.match(member("SessionViewBridge.install"), /for \(const name of \["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_backupInStep"\]\) RnsClient\[name\] = \(\) => \{\};/);
     assert.match(member("SessionViewBridge._reloadStores"), /Object\.assign\(DistroOutboxStore, new DistroOutbox\(nameStorage\)\);/, "a tab's copy, read again");
 
+    // Send again: the click of the button an unconfirmed send's bubble shows (App._buildUnconfirmed), and the one call
+    // it makes, for the open chat and that record; RnsClient.sendAgain sends nothing but a record stored unconfirmed.
+    assert.match(member("App._buildUnconfirmed"),
+        /h\("button", \{ className: "msg-send-again", type: "button", onClick: \(e\) => \{\s*e\.stopPropagation\(\);\s*this\._sendAgain\(m\.id, e\.currentTarget\);\s*\} \}, "Send again"\)/);
+    assert.equal(count(member("App._sendAgain"), /RnsClient\.sendAgain\(this\.state\.activeHash, messageId\)/g), 1);
+    assert.match(member("RnsClient.sendAgain"), /if \(record\?\.dir !== "out" \|\| record\.status !== UNCONFIRMED\) throw new Error\(/,
+        "nothing but a send the user sees unconfirmed");
+    assert.equal(count(member("RnsClient.sendAgain"), /this\._dispatchMessage\(/g), 1);
+
     // A reaction: the react button's click opens the menu, whose quick reactions are clicks; the reactions in a
     // bubble's footer take none.
     assert.match(member("App._buildMessageActions"), /onClick: \(e\) => this\._toggleMessageMenu\(e, m\.id, text\),/);
@@ -1376,13 +1394,22 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     // outgoing one still waiting for its stamp that no stamp of this session's is being made for, is carried on,
     // marked resumed, as the same message; what it owes the Distro is "a DM carried on after the session stopped in
     // its stamp" above: one sent copy in all. Only _dispatchMessage reads that mark.
-    assert.match(member("RnsClient._dispatchQueued"), /const waiting = \(msg\.status === "queued" && msg\.waitFor === "stamp"\) \|\| \(msg\.status === "sending" && msg\.stamping\);\s*if \(msg\.dir !== "out" \|\| !waiting \|\| this\._stampingSends\.has\(msg\.id\)\) continue;\s*MsgStore\.update\(contact\.destHash, msg\.id, \{ status: "queued", waitFor: "init", stamping: false, resumed: true \}\);/,
-        "a DM caught in its stamp, carried on and marked so");
-    assert.deepEqual([...new Set(at("resumed"))], ["RnsClient._dispatchMessage", "RnsClient._dispatchQueued"], "marked there, read and cleared in the dispatch alone");
+    // One that had gone out already (a copy waiting for a later stamp: `wentOut`, §11.1) is never sent again by itself:
+    // _decideStoppedSends made it unconfirmed at the connect before.
+    assert.match(member("RnsClient._dispatchQueued"), /const waiting = \(msg\.status === "queued" && msg\.waitFor === "stamp"\) \|\| \(msg\.status === "sending" && msg\.stamping\);\s*if \(msg\.dir !== "out" \|\| !waiting \|\| msg\.wentOut === true \|\| this\._stampingSends\.has\(msg\.id\)\) continue;\s*MsgStore\.update\(contact\.destHash, msg\.id, \{ status: "queued", waitFor: "init", stamping: false, resumed: true \}\);/,
+        "a DM caught in its stamp, carried on and marked so; none that had gone out");
+    // Send again marks it too (LXMF_BEHAVIOUR.md §11.1: the same message, its hash the one it first went with), as
+    // lib/unconfirmed.js's decision for a DM of a stopped session that had not gone out does (_decideStoppedSends).
+    assert.deepEqual([...new Set(at("resumed"))], ["RnsClient._dispatchMessage", "RnsClient.sendAgain", "RnsClient._dispatchQueued"],
+        "marked there and by Send again, read and cleared in the dispatch alone");
     assert.equal(count(member("RnsClient._dispatchQueued"), /\bresumed\b/g), 1);
-    assert.deepEqual(at(/(["'`])init\1/g), ["RnsClient.sendMessage", "RnsClient._dispatchQueued", "RnsClient._dispatchQueued", "RnsClient.sendGroupMessage",
-        "SessionViewBridge._wrapStores"],
-        "a DM waits for the registration only as sendMessage queues it, or as _dispatchQueued carries on one caught in its stamp (a group message has no copy)");
+    // And as Send again, the user's own, queues one before the exchange first registered (a Group post and a DM:
+    // LXMF_BEHAVIOUR.md §11.1).
+    assert.deepEqual(at(/(["'`])init\1/g), ["RnsClient.sendMessage", "RnsClient.sendAgain", "RnsClient.sendAgain", "RnsClient._dispatchQueued",
+        "RnsClient._dispatchQueued", "RnsClient.sendGroupMessage", "SessionViewBridge._wrapStores"],
+        "a DM waits for the registration only as sendMessage or Send again queues it, or as _dispatchQueued carries on one caught in its stamp (a group message has no copy)");
+    assert.match(member("RnsClient.sendAgain"), /if \(!this\._initialized\) \{\s*MsgStore\.update\(conversationHash, record\.id, \{ \.\.\.again, status: "queued", waitFor: "init" \}\);/,
+        "Send again before the registration: the DM queued, as sendMessage queues one");
     assert.match(member("RnsClient.sendMessage"), /if \(!this\._initialized\) \{\s*const queued = MsgStore\.add\(contact\.destHash, \{\s*dir: "out", content, status: "queued", waitFor: "init",/);
     assert.match(member("RnsClient._dispatchQueued"), /MsgStore\.update\(contact\.destHash, msg\.id, \{ waitFor: null \}\);\s*this\._dispatchMessage\(contact, msg\)\.catch\(/,
         "a queued DM waits no more before it goes, so it goes once");

@@ -28,6 +28,7 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { bubbleText, enterSends, TOUCH_FIRST } from "./lib/message_text.js";
+import { UNCONFIRMED } from "./lib/unconfirmed.js";
 import { clean as cleanDisplayName } from "./lib/display_name.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, fromHex, utf8 } from "./lib/reticulum/bytes.js";
@@ -107,7 +108,7 @@ function bubbles() {
         _buildAttachments: () => null,
     };
     return install(self, {
-        h, bubbleText, fmtTime: () => "12:00", RnsClient: { _sendTransfers: { progressOf: () => null } },
+        h, bubbleText, fmtTime: () => "12:00", RnsClient: { _sendTransfers: { progressOf: () => null } }, UNCONFIRMED,
     }, ["_buildMsgBubble(m, sender = null)", "_buildSenderLabel(sender)", "_buildProgressBar(progress)",
         "_buildMessageActions(m, text)", "_reactable(m)", "_buildReactionMarks(m)"]);
 }

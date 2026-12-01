@@ -24,8 +24,12 @@
  *   - an exchange that lost the publish (its request fails `lost`): "failed"
  *     at once, and rfed's echo after that makes it "sent" (rfed had it
  *     after all);
+ *   - a post a stopped session left "sending" with no mark of whether it
+ *     went (an earlier version's): unconfirmed at the connect, with its note
+ *     and Send again (LXMF_BEHAVIOUR.md §11.1);
  *   - a record whose status changed with no event of its own: the next
- *     message event brings its bubble in line.
+ *     message event brings its bubble in line, the note and Send again gone
+ *     with "unconfirmed".
  * channel_send_status.test.mjs runs the same code under Node over a real
  * link. The stand-in rfed.link is lib/reticulum's Link as the page uses it:
  * request() gives a pending request with its `response` and its
@@ -211,6 +215,12 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             const row = [...document.querySelectorAll(".msg-row[data-msg-id]")].find((r) => r.textContent.includes(txt));
             return row ? (row.querySelector(".msg-status")?.getAttribute("data-msg-status") ?? "(none)") : "(no bubble)";
         }, text);
+        /** What an unconfirmed post's bubble says (App._buildUnconfirmed): its note and its button, or null. */
+        const unconfirmedOf = (text) => page.evaluate((txt) => {
+            const row = [...document.querySelectorAll(".msg-row[data-msg-id]")].find((r) => r.textContent.includes(txt));
+            const box = row?.querySelector(".msg-unconfirmed");
+            return box ? { note: box.querySelector(".msg-attach-note")?.textContent ?? null, button: box.querySelector("button.msg-send-again")?.textContent ?? null } : null;
+        }, text);
         const post = async (text) => {
             const n = await page.evaluate(() => window.__published.length);
             await page.locator("#composer-input").fill(text);
@@ -271,7 +281,14 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
         // (DistroManager.storage), written here behind the stores' back, as
         // the page's localStorage was. In a tab that runs the session nothing
         // hears its writes.
-        assert.equal(await statusOf("posted earlier"), "sending");
+        // The seeded post was "sending" with no mark of whether it went (an
+        // earlier version's): the connect decided it unconfirmed (§11.1,
+        // _decideStoppedSends), its bubble saying so and offering Send again.
+        assert.equal(await statusOf("posted earlier"), "unconfirmed");
+        assert.deepEqual(await unconfirmedOf("posted earlier"), {
+            note: "Not confirmed: the session stopped before the node confirmed it. It shows as sent when the node hands it back.",
+            button: "Send again",
+        });
         await page.evaluate(async (ch) => {
             const storage = (await import(new URL("lib/distro.js", location.href).href)).default.storage;
             const key = `retichat_cmsg_${ch}`;
@@ -279,9 +296,10 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             records.find((m) => m.id === "seeded").status = "failed";
             storage.setItem(key, JSON.stringify(records));
         }, CH);
-        assert.equal(await statusOf("posted earlier"), "sending", "(fixture) the write alone redraws nothing");
+        assert.equal(await statusOf("posted earlier"), "unconfirmed", "(fixture) the write alone redraws nothing");
         await page.evaluate((ch) => window.RetichatTest.client._onMsg.forEach((fn) => fn({ kind: "channel-receive" }, ch)), CH);
         assert.equal(await statusOf("posted earlier"), "failed");
+        assert.equal(await unconfirmedOf("posted earlier"), null, "no longer unconfirmed: its note and Send again gone");
 
         assert.deepEqual([dialogs, pageErrors, elsewhere], [[], [], []], "no complaint, no error, nothing left this machine but esm.sh");
         await context.close();

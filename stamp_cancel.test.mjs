@@ -99,7 +99,7 @@ function stamping(u, lxmf, endpoint, { propagationNodeHash = null } = {}) {
         "async _packDM(contactHash, sender, { content, timestamp, ticket, name = null, attachments = null })",
         "_recordNameDelivered(contactHash, msgId)", "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
         "_propagationFailed(contactHash, msgId, why)", "_dmPacketLost(contactHash, messageId, error)",
-        "_deliverGroupEnvelope(memberHash, message, onDelivered = null)",
+        "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
     ]);
     return u;
 }

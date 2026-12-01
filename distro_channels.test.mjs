@@ -552,7 +552,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         _rfedLinks: new Map(), _rfedReopenArmed: new Set(["link"]), _rfedHello: null, _rfedNode: null, _rfedLxmfTerms: { ...TERMS },
         _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(), _rfedOpenedChannelHashes: new Set(),
         _rfedPullState: new Map(), _rfedLinkGeneration: 1,
-        _pendingTickets: new Map(), _pendingTimeouts: new Map(), _lossWatch: new Map(),
+        _pendingTickets: new Map(), _pendingTimeouts: new Map(), _lossWatch: new Map(), _liveSends: new Set(),
         _distroUploads: new DistroUploads({
             now: () => Date.now(), log,
             setTimer: (fn, ms) => { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; },
@@ -589,6 +589,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
     install(self, env, [
         "sendingIdentity()",
         "async sendChannelMessage(channelName, content)",
+        "async _publishChannelPost(channelName, outMsg, poster, { again = false } = {})",
         "_setChannelPostStatus(channelName, msgId, status)",
         "async _handleChannelPacket(packetData)",
         "_servePushes(link)",

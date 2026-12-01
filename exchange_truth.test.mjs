@@ -283,10 +283,12 @@ test("reconnect() registers again only after the old interface's last send; a ta
 
     // TabLock releases the lock once onTakenOver's promise settles (lib/tab_lock.js).
     const shown = [];
-    const RnsClient = { disconnect: () => lastSends };
+    const RnsClient = { disconnect: () => lastSends, _liveSends: new Set(["a send of this tab's session"]) };
     const takenOver = compile("_takenOver()", { RnsClient, Harness: { event() {} }, console: { log() {} } })({ _show: (kind) => shown.push(kind) })();
     assert.equal(takenOver, lastSends, "_takenOver() returns what RnsClient.disconnect() returned");
     assert.equal(RnsClient._stopWhy, "another tab taking over");
+    // LXMF_BEHAVIOUR.md §11.1: its sends on their way are no longer this session's: the next connect decides them.
+    assert.equal(RnsClient._liveSends.size, 0, "the session's own sends let go");
     assert.deepEqual(shown, ["taken-over"]);
 });
 
@@ -336,7 +338,7 @@ async function makeDmClient(iface) {
     };
     const propagated = [];
     const self = {
-        ownHash: lxmfHash(me), _iface: iface, _lxmf: lxmf, _initialized: true, _onMsg: [], _onSendProgress: [],
+        ownHash: lxmfHash(me), _iface: iface, _lxmf: lxmf, _initialized: true, _onMsg: [], _onSendProgress: [], _liveSends: new Set(),
         _decideMessageName: () => ABSENT, _recordNameDelivered() {},
         _pendingTimeouts: new Map(), _pendingTickets: new Map(), _sendTransfers: new SendTransfers(),
         _propagationCopies: new Map(), // the copies being made ready, which a direct proof cancels
@@ -482,11 +484,11 @@ function makeChannelClient(iface) {
     const subscribing = [];
     const notified = [];
     const self = {
-        _iface: iface, _rfedSendChain: Promise.resolve(), ownHash: lxmfHash(me),
+        _iface: iface, _rfedSendChain: Promise.resolve(), ownHash: lxmfHash(me), _liveSends: new Set(),
         _onMsg: [(event, name) => notified.push({ kind: event?.kind, name })],
         _ensureChannelSubscribed: async (ch) => { subscribing.push(ch); throw new Error("sent on (test stops here)"); },
     };
-    install(self, env, ["async sendChannelMessage(channelName, content)", "_exchangeIsDown()",
+    install(self, env, ["async sendChannelMessage(channelName, content)", "async _publishChannelPost(channelName, outMsg, poster, { again = false } = {})", "_exchangeIsDown()",
         "_setChannelPostStatus(channelName, msgId, status)", "sendingIdentity()"]);
     return { self, channel, ChannelMsgStore, subscribing, notified };
 }

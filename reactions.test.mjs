@@ -34,12 +34,13 @@ import * as LXMF from "./lib/message_fields.js";
 import { FIELD_REACTION, REACTION_TO, REACTION_CONTENT, readReaction, reactionField, DISTRO_SENT_TYPE, setSentHash } from "./lib/message_fields.js";
 import { readHead, skipValue } from "./lib/msgpack_raw.js";
 import * as DN from "./lib/display_name.js";
+import { groupPostStatus } from "./lib/unconfirmed.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { applyGroupFields, readPostId, readSentHash, setPostId, RF_GROUP_POST_ID, RF_SENT_HASH, FIELD_RETICHAT } from "./lib/retichat_field.js";
 import { groupSyncFields, readGroupSync, readGroupSyncFields } from "./lib/group_sync.js";
 import { sentCopyEntryId } from "./lib/distro_outbox.js";
 import { QUICK_REACTIONS, applyReaction, reactionOf, reactionChips } from "./lib/reactions.js";
-import { app, build, install, memoryStorage, groupSyncEnv } from "./test_app_source.mjs";
+import { app, build, install, installMethods, memoryStorage, groupSyncEnv } from "./test_app_source.mjs";
 import { groupClient, recordOf, logLines, lxmfHash, hex, Identity } from "./test_group_net.mjs";
 
 const V = JSON.parse(readFileSync(new URL("./reactions_vectors.json", import.meta.url), "utf8"));
@@ -433,11 +434,11 @@ function envelopeSender(me) {
     };
     const keys = new Map();
     const ContactStore = { keep: (h) => ({ destHash: h, publicKey: keys.get(h) }), get: (h) => ({ destHash: h, publicKey: keys.get(h) }) };
-    install(self, {
+    installMethods(self, {
         ContactStore, Buffer, Field, reactionField, fromHex, packMessage, applyDisplayName: DN.applyToFields, applyGroupFields,
         NameLedgerStore: { recordDelivered() {} }, IdMgr: { id: me }, Date,
-    }, ["async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)",
-        "async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null)"]);
+    }, ["async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
+        "async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null, perMember = null)"]);
     return { self, sent, member(id) { keys.set(lxmfHash(id), hex(id.publicKey)); return lxmfHash(id); } };
 }
 
@@ -526,12 +527,17 @@ test("a Group post gets a 32-hex post id, kept on its record before anything goe
     const fanned = [];
     const owed = [];
     const self = {
-        _initialized: true, _exchangeIsDown: () => false, _onMsg: [],
+        _initialized: true, _exchangeIsDown: () => false, _onMsg: [], _liveSends: new Set(),
         _groupSigner: () => ({ identity: me, hash: own }), _groupSelf: () => new Set([own]), groupFormerDistroText: () => null,
-        _fanoutGroupEnvelope: async (targets, content, fields, signer, onSubmitted) => { fanned.push(fields); onSubmitted(); return { fulfilled: 1, total: 1 }; },
+        // Each member's envelope delivered (its outcome, as _fanoutGroupEnvelope gives it).
+        _fanoutGroupEnvelope: async (targets, content, fields, signer, onSubmitted) => {
+            fanned.push(fields);
+            onSubmitted();
+            return { fulfilled: targets.length, total: targets.length, outcomes: targets.map((target) => ({ target, ok: true })) };
+        },
         _syncGroupAction: (...a) => owed.push(a),
     };
-    install(self, { GroupStore: { get: () => group, _save() {} }, GroupMsgStore, Buffer, crypto: globalThis.crypto, Date, console: logger().console },
+    install(self, { GroupStore: { get: () => group, _save() {} }, GroupMsgStore, Buffer, crypto: globalThis.crypto, Date, console: logger().console, groupPostStatus },
         ["async sendGroupMessage(groupId, content)", "async _dispatchGroupMessage(groupId, outMsg)"]);
     await self.sendGroupMessage(G, "hello all");
     await self.sendGroupMessage(G, "again");

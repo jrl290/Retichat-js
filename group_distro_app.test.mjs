@@ -373,7 +373,7 @@ test("wiring: every group send resolves its signer through _groupSigner at send 
     }
     // The envelope's source is its signer's address (lib/lxmf packMessage's
     // sourceHash), never lib/lxmf's client's own.
-    const envelope = methodBody("async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null)");
+    const envelope = methodBody("async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})");
     assert.match(envelope, /const sourceHex = by\.hash;/);
     assert.match(envelope, /source: by\.identity,[\s\S]*sourceHash: fromHex\(sourceHex\),/);
     assert.match(methodBody("_groupSigner(group)"), /this\._signerFor\(/, "groupSigner is _signerFor(ownMember)");

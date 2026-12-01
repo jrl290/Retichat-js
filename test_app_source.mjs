@@ -33,11 +33,13 @@ function braceMatch(from, label) {
     throw new Error(`could not brace-match ${label}`);
 }
 
-/** The body of the method with this exact signature (4-space indent). */
+/** The body of the method with this exact signature (4-space indent), its
+ *  brace looked for after the whole signature, which may hold braces of its
+ *  own (a destructured `{ at = null, … } = {}`). */
 export function methodBody(signature) {
     const start = app.indexOf(`\n    ${signature} {`);
     assert.notEqual(start, -1, `${signature} is missing from app.js`);
-    const [open, close] = braceMatch(start + signature.length, signature);
+    const [open, close] = braceMatch(start + `\n    ${signature}`.length, signature);
     return app.slice(open + 1, close);
 }
 
@@ -177,15 +179,9 @@ export const GROUP_STATUS_METHODS = [
     "async _decideHeldGroupChangesNow()",
 ];
 
-/** The body of the method with this exact signature, its brace looked for
- *  after the whole signature (methodBody looks a few characters into it, so
- *  a default `= {}` in the signature would read as the body). */
-function wholeMethodBody(signature) {
-    const start = app.indexOf(`\n    ${signature} {`);
-    assert.notEqual(start, -1, `${signature} is missing from app.js`);
-    const [open, close] = braceMatch(start + `\n    ${signature}`.length, signature);
-    return app.slice(open + 1, close);
-}
+/** The body of the method with this exact signature (methodBody: its brace
+ *  looked for after the whole signature). */
+const wholeMethodBody = methodBody;
 
 /** compile, for a method whose parameter defaults read `this.` too
  *  (`identity = this._knownIdentity(…)`): they read `self.`; and whose
@@ -307,6 +303,20 @@ export const GROUP_SYNC_METHODS = [
     "_applyGroupSyncLeft(sync)",
     "_learnDistroSibling(d, by, what)",
     "_onDistroChangedForGroups()",
+];
+
+/**
+ * A Group envelope's way out, as _dispatchGroupMessage and the group control
+ * messages take it: the fan-out to the members, one member's envelope (the
+ * time and name state it had given back, when a post goes again or carries
+ * on: LXMF_BEHAVIOUR.md §11.1) and its delivery, direct and then the
+ * propagated copy, each saying when it is handed to the network (`onGoing`).
+ * Installed with installMethods (its signatures hold braces).
+ */
+export const GROUP_SEND_METHODS = [
+    "async _fanoutGroupEnvelope(targets, content, fields, signer = null, onSubmitted = null, perMember = null)",
+    "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
+    "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
 ];
 
 /** What GROUP_SYNC_METHODS import from lib/, and REACTION_CONTENT_MAX,
