@@ -52,7 +52,9 @@ import { formatSize } from "./lib/attachment_limits.js";
 import { propagationFailure } from "./lib/send_progress.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import { groupPostStatus } from "./lib/unconfirmed.js";
-import { constValue, withoutBackup } from "./test_app_source.mjs";
+import { constValue, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 const css = await readFile(new URL("./style.css", import.meta.url), "utf8");
@@ -397,6 +399,8 @@ function makePropagationClient({ node = "unreachable", contacts }) {
             IdMgr: { id: me }, DistroManager: { has: false }, ActiveTab: { held: true },
             Field, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, formatSize, propagationFailure,
             LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+            // The copy's "failed" listener compares a cancel's reason with it.
+            STAMP_CANCELLED: constValue("STAMP_CANCELLED"),
         },
     });
     Object.assign(c.self, {

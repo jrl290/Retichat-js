@@ -49,9 +49,11 @@ import {
 } from "./lib/attachment_limits.js";
 import { SendTransfers, transferProgress, propagationFailure, PROGRESS_START } from "./lib/send_progress.js";
 import { readPropagationAppData } from "./lib/lxmf/index.js";
-import { app, build, compile, constValue, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, constValue, install, memoryStorage, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { withoutLocation } from "./lib/photo_metadata.js";
 import { TAG, exifOf, gpsJpeg, numberOf, readTiff, sentinelsIn } from "./test_photos.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
@@ -200,6 +202,7 @@ async function sender({ backend = memoryBackend({ persistent: true }), perSyncKb
         setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; }, clearTimeout() {},
         sGet: () => null,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const self = {
         ownHash: lxmfHash(me),

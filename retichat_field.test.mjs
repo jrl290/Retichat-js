@@ -35,6 +35,9 @@ import { groupInfoOf } from "./lib/retichat_message.js";
 import { extractGroupFields, groupFieldsOfPayload } from "./lib/message_fields.js";
 import * as DN from "./lib/display_name.js";
 import * as RF from "./lib/retichat_field.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const COPY = new URL("./retichat_field_vectors.json", import.meta.url);
 const ORIGINAL = new URL("../LXMF-rust/tests/retichat_field_vectors.json", import.meta.url);

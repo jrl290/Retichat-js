@@ -56,8 +56,10 @@ import { formatSize } from "./lib/attachment_limits.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import * as Rfed from "./lib/rfed.js";
-import { build, compile, constValue, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { build, compile, constValue, install, memoryStorage, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { captureLog, eventually, fakeTimers, rawPacket, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+
+failOnSilentThrows();
 
 const quietConsole = { log() {}, warn() {}, error() {} };
 
@@ -335,6 +337,7 @@ async function makeDmClient(iface) {
         DistroManager: { has: false }, IdMgr: { id: me }, applyDisplayName, Field, setAttachmentFields, packMessage, withStamp, fromHex, toHex,
         newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure, Attachments: { peek: () => null, get: async () => null },
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const propagated = [];
     const self = {

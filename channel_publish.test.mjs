@@ -25,6 +25,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ChannelPublishes, ANSWER_LIVE_MS, CHANNEL_PUBLISH_PATH, publishRefusal } from "./lib/channel_publish.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 /** A ChannelPublishes on a clock the test moves (`advance`), and what it
  *  says: `outcomes` (each sent/failed call) and `lines` (its §1 log). */

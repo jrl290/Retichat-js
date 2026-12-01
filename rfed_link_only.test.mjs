@@ -28,7 +28,9 @@ import * as Rfed from "./lib/rfed.js";
 import { Identity, LinkState } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { rfedPair, until } from "./test_link_pair.mjs";
-import { constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
+import { constValue, fn, install, methodBody, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const rttMs = fn("rttMs", "link", {});

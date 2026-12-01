@@ -47,7 +47,9 @@ import { linkIdOf } from "./lib/reticulum/link.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { packets, rfedPair, until } from "./test_link_pair.mjs";
-import { compile, constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
+import { compile, constValue, fn, install, methodBody, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 /** A stub carrying the real _rfedDeferUntilAnnounce / _rfedRunPending bodies. */
 function makeClient({ now = 1_000_000 } = {}) {

@@ -32,7 +32,9 @@ import { Field } from "./lib/lxmf/index.js";
 import { decodePacket, PacketType, Context } from "./lib/reticulum/packet.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
-import { fn, methodBody, memoryStorage } from "./test_app_source.mjs";
+import { fn, methodBody, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const now = () => Date.now() / 1000;

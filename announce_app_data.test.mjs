@@ -26,7 +26,9 @@ import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { LxmfClient, DISTRO_MARK, deliveryAppData, distroAppData as libDistroAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
 import { FIELD_CUSTOM_TYPE, FIELD_CUSTOM_DATA, DISTRO_TRANSFER_TYPE, distroTransferKeyFromFields } from "./lib/message_fields.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage } from "./test_app_source.mjs";
+import { install, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 

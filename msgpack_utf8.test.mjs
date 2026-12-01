@@ -22,6 +22,9 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import { decode, encode, float64, MsgpackError } from "./lib/reticulum/msgpack.js";
 import { utf8 } from "./lib/reticulum/bytes.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const fixstr = (bytes) => Buffer.concat([Buffer.from([0xa0 | bytes.length]), Buffer.from(bytes)]);
 const str8 = (bytes) => Buffer.concat([Buffer.from([0xd9, bytes.length]), Buffer.from(bytes)]);

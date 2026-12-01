@@ -19,6 +19,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Identity } from "./lib/reticulum/index.js";
 import { captureLog, eventually, fakePage, fakeTimers, rawPacket, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const URL_BASE = "https://node.example/reticulum";
 

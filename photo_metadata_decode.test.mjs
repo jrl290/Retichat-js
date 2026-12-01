@@ -27,6 +27,9 @@ import {
     exifSegment, xmpSegment, iptcSegment, iccSegment, adobeSegment, comSegment, goproSegment, jpegWith, jpegSegments,
     gainMapJpeg, png, pngChunk, textChunk, webp, riffChunk,
 } from "./test_photos.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test

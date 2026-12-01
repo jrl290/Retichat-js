@@ -34,8 +34,10 @@ import { Buffer } from "node:buffer";
 import { Field, readMessage, notificationTicketOf } from "./lib/lxmf/index.js";
 import { extractGroupFields } from "./lib/message_fields.js";
 import { SendTransfers } from "./lib/send_progress.js";
-import { appImports, constValue, installMethods } from "./test_app_source.mjs";
+import { appImports, constValue, installMethods, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, network, settle, lxmfHash, hex, quiet, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const IMPORTS = await appImports();
 
@@ -73,6 +75,7 @@ function sends(u) {
         // The propagation delay and the send ceiling are timers of the page: none fires here.
         setTimeout: () => 0, clearTimeout() {},
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     Object.assign(u.self, {
         _pendingTimeouts: new Map(), _propagationCopies: new Map(), _sendTransfers: new SendTransfers(), _onSendProgress: [],

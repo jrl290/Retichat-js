@@ -28,8 +28,10 @@ import { Identity } from "./lib/reticulum/index.js";
 import { equal, fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { PostInterface } from "./lib/post/post_interface.js";
-import { build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
+import { build, compile, constValue, fn, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { captureLog, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
+
+failOnSilentThrows();
 
 class El {
     constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.style = {}; this.className = ""; this.title = ""; }

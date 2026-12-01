@@ -49,7 +49,9 @@ import * as msgpack from "./lib/reticulum/msgpack.js";
 import { decodePacket } from "./lib/reticulum/packet.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import { captureLog, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
-import { compile, constValue, fn, install, withoutBackup } from "./test_app_source.mjs";
+import { compile, constValue, fn, install, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const rttMs = fn("rttMs", "link", {});

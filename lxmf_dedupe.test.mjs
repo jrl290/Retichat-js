@@ -47,7 +47,9 @@ import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
-import { build, constValue, fn, install, installMethods, memoryStorage } from "./test_app_source.mjs";
+import { build, constValue, fn, install, installMethods, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -89,6 +91,7 @@ function makeSender({ storage, me }) {
         ContactStore: { setReachable() {} }, console: quiet,
         Field, applyDisplayName, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"), propagationFailure,
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const self = {
         ownHash: lxmfHash(me),
@@ -232,6 +235,7 @@ test("the group propagation fallback uploads the exact direct envelope, so the s
         ContactStore: { get: () => contact, keep: () => contact }, IdMgr: { id: me }, Buffer, console: quiet, crypto: globalThis.crypto,
         applyDisplayName, applyGroupFields, Field, reactionField, packMessage, fromHex, GroupDeliveryEvidence, Date,
         NameLedgerStore: { recordDelivered() {} },
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // an envelope's "failed" listener reads it
     }, [
         "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
         "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",

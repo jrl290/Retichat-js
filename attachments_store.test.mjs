@@ -23,7 +23,9 @@ import { sha256 } from "./lib/hashes.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { AttachmentStore, attachmentKey, keysOf, memoryBackend, indexedDbBackend } from "./lib/attachment_store.js";
 import { ObjectUrls } from "./lib/object_urls.js";
-import { build, fn, install, memoryStorage } from "./test_app_source.mjs";
+import { build, fn, install, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const sha = (b) => createHash("sha256").update(Buffer.from(b)).digest("hex");

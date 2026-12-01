@@ -38,7 +38,9 @@ import { addressHexOf, addressOf } from "./lib/hashes.js";
 import { distroAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, build, compile, fn, install, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, fn, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const quiet = { log() {}, warn() {}, error() {} };

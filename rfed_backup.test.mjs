@@ -14,7 +14,9 @@ import {
     BackupState, NodesHeard, OneRunAtATime, IN_STEP_AGAIN_MS, KEY,
     backupFieldRefusal, homeIsDown, nodeHash,
 } from "./lib/rfed_backup.js";
-import { memoryStorage } from "./test_app_source.mjs";
+import { memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const HOME = "aa".repeat(16);
 const B = "bb".repeat(16);

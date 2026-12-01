@@ -58,6 +58,9 @@ import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { channelHash } from "./lib/rfed_channel.js";
 import { decode } from "./lib/reticulum/msgpack.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];

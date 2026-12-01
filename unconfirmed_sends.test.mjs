@@ -58,8 +58,10 @@ import { ChannelPublishes } from "./lib/channel_publish.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { SendTransfers } from "./lib/send_progress.js";
 import { UNCONFIRMED, unconfirmedText } from "./lib/unconfirmed.js";
-import { appImports, build, constValue, installMethods, memoryStorage } from "./test_app_source.mjs";
+import { appImports, build, constValue, installMethods, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
 import { Identity, groupClient, lxm, lxmfHash, settle } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 /** Every name app.js imports, as the page binds it: the ground of the environment the methods are compiled over. */
 const IMPORTS = await appImports();
@@ -113,6 +115,7 @@ function session(u, link = rfedLink()) {
         DistroManager: u.DistroManager, NameLedgerStore: u.NameLedgerStore, OwnNames: { message: u.name, channel: null },
         ownLxmfDestinationHash: () => u.own, setTimeout: () => 0, clearTimeout() {},
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
         Attachments: { warm: async () => [], cool() {} },
     };
     Object.assign(u.self, {

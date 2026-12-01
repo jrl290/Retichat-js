@@ -68,8 +68,10 @@ import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { app, build, constValue, fn, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
+import { app, build, constValue, fn, install, methodBody, memoryStorage, compile, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
 import { packets, rfedPair, within } from "./test_link_pair.mjs";
+
+failOnSilentThrows();
 
 const CHANNEL = "public.indicator";
 const quiet = { log() {}, warn() {}, error() {} };

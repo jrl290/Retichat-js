@@ -36,7 +36,9 @@ import { addressHexOf, destinationHash, identityHash, nameHash } from "./lib/has
 import { distroAppData } from "./lib/lxmf/index.js";
 import * as Rfed from "./lib/rfed.js";
 import { BackupState, NodesHeard, OneRunAtATime, KEY, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
-import { compile, constValue, fn, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { compile, constValue, fn, install, memoryStorage, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (b) => Buffer.from(b).toString("hex");
 /** A value as the link hands it over: packed by the node, decoded by lib/reticulum's msgpack. */

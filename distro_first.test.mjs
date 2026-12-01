@@ -42,7 +42,9 @@ import { toHex } from "./lib/reticulum/bytes.js";
 import { distroAppData } from "./lib/lxmf/index.js";
 import { channelHash } from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, constValue, install, methodBody, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { app, constValue, install, methodBody, memoryStorage, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
 const RFED_HELLO_PULL_PAGES = constValue("RFED_HELLO_PULL_PAGES");

@@ -19,6 +19,9 @@ import test from "node:test";
 import {
     channelShareText, channelShareHint, isPrivateChannelName,
 } from "./lib/channel_name.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const PRIVATE_HINT = "Share the full name to invite someone. Anyone with it can read and post.";
 const PUBLIC_HINT = "Anyone who knows the name can join.";

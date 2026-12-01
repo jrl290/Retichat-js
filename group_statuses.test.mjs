@@ -42,8 +42,10 @@ import { sha256 } from "./lib/hashes.js";
 import { extractGroupFields } from "./lib/message_fields.js";
 import * as RF from "./lib/retichat_field.js";
 import { senderKeyEntry, packedMessage, STATUS_PACKED_LIMIT } from "./lib/group_status.js";
-import { app, methodBody, objectLiteral } from "./test_app_source.mjs";
+import { app, methodBody, objectLiteral, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, network, settle, lxm, lxmfHash, hex, oldFields, newFields, groupRule, recordOf, Identity, logLines } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const G = "9a".repeat(16);
 const keyOf = (identity) => senderKeyEntry(lxmfHash(identity), hex(identity.publicKey));

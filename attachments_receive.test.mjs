@@ -37,8 +37,11 @@ import { AttachmentStore, memoryBackend } from "./lib/attachment_store.js";
 import { Medium, addClient, addNode } from "./lxmf-tests/helpers.js";
 import {
     appImports, build, constValue, install, installGroupSelf, installMethods, memoryStorage, messageHandler, RECORD_METHODS, recordEnv,
+    failOnSilentThrows,
 } from "./test_app_source.mjs";
 import { recordOf, lxmfHash, appFunction, GROUP_FIELDS, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 /** Every name app.js imports, as the page binds it: the methods below are compiled over it. */
 const IMPORTS = await appImports();

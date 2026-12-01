@@ -38,6 +38,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { LinkState } from "./lib/reticulum/index.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 

@@ -29,7 +29,9 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connectSourceLists, exchangeUrlRefusal, exchangeRefusalFromViolation, isExchangeRequest, sourceListAllows, EXCHANGE_PATHS } from "./lib/connect_policy.js";
-import { app, build, compile, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 /** The policy the nodes send with index.html: the .htaccess line, read as

@@ -61,7 +61,9 @@ import { Identity } from "./lib/reticulum/index.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
-import { app, build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, constValue, fn, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -241,6 +243,9 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
         PrivacyFilter: {},
         OwnNames: { announce: null },
         lxmfStore: () => ({}),
+        // The session's storage (app.js's localStorage, Session.storage), with nothing a build before 2026-10-14
+        // left in it for connect() to take away.
+        localStorage: { keys: () => [], removeItem: (key) => assert.fail(`nothing to remove here: ${key}`) },
         ownLxmfDestinationHash: () => null,
         Rfed: { propagationAddress: () => "c".repeat(32) },
         addressHexOf: () => "",

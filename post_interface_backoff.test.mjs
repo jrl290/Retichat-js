@@ -24,6 +24,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PostInterface } from "./lib/post/post_interface.js";
 import { captureLog, eventually, fakePage, fakeTimers, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const S = 1000;
 const STEPS = [2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map((s) => s * S);

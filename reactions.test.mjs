@@ -40,8 +40,10 @@ import { applyGroupFields, readPostId, readSentHash, setPostId, RF_GROUP_POST_ID
 import { groupSyncFields, readGroupSync, readGroupSyncFields } from "./lib/group_sync.js";
 import { sentCopyEntryId } from "./lib/distro_outbox.js";
 import { QUICK_REACTIONS, applyReaction, reactionOf, reactionChips } from "./lib/reactions.js";
-import { app, build, install, installMethods, memoryStorage, groupSyncEnv } from "./test_app_source.mjs";
+import { app, build, install, installMethods, memoryStorage, groupSyncEnv, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, recordOf, logLines, lxmfHash, hex, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const V = JSON.parse(readFileSync(new URL("./reactions_vectors.json", import.meta.url), "utf8"));
 const DEVICE = "0123456789abcdef0123456789abcdef";

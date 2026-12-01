@@ -37,6 +37,9 @@ import { extractGroupFields } from "./lib/message_fields.js";
 import * as RF from "./lib/retichat_field.js";
 import { render, VECTORS_PATH, SHARED_PATH } from "./tools/group_status_vectors.mjs";
 import { groupClient, settle, hex, Identity } from "./test_group_net.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 /** The vectors: this repository's copy, as a phone reads it. */
 const vectors = JSON.parse(readFileSync(VECTORS_PATH, "utf8"));

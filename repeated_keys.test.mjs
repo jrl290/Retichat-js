@@ -19,6 +19,9 @@ import { refusal, refuseAsPython, isRefusal, REFUSED_WHOLE, NESTING_MAX_DEPTH } 
 import { Identity } from "./lib/reticulum/index.js";
 import { addressOf, sha256 } from "./lib/hashes.js";
 import { channelIdentity, channelDeliveryHash, channelLxmUnpack, CHANNEL_POST_REFUSED } from "./lib/rfed_channel.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (h) => Buffer.from(h.replace(/\s+/g, ""), "hex");
 /** A map {a: 0, b: 1} of two keys given as msgpack hex. */

@@ -38,8 +38,10 @@ import {
     boundSenderKey, deliveryHashOf, packedHeld, packedMessage, senderKeyEntry, statusChangeVerdict,
     PACKED_HEADER_LENGTH, STATUS_PACKED_LIMIT, STATUS_PAYLOAD_LIMIT,
 } from "./lib/group_status.js";
-import { build } from "./test_app_source.mjs";
+import { build, failOnSilentThrows } from "./test_app_source.mjs";
 import { lxm, lxmfHash, hex, oldFields, newFields, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const G = "0123456789abcdef0123456789abcdef";
 const keyOf = (identity) => senderKeyEntry(lxmfHash(identity), hex(identity.publicKey));

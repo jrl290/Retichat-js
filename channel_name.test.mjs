@@ -18,6 +18,9 @@ import {
     initialChannelValue, regenerateRoot, pasteChannelName, typeChannelName,
     validateChannelName, visibilityHint,
 } from "./lib/channel_name.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const fixedRoot = () => "0123456789abcdef";
 

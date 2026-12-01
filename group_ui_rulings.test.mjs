@@ -26,8 +26,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { Buffer } from "node:buffer";
-import { compile, install, fn, methodBody } from "./test_app_source.mjs";
+import { compile, install, fn, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, lxmfHash, quiet, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 // ── a small fake DOM ───────────────────────────────────────────────────────
 

@@ -57,7 +57,9 @@ import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { install, memoryStorage, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 
 const COPY = new URL("./distro_sync_vectors.json", import.meta.url);

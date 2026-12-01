@@ -32,7 +32,9 @@ import { Buffer } from "node:buffer";
 
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
-import { constValue, install, methodBody } from "./test_app_source.mjs";
+import { constValue, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
 const DISTRO = Buffer.alloc(16, 0xd0);

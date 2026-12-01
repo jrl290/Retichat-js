@@ -31,6 +31,9 @@ import {
     SUPERSEDED_MESSAGE, captureLog, eventually, fakePage, fakeTimers, rawPacket, record, signedBytesOf,
     signingInterface, stage1Node, tick, upSigned,
 } from "./test_stage1_node.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const source = await readFile(new URL("./lib/post/post_interface.js", import.meta.url), "utf8");
 const URL_BASE = "https://node.example/reticulum";

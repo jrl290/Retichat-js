@@ -27,7 +27,9 @@ import { ObjectUrls, blobType, INLINE_TYPES } from "./lib/object_urls.js";
 import { SendTransfers } from "./lib/send_progress.js";
 import { bubbleText } from "./lib/message_text.js";
 import { UNCONFIRMED } from "./lib/unconfirmed.js";
-import { compile, fn, install } from "./test_app_source.mjs";
+import { compile, fn, install, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 // ── a fake DOM, just enough for h() and the bubble ──────────────────────────
 

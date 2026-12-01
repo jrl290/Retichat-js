@@ -52,9 +52,11 @@ import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } fr
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
 import { SendTransfers } from "./lib/send_progress.js";
-import { appImports, build, compile, constValue, fn, install, installMethods, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { appImports, build, compile, constValue, fn, install, installMethods, memoryStorage, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
 import { T0, rfedPair, until } from "./test_link_pair.mjs";
 import { groupClient, settle as settleClients } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 /** Every name app.js imports, as its modules export them (test_app_source.mjs appImports). */
@@ -171,6 +173,7 @@ function dmSends(u) {
         Harness: u.Harness, console: quiet, Date, IdMgr: { has: true, id: u.me, pubKey: u.pubKey }, DistroManager: u.DistroManager,
         NameLedgerStore: u.NameLedgerStore, OwnNames: { message: u.name }, setTimeout: () => 0, clearTimeout() {},
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
         Attachments: { warm: async () => [], cool() {} },
         // No channel here: no post of one to carry on (_dispatchQueued, LXMF_BEHAVIOUR.md §11.1).
         ChannelStore: { getAll: () => [] }, ChannelMsgStore: { get: () => [] },

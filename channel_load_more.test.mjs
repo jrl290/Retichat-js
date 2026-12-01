@@ -33,7 +33,9 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
-import { app as source, constValue, fn, install } from "./test_app_source.mjs";
+import { app as source, constValue, fn, install, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 // ── a fake DOM, just enough for h(), getElementById and replaceWith ─────────
 
