@@ -264,6 +264,7 @@ const PERSISTENT_METHODS = [
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()",
     "_waitForRfedService(aspects)", "async _rfedAsk(path, packedValue)", "_rfedCarrier()",
     "async pullChannel(channelName)", "async openChannel(channelName)", "_exchangeIsDown()",
+    "_homeRequestUnanswered(link, path)", "_homeRequestAnswered(link)",
 ];
 
 /** The run after a hello and what it reckons with (withRealRun). */
@@ -1363,4 +1364,124 @@ test("the persistent-link paths schedule nothing", () => {
         assert.doesNotMatch(extractMethod(signature), /setTimeout|setInterval/,
             `${signature}: a re-open, a hello or a pull follows an event, never a clock (DESIGN_PRINCIPLES §3)`);
     }
+});
+
+// ── A request unanswered on home's link: close it and link home again, once ──
+//
+// James, 2026-11-30 ("Yes, fix them"): that day the home node stopped
+// answering requests on the links it already held (a channel pull got no
+// response within its timeout), while new links worked at once; a page that
+// kept its link went without its channels' posts until it was reloaded. A
+// request on home's held link that gets no answer within its own timeout,
+// the node holding it, closes that link and links home again, once, on that
+// event: the request is not sent again, and the next event or the user's
+// next action uses the new link. On the link so opened, a request that also
+// goes unanswered is handled as before, until a request there other than
+// its hello is answered.
+
+/** A client whose home link is up, whose requests time out after `ms`
+ *  (their own timeout, rfedRequestTimeoutMs, made short), and whose node
+ *  holds every request but the hello and answers none. */
+async function upAndUnanswered(ms = 150) {
+    const c = makePersistent();
+    const first = await c.up();
+    c.env.rfedRequestTimeoutMs = () => ms;
+    c.node.answer = () => undefined;
+    return { c, first };
+}
+
+const unanswered = (ms) => (e) => e.unanswered === true && e.message.includes(`no response within ${ms} ms`);
+
+test("a request on home's link that gets no answer within its own timeout closes the link and links home again, once; the request is not sent again", async () => {
+    const { c, first } = await upAndUnanswered();
+    await assert.rejects(c.self._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.nothing()), unanswered(150),
+        "its caller has its failure, as before");
+    await until(() => c.links.length === 2, "a new link to home");
+    assert.equal(first.status, Link.CLOSED);
+    assert.equal(first.closeReason, Link.INITIATOR_CLOSED, "closed by this client");
+    assert.ok(c.log.warn.some((l) => l.includes(`${Rfed.PATH.CHANNEL_PULL} got no answer within its timeout — the link is closed and home linked again, once`)));
+    await c.establish(c.links[1]);
+    assert.equal(c.self._rfedLinks.get("link"), c.links[1], "the new link is up: its hello was accepted");
+    assert.deepEqual(c.node.on(0), ["identify", Rfed.PATH.HELLO, Rfed.PATH.CHANNEL_PULL]);
+    assert.deepEqual(c.node.on(1), ["identify", Rfed.PATH.HELLO], "the new link said its hello, and nothing was sent again");
+    assert.ok(c.calls.includes("hello run on 1, coming up"), "what its hello lists runs as on every new link");
+    assert.equal(c.links[1].rfedAfterUnanswered, true, "the link a relink opened");
+    assert.equal(c.self._rfedReopenArmed.has("link"), true, "re-armed by its hello's acceptance");
+});
+
+test("on the link a relink opened, a request that also goes unanswered is handled as before; one answered there lets it relink once again", async () => {
+    const { c } = await upAndUnanswered();
+    await assert.rejects(c.self._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.nothing()), unanswered(150));
+    await until(() => c.links.length === 2, "the relink");
+    await c.establish(c.links[1]);
+
+    await assert.rejects(c.self._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.nothing()), unanswered(150));
+    await settle();
+    assert.equal(c.links.length, 2, "no second relink");
+    assert.equal(c.links[1].status, Link.ACTIVE, "the link stays as it was");
+    assert.ok(c.log.warn.some((l) => l.includes(`${Rfed.PATH.CHANNEL_PULL} got no answer on the link opened after one before it; not linked again (handled as before)`)));
+
+    // A request there other than its hello answered: it may relink once again.
+    c.node.answer = () => [true];
+    await c.self._rfedRequest(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.nothing());
+    await settle();
+    assert.equal(c.links[1].rfedAfterUnanswered, false);
+    c.node.answer = () => undefined;
+    await assert.rejects(c.self._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.nothing()), unanswered(150));
+    await until(() => c.links.length === 3, "relinked once again");
+    assert.equal(c.links[1].status, Link.CLOSED);
+});
+
+test("no relink for the backup's link while it serves, a link that is not the held one, an answer that refuses, or a request failed by its link's close", async () => {
+    const { c, first } = await upAndUnanswered();
+    // The backup serves: the link in use is not home's.
+    c.self._rfedUsing = "b".repeat(32);
+    c.self._homeRequestUnanswered(first, Rfed.PATH.CHANNEL_PULL);
+    c.self._rfedUsing = null;
+    // A link the device let go.
+    c.self._homeRequestUnanswered({ status: Link.ACTIVE, rfedNode: c.self._cfg.rfedNodeHash }, Rfed.PATH.CHANNEL_PULL);
+    await settle();
+    assert.equal(c.links.length, 1);
+    assert.equal(first.status, Link.ACTIVE);
+
+    // A refusal is an answer.
+    c.node.answer = () => [false, "invalid"];
+    await c.self._rfedRequest(Rfed.PATH.CHANNEL_SUBSCRIBE, Rfed.nothing());
+    await settle();
+    assert.equal(c.links.length, 1);
+    assert.equal(first.status, Link.ACTIVE);
+
+    // A request the link's close fails is not unanswered: the close's own
+    // handling applies (here, its re-open once).
+    c.node.answer = () => undefined;
+    const failed = assert.rejects(c.self._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.nothing()),
+        (e) => e.unanswered === false && e.message.includes("the link closed before a response"));
+    await settle();
+    await c.closeUnder(first, Link.TIMEOUT);
+    await failed;
+    assert.ok(!c.log.warn.some((l) => l.includes("got no answer within its timeout")), "no relink");
+    assert.ok(c.log.log.some((l) => l.includes("re-opening it once")), "the close's own re-open");
+});
+
+test("any request on home's link takes part, whoever sends it: one sent on the link itself, as a Distro Sync or a post is, relinks when unanswered", async () => {
+    const { c, first } = await upAndUnanswered();
+    const id = first.sendRequestPacked(Rfed.PATH.DISTRO_SYNC, Rfed.nothing(), { timeoutMs: 150 });
+    await assert.rejects(first.responseFor(id), unanswered(150));
+    await until(() => c.links.length === 2, "the relink");
+    assert.ok(c.log.warn.some((l) => l.includes(`${Rfed.PATH.DISTRO_SYNC} got no answer within its timeout`)));
+    // The link, not each sender, tells it: _ensureRfedLink listens on every link it opens.
+    const ensure = extractMethod("_ensureRfedLink()");
+    assert.match(ensure, /link\.on\("unanswered", \(\{ path \}\) => this\._homeRequestUnanswered\(link, path\)\)/);
+    assert.match(ensure, /link\.rfedAfterUnanswered && path !== Rfed\.PATH\.HELLO/);
+});
+
+test("lib/rns/link.js: a request with no response within its timeout fails marked unanswered; one failed by its link's close is not", async () => {
+    const { a, b } = linkPair();
+    b.on("request", () => {});   // takes it, answers nothing
+    const id = a.sendRequest("/x", null, { timeoutMs: 100 });
+    await assert.rejects(a.responseFor(id), unanswered(100));
+    const second = a.sendRequest("/x", null, { timeoutMs: 60_000 });
+    await settle();
+    a.close();
+    await assert.rejects(a.responseFor(second), (e) => e.unanswered === false);
 });

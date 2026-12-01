@@ -797,10 +797,12 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
 
     // Nothing else closes an rfed.link, or fires a link's close or a loss report.
     assert.deepEqual([...code.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\?\.|\.)\s*close\s*\(/g)].map((m) => m[1]),
-        ["GroupStore", "existing.link", "link", "link", "link", "link", "visit", "propLink", "left", "left", "left", "left",
+        ["GroupStore", "existing.link", "link", "link", "link", "link", "link", "visit", "propLink", "left", "left", "left", "left",
             "link", "link", "link", "entry.link", "propLink", "GroupStore", "GroupStore"],
         "today's closes: a group left on another device of the distro (GROUPS-DISTRO-DESIGN.md §11.2), a group link, an old-version node's rfed.link, "
-        + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello; the backup's (RFed.md §7.3): a link of its "
+        + "a hello not accepted on a new link and said again, a request unanswered on home's rfed.link (home linked again once, James, 2026-11-30: "
+        + "its close cuts the Distro Syncs on it, which stay owed for the next coming-up), "
+        + "a request refused no_identity or no_hello; the backup's (RFed.md §7.3): a link of its "
         + "own to the node the held link goes to now, the propagation link of the node in use left, the link held at a node left once the switch back "
         + "or the giving up has said the rest on it, a link of its own once its run ends; disconnect()'s rfed.links, links of their own, group links and the "
         + "propagation link it let go of, a group deleted from this device only (§8.7), and a group. "
@@ -812,7 +814,8 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     // says "emit" or "closed" is not one.
     const shape = withoutComments(code, true);
     assert.deepEqual(sites(shape, "close", spans), ["GroupStore.close", "RnsClient._closeGroupFromSync", "RnsClient._markGroupPeerReady",
-        "RnsClient._onRfedLinkAnnounce", "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain", "RnsClient._closeRefusedRfedLink",
+        "RnsClient._onRfedLinkAnnounce", "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain",
+        "RnsClient._homeRequestUnanswered", "RnsClient._closeRefusedRfedLink",
         "RnsClient._rfedRetarget", "RnsClient._usePropagationOf", "RnsClient._backupBack", "RnsClient._backupBack", "RnsClient._backupBack",
         "RnsClient._giveUpNode", "RnsClient._rfedVisit",
         "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "App._deleteGroupFromDevice", "App._quitGroup",

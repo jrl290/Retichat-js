@@ -2541,6 +2541,9 @@ const RnsClient = {
     // pull records the generation it completed on, _rfedPullState .gen).
     _rfedReopenArmed: new Set(),
     _rfedLinkGeneration: 0,
+    // The next rfed.link opens after a request unanswered on home's link
+    // (_homeRequestUnanswered): _ensureRfedLink marks it.
+    _rfedRelinkNext: false,
     // The node's rfed.link announce as this connection last heard it
     // (lib/rfed.js readNodeAnnounce: { name, cost, version, backup }), and
     // LXMF's terms at the node from its lxmf.propagation announce
@@ -8333,6 +8336,16 @@ const RnsClient = {
 
         const destination = this._getRfedDest();
         const link = new Link();
+        // The node it goes to: home, or the backup while it is activated
+        // (_homeRequestUnanswered acts on home's alone).
+        link.rfedNode = this._rfedNodeInUse();
+        // The link a relink opens after a request unanswered on home's link
+        // does not relink again until a request on it other than its hello
+        // is answered (_homeRequestUnanswered, _homeRequestAnswered).
+        if (this._rfedRelinkNext) {
+            link.rfedAfterUnanswered = true;
+            this._rfedRelinkNext = false;
+        }
         // Its hello, and what its outcome means for the backup (RFed.md §7.3).
         const opening = this._rfedOpening(link);
         const startedAt = Date.now();
@@ -8394,6 +8407,16 @@ const RnsClient = {
                 if (this._rfedCarrier() !== link) return;
                 console.log(`[retichat] RFed ${key} link recovered from STALE`);
                 this._sendDistroOutbox(link, "recovered");
+            });
+            // Any request on this link (a pull, a Distro Sync, a post, ...)
+            // that got no answer within its own timeout
+            // (lib/rns/link.js "unanswered"): home's link is closed and
+            // linked again, once (_homeRequestUnanswered). An answer to one
+            // other than its hello ends the mark a relink gives the link it
+            // opens (_homeRequestAnswered).
+            link.on("unanswered", ({ path }) => this._homeRequestUnanswered(link, path));
+            link.on("response", ({ path }) => {
+                if (link.rfedAfterUnanswered && path !== Rfed.PATH.HELLO) this._homeRequestAnswered(link);
             });
             link.on("close", () => {
                 // The janitor, mirroring LXMRouter.jobs(): a CLOSED link is
@@ -8692,15 +8715,68 @@ const RnsClient = {
     },
 
     /**
+     * A request on `link` got no answer within its own timeout (lib/rns/
+     * link.js tells it, "unanswered"; RNS Link.py request_timed_out).
+     * James, 2026-11-30 ("Yes, fix them"): that
+     * day the home node stopped answering requests on the links it already
+     * held, while new links worked at once, and a page that kept its link
+     * went without its channels' posts until it was reloaded. So when
+     * `link` is home's held link (not the backup's while it serves, nor one
+     * the device let go), it is closed and home is linked again, once, on
+     * this event, with no timer of its own (_onRfedLinkClosed,
+     * _redriveRfedLink). The request is not sent again: its caller has its
+     * failure, as before, and the next event or the user's next action uses
+     * the new link, which says its hello as every new link does. That link
+     * (`rfedAfterUnanswered`) does not relink again until a request on it
+     * other than its hello is answered (_homeRequestAnswered): a request
+     * unanswered there is handled as before this rule, and its hello
+     * unanswered is home down (RFed.md §7.3). `path` names the request in
+     * the log.
+     */
+    _homeRequestUnanswered(link, path) {
+        if (!link || this._rfedLinks.get("link") !== link || link.status !== Link.ACTIVE) return;
+        if (this._rfedUsing || !link.rfedNode || link.rfedNode !== this._cfg?.rfedNodeHash) return;
+        if (link.rfedRelinkWhy) return;
+        const hex = link.hash?.toString("hex").slice(0, 12) ?? "?";
+        if (link.rfedAfterUnanswered) {
+            console.warn(`[retichat] RFed link ${hex} to home: ${path} got no answer on the link opened after one before it; not linked again (handled as before)`);
+            return;
+        }
+        link.rfedRelinkWhy = `${path} got no answer`;
+        console.warn(`[retichat] 🔁 RFed link ${hex} to home: ${path} got no answer within its timeout — the link is closed and home linked again, once; the request is not sent again`);
+        link.close();
+    },
+
+    /** A request on `link` other than its hello was answered: the link a
+     *  relink opened (_homeRequestUnanswered) may relink once again. */
+    _homeRequestAnswered(link) {
+        if (!link?.rfedAfterUnanswered) return;
+        link.rfedAfterUnanswered = false;
+        console.log(`[retichat] RFed link ${link.hash?.toString("hex").slice(0, 12) ?? "?"}: answered after the relink`);
+    },
+
+    /**
      * A persistent link that had been established closed, and it was the
      * current one. Re-open it once when the close was not ours (TIMEOUT or
      * DESTINATION_CLOSED), this tab holds the identity, something is bound
-     * to it, and its re-open is armed; the flag is consumed. See
-     * RFED_PERSISTENT_KEYS.
+     * to it, and its re-open is armed; the flag is consumed. A close by
+     * _homeRequestUnanswered links home again at once, once, whatever the
+     * flag. See RFED_PERSISTENT_KEYS.
      */
     _onRfedLinkClosed(key, link) {
         const reason = link.closeReason;
         const hex = link.hash?.toString("hex").slice(0, 12) ?? "?";
+        if (link.rfedRelinkWhy) {
+            // Closed by _homeRequestUnanswered: home is linked again now,
+            // once, and the link that opens is marked (_ensureRfedLink).
+            this._rfedReopenArmed.delete(key);
+            this._rfedRelinkNext = true;
+            if (!this._redriveRfedLink(key, `relink: ${link.rfedRelinkWhy}`)) {
+                this._rfedRelinkNext = false;
+                console.log(`[retichat] RFed ${key} link ${hex} closed after ${link.rfedRelinkWhy}; not linked again now (no tab, nothing bound, or the exchange is down): the next event links home`);
+            }
+            return;
+        }
         if (reason === Link.TIMEOUT) {
             // Keepalives should keep an idle link up; a TIMEOUT close is
             // the defect of 2026-09-29, which the re-open must not hide.
@@ -8874,7 +8950,9 @@ const RnsClient = {
             console.log(`[retichat] ${path} answered in ${Date.now() - startedAt}ms (budget ${Math.round(timeoutMs)}ms)`);
             return data;
         } catch (e) {
-            throw new Error(`${path}: ${e.message} (rtt=${link.rtt}ms)`);
+            // `unanswered` kept: no answer within its own timeout, which the
+            // link also told (_homeRequestUnanswered relinks home on it).
+            throw Object.assign(new Error(`${path}: ${e.message} (rtt=${link.rtt}ms)`), { unanswered: e?.unanswered === true });
         }
     },
 
@@ -11162,6 +11240,7 @@ const RnsClient = {
         // _rfedLinks is cleared before their (deferred) close events run.
         this._unhookPageLifecycle();
         this._rfedReopenArmed.clear();
+        this._rfedRelinkNext = false;
         this._propReopenArmed = false;
         this._distroPullInFlight = null;
         // A stopped tab's registration in flight is not the next
