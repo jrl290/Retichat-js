@@ -337,7 +337,9 @@ const RFED_PERSISTENT_KEYS = ["link"];
 // every 15 min, so it spanned a few announce cycles; since 2026-09-23 they
 // re-announce every 6 h (RFed-rust destinations.rs
 // SERVICE_REFRESH_INTERVAL_SECS), so only an early announce (rfed
-// restarting) re-drives an intent before it expires.
+// restarting) re-drives an intent before it expires. Not for a persistent
+// link's own intent (RFED_PERSISTENT_KEYS): the node's announce links it
+// again whatever its age (James, 2026-12-01; _rfedRunPending).
 const RFED_PENDING_TIMEOUT_MS = 45 * 60 * 1000;
 
 /** Reference request timeout for a link, in ms. `rtt` is measured at
@@ -8246,8 +8248,10 @@ const RnsClient = {
         // announce, no re-drive.
         this._rfedRunPending(key);
         // The device's one link at its node (RFed.md §3): held while a node
-        // is configured, brought up on its announce if it is down. Its hello
-        // lists what waits for the device there.
+        // is configured, brought up on its announce if it is down, once per
+        // announce, whatever the age of anything parked for it (James,
+        // 2026-12-01: "Yes, fix it"). Its hello lists what waits for the
+        // device there.
         if (key === "link") this._redriveRfedLink("link", "announce");
     },
 
@@ -8297,6 +8301,20 @@ const RnsClient = {
         const pending = this._rfedPending.get(key);
         if (!pending) return;
         this._rfedPending.delete(key);
+        // Home's link is never given up (James, 2026-12-01: "Yes, fix it"):
+        // a persistent link's own re-open has no expiry, and the announce
+        // re-drives it whatever its age (as _markRfedServiceReady re-drives
+        // the link on every announce besides). Until then one parked over
+        // RFED_PENDING_TIMEOUT_MS before the announce was dropped here as
+        // expired. Every other parked operation still expires.
+        const minutes = Math.round((Date.now() - (pending.expiresAt - RFED_PENDING_TIMEOUT_MS)) / 60000);
+        if (RFED_PERSISTENT_KEYS.includes(key)) {
+            console.log(`[retichat] 🔁 rfed.${key} announced — re-driving ${pending.label}, parked ${minutes} min ago`);
+            Promise.resolve()
+                .then(() => pending.run())
+                .catch(e => console.warn(`[retichat] ${pending.label} failed again: ${e.message}`));
+            return;
+        }
         if (Date.now() > pending.expiresAt) {
             console.warn(`[retichat] ⌛ ${pending.label} expired before rfed.${key} `
                 + `announced again — not re-driving (reference: PR_NO_PATH)`);
@@ -8813,13 +8831,24 @@ const RnsClient = {
      * service's next announce (_rfedDeferUntilAnnounce); nothing re-tries it
      * on a clock (DESIGN_PRINCIPLES §3). While the exchange is down nothing
      * starts (_exchangeIsDown): the exchange's return is the event then
-     * (_followExchange). Returns whether it started one.
+     * (_followExchange). Returns whether it started one. When the node's
+     * announce asked for it (James, 2026-12-01: the announce is the event
+     * that must link home again), why it did not is said, so a link left
+     * down says why; a link that is up is left alone, unsaid.
      */
     _redriveRfedLink(key, trigger) {
-        if (!this._rns || !ActiveTab.held) return false;
-        if (!this._rfedPersistentBound(key)) return false;
-        if (this._rfedLinks.get(key)?.status === Link.ACTIVE) return false;
-        if (this._rfedLinkPromises.has(key)) return false;
+        const declined = (why) => {
+            if (trigger === "announce") console.log(`[retichat] 🔗 rfed.${key} announced, and its link is not opened: ${why}`);
+            return false;
+        };
+        if (!this._rns) return declined("this page is not connected");
+        if (!ActiveTab.held) return declined("this tab does not hold the identity (another tab is active)");
+        if (!this._rfedPersistentBound(key)) return declined("no RFed node is configured");
+        const held = this._rfedLinks.get(key);
+        if (held?.status === Link.ACTIVE) return false;
+        if (this._rfedLinkPromises.has(key)) {
+            return declined(held ? "the held link is STALE, and its keepalive decides" : "a link to the node is being opened, and its outcome decides");
+        }
         if (this._exchangeIsDown()) {
             console.log(`[retichat] RFed ${key} link is down, and so is the exchange — its return re-drives the link (${trigger})`);
             return false;

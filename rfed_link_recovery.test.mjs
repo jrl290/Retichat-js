@@ -75,13 +75,13 @@ function makeClient({ now = 1_000_000 } = {}) {
         deferBody.replaceAll("this.", "self."),
     ).bind(null);
     self._rfedRunPending = new Function(
-        "key", "self", "console", "Date",
+        "key", "self", "console", "Date", "RFED_PERSISTENT_KEYS", "RFED_PENDING_TIMEOUT_MS",
         runBody.replaceAll("this.", "self."),
     ).bind(null);
     return {
         self, warnings,
         defer: (k, l, r) => self._rfedDeferUntilAnnounce(k, l, r, self, console_, { now: () => self._now }, TIMEOUT),
-        run: (k) => self._rfedRunPending(k, self, console_, { now: () => self._now }),
+        run: (k) => self._rfedRunPending(k, self, console_, { now: () => self._now }, ["link"], TIMEOUT),
     };
 }
 
@@ -1484,4 +1484,101 @@ test("lib/rns/link.js: a request with no response within its timeout fails marke
     await settle();
     a.close();
     await assert.rejects(a.responseFor(second), (e) => e.unanswered === false);
+});
+
+// ── Home's announce links home again ─────────────────────────────────────────
+//
+// James, 2026-12-01 ("Yes, fix it"): the node release that night restarted
+// the home node; a long-running page tried to re-open rfed.link while the node
+// was down, parked the re-open for the node's announce, and that intent
+// expired (RFED_PENDING_TIMEOUT_MS, 45 minutes) long before the node announced
+// again (every 6 hours). When home's rfed.link announces and the held link to
+// home is not up, home is linked again on that announce, whatever the age of
+// any intent parked for it; other parked operations still expire.
+
+/** A client whose announce handler is the shipped one, and home's announce (of rfed.link, unless `aspects` says). */
+function withAnnounce(c) {
+    c.self._catchRfedNodeAnnounce = () => {};
+    c.self._markRfedServiceReady = compileMethod("_markRfedServiceReady(aspects, event)", c.env)(c.self);
+    return (node = c.self._cfg.rfedNodeHash, aspects = ["link"]) =>
+        c.self._markRfedServiceReady(aspects, { announce: { identity: { hash: Buffer.from(node, "hex") } } });
+}
+
+/** Home restarts under a link that is up: the link times out, its one re-open finds the node down and is parked. */
+async function homeRestarted(c, first) {
+    await c.closeUnder(first, Link.TIMEOUT);
+    await until(() => c.links.length === 2, "the re-open once");
+    await c.closeUnder(c.links[1], Link.TIMEOUT);
+    await until(() => c.self._rfedPending.has("link"), "the re-open parked for the announce");
+}
+
+test("home's announce links home again when the held link is down, however old the re-open it parked", async () => {
+    const c = makePersistent();
+    const homeAnnounce = withAnnounce(c);
+    const first = await c.up();
+    await homeRestarted(c, first);
+    c.clock.now += 46 * 60 * 1000;
+    homeAnnounce();
+    await until(() => c.links.length === 3, "a new link to home on its announce");
+    await c.establish(c.links[2]);
+    assert.equal(c.self._rfedLinks.get("link"), c.links[2], "home linked again");
+    assert.equal(c.self._rfedPending.has("link"), false);
+    assert.ok(c.log.log.some((l) => /rfed\.link announced — re-driving rfed\.link re-open, parked 4[67] min ago/.test(l)),
+        "the parked re-open is re-driven, whatever its age");
+    assert.ok(!c.log.warn.some((l) => l.includes("expired before rfed.link announced again")), "never given up as expired");
+});
+
+test("a link that is up is left alone by home's announce, and each announce links once", async () => {
+    const c = makePersistent();
+    const homeAnnounce = withAnnounce(c);
+    const first = await c.up();
+    homeAnnounce();
+    await settle();
+    assert.equal(c.links.length, 1, "nothing opened beside the link that is up");
+    assert.equal(first.status, Link.ACTIVE);
+    assert.ok(!c.log.log.some((l) => l.includes("announced, and its link is not opened")), "nothing to say of a link that is up");
+
+    // Down, and announced twice while the first announce's link comes up: one link.
+    await homeRestarted(c, first);
+    homeAnnounce();
+    await settle();
+    homeAnnounce();
+    await settle();
+    assert.equal(c.links.length, 3, "one new link for the two announces");
+    assert.ok(c.log.log.some((l) => l.includes("rfed.link announced, and its link is not opened: a link to the node is being opened, and its outcome decides")),
+        "the second says why it opens nothing");
+});
+
+test("other parked operations still expire after 45 minutes; the link's own re-open does not", async () => {
+    const c = makePersistent();
+    const homeAnnounce = withAnnounce(c);
+    const first = await c.up();
+    let ran = 0;
+    c.self._rfedDeferUntilAnnounce("distro.register", "distro registration", () => { ran++; });
+    await homeRestarted(c, first);
+    c.clock.now += 46 * 60 * 1000;
+    homeAnnounce(c.self._cfg.rfedNodeHash, ["distro", "register"]);
+    await settle();
+    assert.equal(ran, 0, "past RFED_PENDING_TIMEOUT_MS another operation is given up (PR_NO_PATH)");
+    assert.ok(c.log.warn.some((l) => l.includes("distro registration expired before rfed.distro.register announced again")));
+    assert.equal(c.links.length, 2, "that announce is not rfed.link's: nothing opened");
+    homeAnnounce();
+    await until(() => c.links.length === 3, "home's rfed.link announce links home again");
+});
+
+test("an announce that cannot open the link says why: no tab holds the identity, or the exchange is down", async () => {
+    const c = makePersistent();
+    const homeAnnounce = withAnnounce(c);
+    const first = await c.up();
+    await homeRestarted(c, first);
+    c.ActiveTab.held = false;
+    homeAnnounce();
+    await settle();
+    assert.ok(c.log.log.some((l) => l.includes("rfed.link announced, and its link is not opened: this tab does not hold the identity")));
+    c.ActiveTab.held = true;
+    c.exchange.isDown = true;
+    homeAnnounce();
+    await settle();
+    assert.ok(c.log.log.some((l) => l.includes("link is down, and so is the exchange — its return re-drives the link (announce)")));
+    assert.equal(c.links.length, 2, "neither opened a link");
 });
