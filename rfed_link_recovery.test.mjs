@@ -69,13 +69,15 @@ function makeClient({ now = 1_000_000 } = {}) {
         deferBody.replaceAll("this.", "self."),
     ).bind(null);
     self._rfedRunPending = new Function(
-        "key", "self", "console", "Date",
+        "key", "self", "console", "Date", "RFED_PERSISTENT_KEYS", "RFED_PENDING_TIMEOUT_MS",
         runBody.replaceAll("this.", "self."),
     ).bind(null);
+    // The keys whose re-open no announce gives up on (home's rfed.link): app.js's own.
+    const PERSISTENT = constValue("RFED_PERSISTENT_KEYS");
     return {
         self, warnings,
         defer: (k, l, r) => self._rfedDeferUntilAnnounce(k, l, r, self, console_, { now: () => self._now }, TIMEOUT),
-        run: (k) => self._rfedRunPending(k, self, console_, { now: () => self._now }),
+        run: (k) => self._rfedRunPending(k, self, console_, { now: () => self._now }, PERSISTENT, TIMEOUT),
     };
 }
 
@@ -121,6 +123,19 @@ test("an expired intent is dropped rather than fired late", () => {
     c.run("distro.register");
     assert.equal(ran, 0, "past the timeout the reference gives up (PR_NO_PATH)");
     assert.equal(c.self._rfedPending.size, 0, "and the intent is cleared");
+});
+
+test("home's rfed.link (a persistent key): its parked re-open never expires, and is not run here: the announce that came links home itself", async () => {
+    // James, 2026-12-01: "Yes, fix it". Any other key still expires (above).
+    const c = makeClient();
+    let ran = 0;
+    c.defer("link", "rfed.link re-open", () => { ran++; });
+    c.self._now += 46 * 60 * 1000; // past RFED_PENDING_TIMEOUT_MS
+    c.run("link");
+    await Promise.resolve();
+    assert.equal(ran, 0, "not run: the announce re-drives the link itself (_markRfedServiceReady, one attempt)");
+    assert.equal(c.self._rfedPending.size, 0, "consumed by that announce");
+    assert.equal(c.warnings.filter((w) => /expired/.test(w)).length, 0, "never said to have expired");
 });
 
 test("an announce for an unrelated service does nothing", () => {
@@ -230,6 +245,8 @@ const PERSISTENT_METHODS = [
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()",
     "_waitForRfedService(aspects)", "async _rfedAsk(path, packedValue)", "_rfedCarrier()",
     "async pullChannel(channelName)", "async openChannel(channelName)", "_exchangeIsDown()", "_servePushes(link)",
+    // The rfed.link announce, and home gone quiet (c85dd45).
+    "_markRfedServiceReady(aspects, event)", "_rfedRelinkIfQuiet(link, path)", "_rfedAnsweredOn(link, path)",
 ];
 
 /** The run after a hello and what it reckons with (withRealRun). */
@@ -347,6 +364,10 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
         _rfedServiceReady: new Set(["link"]),
         _rfedServiceWaiters: new Map(),
         _rfedReopenArmed: new Set(),
+        // Home gone quiet (_rfedRelinkIfQuiet): the link being closed to link home again, the next link to mark, the marked.
+        _rfedRelinkAfterClose: null,
+        _rfedRelinkNext: false,
+        _rfedRelinked: new WeakSet(),
         _rfedLinkGeneration: 0,
         _rfedOpenedChannelHashes: new Set(channelRows.filter((c) => opened.includes(c.channelName)).map((c) => c.channelHash)),
         _rfedPullState: new Map(),
@@ -362,6 +383,8 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
         channelOnScreen: () => screen.name,
         _onMsg: [],
         _getRfedDest: () => { destinations.push("link"); return connection.destination; },
+        // The announce's key and version are rfed_link_only's and the backup's (rfed_backup_app.test.mjs).
+        _catchRfedNodeAnnounce() {},
         _heardOn() {},
         _onRfedLinkPush: () => {},
         _handleChannelPacket: () => true,
@@ -445,6 +468,8 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
         await establish(links.at(-1));
         return result(pending, "rfed.link up");
     };
+    /** The node's rfed.link announce, as the endpoint hands it on (_markRfedServiceReady): from home, unless `from` says. */
+    const announce = (from = pair.nodeIdentity.hashHex) => self._markRfedServiceReady(["link"], { announce: { identity: { hashHex: from } } });
     /** connect() as far as these paths read it: a new endpoint on a new exchange, the rfed.link announce heard. */
     const connectAgain = () => {
         self._endpoint = next.endpoint;
@@ -453,7 +478,7 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
         self._rfedServiceReady.add("link");
     };
     return { pair, self, links, node, calls, log, env, exchange, ActiveTab, DistroManager, ChannelStore, channelRows, screen, clock, IdMgr,
-        destinations, holdHello, establish, closeUnder, up, connectAgain, result,
+        destinations, holdHello, establish, closeUnder, up, connectAgain, result, announce,
         settle: () => pair.settle(), until: (probe, what) => until(pair, probe, what) };
 }
 
@@ -484,13 +509,16 @@ test("an established rfed.link that closes under us re-opens exactly once", asyn
     assert.equal(c.links.length, 2, "a failed re-open is not retried");
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open", "it is parked for the next rfed.link announce");
 
-    // The announce re-drives it, once.
-    c.self._rfedRunPending("link");
+    // The rfed.link announce links home again itself (c85dd45: the parked re-open is done by it): one attempt.
+    c.announce();
     await c.settle();
-    assert.equal(c.links.length, 3);
-    c.self._rfedRunPending("link");
+    assert.equal(c.links.length, 3, "one link attempt for the announce");
+    assert.equal(c.self._rfedPending.has("link"), false, "the parked re-open is consumed");
+    assert.ok(c.log.log.some((l) => /rfed\.link announced: rfed\.link re-open, parked \d+ min ago, is done by this announce/.test(l)), "said");
+    c.announce();
     await c.settle();
-    assert.equal(c.links.length, 3, "the parked intent is consumed");
+    assert.equal(c.links.length, 3, "a second announce while that link is opened opens no other");
+    assert.ok(c.log.log.some((l) => /rfed\.link announced, and its link is not opened: a link to the node is being opened/.test(l)), "and says why");
 
     // That one comes up (armed again) and is closed by the node: one more.
     await c.establish(c.links[2]);
@@ -633,9 +661,9 @@ test("a link that closes before its hello is answered never counts as up: nothin
     assert.equal(c.self._rfedLinkState.get("link"), APP_CONSTS.RFED_LINK_FAILED, "that attempt failed");
     assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open", "parked for the next rfed.link announce");
 
-    c.self._rfedRunPending("link");
+    c.announce();
     await c.settle();
-    assert.equal(c.links.length, 3);
+    assert.equal(c.links.length, 3, "one link attempt for the announce");
     await c.establish(c.links[2]);
     assert.deepEqual(c.node.on(2), ["identify", "/hello"]);
     assert.deepEqual(c.calls, ["hello run on 0, coming up", "hello run on 2, coming up"]);
@@ -863,7 +891,7 @@ test("a distro pull that fails on a dead rfed.link parks the link's re-open, and
         "the link's re-open is parked, whose hello lists what waits");
     assert.equal(c.self._rfedPending.has("distro.register"), false, "not a pull parked under a key no request fails on");
 
-    c.self._rfedRunPending("link"); // the rfed.link announce
+    c.announce(); // the rfed.link announce
     await c.settle();
     assert.equal(c.links.length, 2, "one attempt");
     await c.establish(c.links[1]);
@@ -953,7 +981,7 @@ test("a distro registration lost with a dead rfed.link is not lost for the sessi
     // The rfed.link announce brings the link back; its hello lists no
     // registration, so the run after it registers; the node refuses.
     r.answers.push(false);
-    c.self._rfedRunPending("link");
+    c.announce();
     await c.settle();
     assert.equal(c.links.length, 2, "one attempt");
     await c.establish(c.links[1]);
@@ -1374,4 +1402,186 @@ test("the persistent-link paths schedule nothing", () => {
         assert.doesNotMatch(methodBody(signature), /setTimeout|setInterval/,
             `${signature}: a re-open, a hello or a pull follows an event, never a clock (DESIGN_PRINCIPLES §3)`);
     }
+});
+
+// ── Home gone quiet; home's link never given up (c85dd45) ──────────────────
+//
+// 1. Relink when home goes quiet (the old client's rule; James, 2026-11-30:
+//    "Yes, fix them"): a request on home's held rfed.link with no answer
+//    within its own wait (only that failure: code 'timeout') closes the link,
+//    and home is linked again at once, once, from the close (_rfedRelinkIfQuiet,
+//    _ensureRfedLink's close handler). The request is not sent again; its
+//    caller gets the failure. The new link is marked: an unanswered request
+//    on it relinks no further, and an answer to a request on it (not its
+//    hello) clears the mark. Never the backup's link while it serves.
+// 2. Never give up on home's link (James, 2026-12-01: "Yes, fix it"): its
+//    parked re-open has no expiry; the rfed.link announce links home itself,
+//    once. Any other parked operation still expires after 45 minutes.
+//
+// These run the real methods over the real links of makePersistent. A
+// request's own wait runs on the pair's clock, which a test moves on.
+
+/** Moves the pair's clock on, a second at a time, until `promise` settles (a
+ *  request's own wait runs on it): `{ value }` or `{ error }`. A failure
+ *  bound only. */
+async function waitOut(c, promise, what) {
+    let settled = null;
+    promise.then((value) => { settled = { value }; }, (error) => { settled = { error }; });
+    for (let seconds = 0; !settled; seconds++) {
+        assert.ok(seconds < 120, `${what}: not settled within 120 s of the pair's time`);
+        await c.pair.advance(1);
+    }
+    await c.settle();
+    return settled;
+}
+
+/** The node answers nothing to `path` from now on (an answer of undefined is never sent); other paths as before. */
+function quietOn(c, path) {
+    const answer = c.node.answer;
+    c.node.answer = (entry) => (entry.what === path ? undefined : answer(entry));
+    return () => { c.node.answer = answer; };
+}
+
+const HOME_QUIET = /Home went quiet: \/backup got no answer on its rfed\.link \S+ within its wait — the link is closed, and home is linked again once/;
+
+test("home gone quiet: a request on its held rfed.link left unanswered within its own wait closes the link and links home again, once; the new link is marked, and the request is not sent again", async () => {
+    const c = await makePersistent();
+    const first = await c.up();
+    const answering = quietOn(c, Rfed.PATH.BACKUP);
+    const asked = await waitOut(c, c.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()), "the unanswered request");
+    assert.match(asked.error?.message ?? "", /^\/backup: no response to \/backup within /, "its caller gets the failure: no answer within its wait");
+    assert.equal(first.state, LinkState.CLOSED);
+    assert.equal(first.closeReason?.byThisEnd, true, "closed by this client");
+    assert.equal(c.links.length, 2, "home linked again, once");
+    assert.equal(c.self._rfedRelinked.has(c.links[1]), true, "the new link is marked");
+    assert.equal(c.self._rfedRelinked.has(first), false);
+    assert.ok(c.log.warn.some((l) => HOME_QUIET.test(l)), "said");
+    await c.establish(c.links[1]);
+    assert.equal(c.self._rfedLinks.get("link"), c.links[1], "home's new link held");
+    assert.deepEqual(c.node.on(0), ["identify", "/hello", "/backup"], "the request went once");
+    assert.deepEqual(c.node.on(1), ["identify", "/hello"], "and is not sent again on the new link");
+
+    // A second unanswered request, on the marked link: only a failure.
+    const again = await waitOut(c, c.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()), "the second unanswered request");
+    assert.match(again.error?.message ?? "", /^\/backup: /);
+    assert.equal(c.links[1].state, LinkState.ACTIVE, "the marked link is kept");
+    assert.equal(c.self._rfedLinks.get("link"), c.links[1]);
+    assert.equal(c.links.length, 2, "no further relink");
+    assert.ok(c.log.warn.some((l) => /\/backup got no answer on home's rfed\.link \S+, linked again after a silence: no further relink until it answers/.test(l)), "said");
+
+    // An answer to a request on it clears the mark; then an unanswered request relinks again.
+    answering();
+    const answered = await waitOut(c, c.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()), "the answered request");
+    assert.equal(answered.error, undefined, "answered");
+    assert.equal(c.self._rfedRelinked.has(c.links[1]), false, "the mark is cleared");
+    assert.ok(c.log.log.some((l) => /Home answered \/backup on the rfed\.link linked again after a silence: its mark is cleared/.test(l)), "said");
+    quietOn(c, Rfed.PATH.BACKUP);
+    await waitOut(c, c.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()), "the next unanswered request");
+    assert.equal(c.links[1].state, LinkState.CLOSED);
+    assert.equal(c.links.length, 3, "home linked again, once");
+    assert.equal(c.self._rfedRelinked.has(c.links[2]), true, "and that link is marked");
+    assert.equal(c.log.warn.filter((l) => HOME_QUIET.test(l)).length, 2);
+});
+
+test("home gone quiet on a request kept when its packet is lost (a channel post's publish, a Distro Sync): home is linked again too", async () => {
+    const c = await makePersistent();
+    install(c.self, { ...c.env, toHex }, ["_requestKeptWhenLost(link, path, data, options, heardLost)"]);
+    c.self._lossWatch = new Map();
+    const first = await c.up();
+    quietOn(c, Rfed.PATH.BACKUP);
+    const request = c.self._requestKeptWhenLost(first, Rfed.PATH.BACKUP, msgpack.raw(Rfed.nothing()), { watch: false }, () => {});
+    const asked = await waitOut(c, request.response, "the unanswered request");
+    assert.equal(asked.error?.code, "timeout");
+    assert.equal(first.state, LinkState.CLOSED);
+    assert.equal(c.links.length, 2, "home linked again, once");
+    assert.equal(c.self._rfedRelinked.has(c.links[1]), true, "and the new link marked");
+});
+
+test("the backup's rfed.link while it serves is never linked again for a silence", async () => {
+    // The backup serves (_rfedUsing, RFed.md §7.3): the held link goes to it, and home is another node.
+    const c = await makePersistent();
+    install(c.self, c.env, ["_rfedNodeInUse()"]);
+    c.self._rfedUsing = c.self._cfg.rfedNodeHash;
+    c.self._cfg.rfedNodeHash = "cd".repeat(16);
+    const held = await c.up();
+    quietOn(c, Rfed.PATH.BACKUP);
+    const asked = await waitOut(c, c.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()), "the unanswered request");
+    assert.match(asked.error?.message ?? "", /^\/backup: /, "its caller gets the failure");
+    assert.equal(held.state, LinkState.ACTIVE, "the backup's link is kept");
+    assert.equal(c.self._rfedLinks.get("link"), held);
+    assert.equal(c.links.length, 1, "nothing linked again");
+    assert.equal(c.log.warn.filter((l) => /Home went quiet/.test(l)).length, 0);
+});
+
+test("a request that fails otherwise than unanswered within its wait links nothing again for a silence: its packet reported lost, or the link closed under it", async () => {
+    // Lost: the exchange reports the request's packet lost (code 'lost').
+    const lost = await makePersistent();
+    const held = await lost.up();
+    quietOn(lost, Rfed.PATH.BACKUP);
+    const sentBefore = lost.pair.wire.client.length; // the hello's request among them
+    const asking = lost.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing());
+    let request;
+    await lost.until(() => (request = lost.pair.wire.client.slice(sentBefore).find((raw) => packets([raw])[0].context === Context.REQUEST)),
+        "the request on the wire");
+    await lost.pair.lose("client", [request]);
+    const failed = await lost.result(asking.then(() => null, (e) => e), "the request failed");
+    assert.match(failed?.message ?? "", /^\/backup: the request packet was reported lost/, "failed as lost, at once");
+    await lost.settle();
+    assert.equal(held.state, LinkState.ACTIVE, "the link is kept");
+    assert.equal(lost.links.length, 1, "nothing linked again");
+    assert.equal(lost.log.warn.filter((l) => /Home went quiet/.test(l)).length, 0);
+
+    // Closed: the node closes the link under the request. The link that was up is re-opened once, as any close
+    // under us is (above), and not marked: no silence was heard.
+    const closed = await makePersistent();
+    const first = await closed.up();
+    quietOn(closed, Rfed.PATH.BACKUP);
+    const pending = closed.self._rfedRequest(Rfed.PATH.BACKUP, Rfed.nothing()).then(() => null, (e) => e);
+    await closed.until(() => closed.node.on(0).includes(Rfed.PATH.BACKUP), "the request at the node");
+    await closed.closeUnder(first, "node");
+    const closedFailure = await closed.result(pending, "the request failed");
+    assert.match(closedFailure?.message ?? "", /^\/backup: the link closed/, "failed as closed");
+    assert.equal(closed.links.length, 2, "re-opened once, as a close under us is");
+    assert.equal(closed.self._rfedRelinked.has(closed.links[1]), false, "not marked");
+    assert.equal(closed.log.warn.filter((l) => /Home went quiet/.test(l)).length, 0);
+});
+
+test("home's parked re-open never expires: an announce more than 45 minutes later links home, once, and nothing says it expired", async () => {
+    const c = await makePersistent();
+    c.self._redriveRfedLink("link", "online");
+    await c.until(() => c.links.length === 1, "the link the event opens");
+    await c.closeUnder(c.links[0], "timeout"); // its LINKREQUEST was lost
+    assert.equal(c.self._rfedPending.get("link")?.label, "rfed.link re-open", "parked for the next rfed.link announce");
+    c.clock.now += 46 * 60 * 1000; // past RFED_PENDING_TIMEOUT_MS
+    c.announce();
+    await c.settle();
+    assert.equal(c.links.length, 2, "one link attempt for the announce");
+    assert.equal(c.self._rfedPending.has("link"), false, "the parked re-open is done by it");
+    assert.equal(c.log.warn.filter((l) => /expired before rfed\.link announced again/.test(l)).length, 0, "never given up");
+    assert.ok(c.log.log.some((l) => /rfed\.link announced: rfed\.link re-open, parked 46 min ago, is done by this announce/.test(l)), "said");
+    await c.establish(c.links[1]);
+    assert.equal(c.self._rfedLinks.get("link"), c.links[1], "home linked");
+});
+
+test("an rfed.link announce while home's link is up opens nothing", async () => {
+    const c = await makePersistent();
+    const held = await c.up();
+    c.announce();
+    await c.settle();
+    assert.equal(c.links.length, 1, "nothing opened");
+    assert.equal(c.self._rfedLinks.get("link"), held);
+    assert.equal(held.state, LinkState.ACTIVE);
+});
+
+test("another key's parked operation more than 45 minutes old still expires at its announce, saying so, and is not run", async () => {
+    const c = await makePersistent();
+    let ran = 0;
+    c.self._rfedDeferUntilAnnounce("distro.register", "distro registration", () => { ran++; });
+    c.clock.now += 46 * 60 * 1000;
+    c.self._markRfedServiceReady(["distro", "register"], { announce: { identity: { hashHex: c.pair.nodeIdentity.hashHex } } });
+    await c.settle();
+    assert.equal(ran, 0, "not run");
+    assert.equal(c.self._rfedPending.has("distro.register"), false, "dropped");
+    assert.ok(c.log.warn.some((l) => /⌛ distro registration expired before rfed\.distro\.register announced again — not re-driving \(reference: PR_NO_PATH\)/.test(l)), "said");
+    assert.equal(c.links.length, 0, "and that announce, not rfed.link's, links nothing");
 });

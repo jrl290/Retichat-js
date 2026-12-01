@@ -1055,10 +1055,12 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
 
     // Nothing else closes an rfed.link, or fires a link's close or a loss report.
     assert.deepEqual([...code.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\?\.|\.)\s*close\s*\(/g)].map((m) => m[1]),
-        ["GroupStore", "link", "link", "link", "link", "visit", "left", "left", "left", "left",
+        ["GroupStore", "link", "link", "link", "link", "link", "visit", "left", "left", "left", "left",
             "link", "link", "link", "link", "self", "self", "GroupStore", "GroupStore"],
         "today's closes: a group left on another device of the distro (GROUPS-DISTRO-DESIGN.md §11.2), an old-version node's rfed.link, "
-        + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello; the backup's (RFed.md §7.3): a link of its "
+        + "a hello not accepted on a new link and said again, a request refused no_identity or no_hello; home's held rfed.link once home "
+        + "went quiet (a request on it unanswered within its own wait: _rfedRelinkIfQuiet, which links home again once it has closed); "
+        + "the backup's (RFed.md §7.3): a link of its "
         + "own to the node the held link goes to now, the link held at a node left once the switch back "
         + "or the giving up has said the rest on it, a link of its own once its run ends; disconnect()'s links of their own, rfed.links and every link "
         + "the endpoint holds (lib/lxmf's, to peers and to the propagation node); the session's shared worker ending itself (LXMF_BEHAVIOUR.md "
@@ -1079,13 +1081,14 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
     const shape = withoutComments(code, true);
     assert.deepEqual(sites(shape, "close", spans), ["GroupStore.close", "RnsClient._closeGroupFromSync",
         "RnsClient._onRfedLinkAnnounce", "RnsClient._rfedOldVersion", "RnsClient._ensureRfedLink", "RnsClient._rfedHelloAgain", "RnsClient._closeRefusedRfedLink",
-        "RnsClient._rfedRetarget", "RnsClient._backupBack", "RnsClient._backupBack", "RnsClient._backupBack",
+        "RnsClient._rfedRelinkIfQuiet", "RnsClient._rfedRetarget", "RnsClient._backupBack", "RnsClient._backupBack", "RnsClient._backupBack",
         "RnsClient._giveUpNode", "RnsClient._rfedVisit",
         "RnsClient.disconnect", "RnsClient.disconnect", "RnsClient.disconnect", "SessionWorker.start", "SessionWorker.reset",
         "App._deleteGroupFromDevice", "App._quitGroup",
         "App._renderSettingsModal", "App._renderSettingsModal", "App._renderIdentityModal", "App._renderIdentityModal"],
         "close in the page's code: the closes above (the backup's among them: a backup node of another version left, "
-        + "the link held at a node left, a link of its own, RFed.md §7.3; the shared worker's end of itself), a group's two closes, "
+        + "the link held at a node left, a link of its own, RFed.md §7.3; home's held link gone quiet; the shared worker's end of itself), "
+        + "a group's two closes, "
         + "and two dialogs' own close");
     assert.deepEqual(sites(code, /(["'`])(?:closed?|lost)\1/g, spans), ["RnsClient._followExchange", "RnsClient._dmPacketLost", "RnsClient._dmPacketLost",
         "RnsClient._uploadOwed", "RnsClient._uploadForDistro", "RnsClient._sendPacket", "RnsClient._ensureRfedLink", "RnsClient._onRfedLinkClosed",
