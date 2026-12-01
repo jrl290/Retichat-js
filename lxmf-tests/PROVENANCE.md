@@ -37,6 +37,10 @@ again at that commit, and reported the same; its code was still not read.
 Everything listed in Reticulum-post's `js/PROVENANCE.md` was read before
 this work began; nothing else of Retichat-js was opened for it.
 
+Later merges of `lxmf-description` were read as diffs of `LXMF_BEHAVIOUR.md`
+alone, the last at `ca92d2a` (2026-11-30: §11.1's unconfirmed sends, and
+§11.2's small curve library for browsers whose WebCrypto lacks one).
+
 Public standards, from memory of them: FIPS 180-4 (SHA-256, written out in
 `sha256.js`), RFC 5869 (HKDF), and the msgpack specification (its timestamp
 extension too, for §2's timestamp keys).
@@ -71,5 +75,8 @@ apps' code, or Sideband, NomadNet, MeshChat or any other LXMF program.
 ## Libraries
 
 None. The code uses the browser's WebCrypto API (through `lib/reticulum/`)
-and its own SHA-256 for stamp searches. The tests use Node's built-in
+and its own SHA-256 for stamp searches. Where WebCrypto lacks X25519 or
+Ed25519, `lib/reticulum/` (Reticulum-post's) takes the curve from
+@noble/curves, which it carries in `lib/reticulum/vendor/` (README.md,
+Dependencies). The tests use Node's built-in
 modules (`node:test`, `node:assert`, `node:fs`, `node:path`, `node:url`).
