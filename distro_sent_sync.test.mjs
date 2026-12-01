@@ -809,6 +809,21 @@ function sites(code, what, spans = members(code)) {
         spans.filter((s) => s.start <= m.index && m.index < s.end).sort((a, b) => b.start - a.start)[0]?.name ?? "?");
 }
 
+/**
+ * `code` (its comments out) whose top level members() can name: a classic
+ * script that is one function run at once, `(function () {` … `})();` and
+ * nothing else (lib/too_old.js), as that function's body, out of it and two
+ * spaces less indented, so that a site in it is named by the function inside
+ * that holds it; any other code as it is.
+ */
+function ownTopLevel(code) {
+    const wrapped = code.match(/^\s*\(function \(\) \{\n([\s\S]*)\n\}\)\(\);\s*$/);
+    if (!wrapped) return code;
+    const body = wrapped[1].split("\n");
+    assert.deepEqual(body.filter((line) => !/^(?: {2}|\s*$)/.test(line)), [], "the function's body, two spaces in");
+    return body.map((line) => line.replace(/^ {1,2}/, "")).join("\n");
+}
+
 /** The text of the one member or top-level statement of `spans` called `name`. */
 function memberText(code, spans, name) {
     const found = spans.filter((s) => s.name === name);
@@ -1113,17 +1128,20 @@ test("the per-entry upload (_uploadOwed) has today's three callers and no other,
             : file === "reticulum/link.js" ? { lost: 0, closed: 1 } : { lost: 0, closed: 0 },
             `lib/${file}: only the exchange reports packets lost (and a sent packet hears of its own loss from that report: lib/reticulum's SentPacket), and only the Link fires its close`);
         if (libraries.test(file)) continue;
-        const fileSpans = members(source);
-        const said = [...sites(withoutComments(source, true), "close", fileSpans), ...sites(source, /(["'`])(?:closed?|lost|up|active|established|recovered)\1/g, fileSpans)];
+        const own = ownTopLevel(source);
+        const fileSpans = members(own);
+        const said = [...sites(withoutComments(own, true), "close", fileSpans), ...sites(own, /(["'`])(?:closed?|lost|up|active|established|recovered)\1/g, fileSpans)];
         if (said.length) closesAndLosses[file] = said;
     }
     assert.deepEqual(closesAndLosses, {
         "distro_upload.js": ["DistroUploads.proved", "DistroUploads.lost"],
         "kv_store.js": ["indexedDbKvBackend", "indexedDbKvBackend"],
         "session_boot.js": ["startTabSession", "sessionLock", "sessionLock"],
+        "too_old.js": ["sessionKey", "sessionKey", "sessionKey", "sessionKey"],
     }, "the page's own scripts under lib/ say close, lost, up, active, established and recovered only where they do today: an upload's state; "
         + "and the session's (LXMF_BEHAVIOUR.md §11.1): its storage's IndexedDB database closed (lib/kv_store.js, and a tab's own once it joins "
-        + "the shared worker), and the session lock's BroadcastChannel closed (lib/session_boot.js sessionLock). "
+        + "the shared worker), and the session lock's BroadcastChannel closed (lib/session_boot.js sessionLock); and that database closed "
+        + "again by lib/too_old.js, once it has read the key there or found none (sessionKey, §11.2). "
         + "So none of them closes a link, or fires a link's close or coming-up or a loss report, however it is written. The libraries "
         + "(lib/reticulum, lib/post, lib/lxmf) fire those events only where counted above; where a Link closes and when the exchange "
         + "reports packets lost are their own tests' (Reticulum-post js/test/, lxmf-tests/)");
@@ -1390,10 +1408,10 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     assert.equal(count(h, /addEventListener/g), 1, "and no other listener");
     assert.doesNotMatch(code, /distro_outbox_v1/, "the outbox's storage is read through DistroOutboxStore alone");
 
-    // Nor does a script under lib/ or a page: lib/ reaches no object of the page, index.html loads app.js and,
-    // before it, lib/browser_check.js (whether this browser can run the page, James, 2026-11-30), which imports
-    // nothing, and nothing else; debug-standalone.html not even app.js (its console has its own stack), and
-    // debug.html reads the harness alone.
+    // Nor does a script under lib/ or a page: lib/ reaches no object of the page; index.html loads app.js and,
+    // before it, lib/too_old.js (the page for a browser that cannot run Retichat at all) and lib/browser_check.js
+    // (whether this browser can run it, LXMF_BEHAVIOUR.md §11.2), and nothing else; debug-standalone.html not even
+    // app.js (its console has its own stack), and debug.html reads the harness alone.
     const named = /\bsendReaction\b|\bsendGroupReaction\b|_sendDistroSentCopy|_sendDistroChannelSync|_dispatchMessage|_dispatchQueued|_onExchangeRegistered|_followExchange|_composerKeydown|\bsendMessage\b|\bjoinChannel\b|\bleaveChannel\b|_syncChannelMembership|DistroOutboxStore|_distroOutboxInFlight|_distroUnproved|_sendDistroNeverLeft|_oweDistro/;
     const { lib, scripts } = await libScripts();
     assert.ok(scripts.includes("distro_outbox.js") && scripts.includes("message_text.js") && scripts.includes("browser_check.js"));
@@ -1410,13 +1428,21 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
         assert.doesNotMatch(html, /distro_outbox_v1/, name);
     }
     assert.deepEqual(index.match(/<script\b[^>]*>/g),
-        ["<script type=\"importmap\">", "<script type=\"module\" src=\"lib/browser_check.js\">", "<script type=\"module\" src=\"app.js\">"],
-        "index.html: the import map, lib/browser_check.js and app.js");
-    // lib/browser_check.js loads no other module: with what its strings say blanked, no `import` (a declaration,
-    // import() or import.meta) and no `export … from`. So the page's one script besides app.js's graph is that file
-    // alone, which the loop above checks as it checks every script under lib/.
-    const check = withoutComments(await readFile(new URL("browser_check.js", lib), "utf8"), true);
-    assert.doesNotMatch(check, /\bimport\b/, "lib/browser_check.js imports nothing");
+        ["<script type=\"importmap\">", "<script src=\"lib/too_old.js\" defer>", "<script type=\"module\" src=\"lib/browser_check.js\">", "<script type=\"module\" src=\"app.js\">"],
+        "index.html: the import map, lib/too_old.js, lib/browser_check.js and app.js");
+    // lib/too_old.js, a classic script, loads nothing: with what its strings say blanked, no `import` and no
+    // importScripts. lib/browser_check.js loads one module, and only as it runs: no import declaration and no
+    // `export … from`, and one `import`, the import() of lib/reticulum's crypto (lib/reticulum/crypto.js, which
+    // app.js's graph holds too), whose curves() it asks for; that loads the curve library (lib/reticulum/vendor/)
+    // only where WebCrypto lacks a curve. So the page's scripts besides app.js's graph are those two files and what
+    // lib/reticulum's crypto loads, all under lib/, which the loop above checks as it checks every script there.
+    const tooOld = withoutComments(await readFile(new URL("too_old.js", lib), "utf8"), true);
+    assert.doesNotMatch(tooOld, /\bimport\b|\bimportScripts\b/, "lib/too_old.js imports nothing");
+    const checkCode = withoutComments(await readFile(new URL("browser_check.js", lib), "utf8"));
+    const check = withoutComments(checkCode, true);
+    assert.equal(count(check, /\bimport\b/g), 1, "lib/browser_check.js: one import (a declaration, import() or import.meta), and no other");
+    assert.match(checkCode.slice(check.search(/\bimport\b/)), /^import\('\.\/reticulum\/crypto\.js'\)/,
+        "and that one the import() of lib/reticulum's crypto");
     assert.doesNotMatch(check, /\bexport\s*(?:\*|\{[^}]*\}\s*from\b)/, "lib/browser_check.js re-exports nothing");
     assert.doesNotMatch(standalone, /app\.js|RetichatTest/, "debug-standalone.html loads no app.js");
     assert.deepEqual(debug.match(/<script\b[^>]*>/g), ["<script type=\"importmap\">", "<script>", "<script type=\"module\" src=\"app.js\">", "<script type=\"module\">"]);
