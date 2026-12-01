@@ -120,9 +120,20 @@ One outside module, loaded from a CDN (esm.sh) through the import map in
 - `buffer` 6.0.3 (MIT), Node.js's Buffer for the browser, with its own
   dependencies `base64-js` (MIT) and `ieee754` (BSD-3-Clause).
 
-The network code uses only the browser's own WebCrypto. `package.json` exists
-only for the test suite (`npm test`); there is no build step and no
-`node_modules` in what is served.
+One library served from this site, loaded only in a browser whose WebCrypto
+lacks X25519 or Ed25519 (`LXMF_BEHAVIOUR.md` §11.2), in
+`lib/reticulum/vendor/`:
+- `@noble/curves` 1.9.7 (MIT, Copyright (c) 2022 Paul Miller), its X25519
+  and Ed25519, with the parts of `@noble/hashes` 1.8.0 (MIT, Copyright (c)
+  2022 Paul Miller) they use. Its licence text is beside it
+  (`lib/reticulum/vendor/noble-curves/LICENSE`,
+  `lib/reticulum/vendor/noble-hashes/LICENSE`), and every file is pinned in
+  `lib/reticulum/vendor/noble.json`. Reticulum-post's
+  `js/THIRD_PARTY_NOTICES.md` says how it was taken from the npm packages.
+
+Otherwise the network code uses only the browser's own WebCrypto.
+`package.json` exists only for the test suite (`npm test`); there is no build
+step and no `node_modules` in what is served.
 
 `lib/reticulum/` and `lib/post/` were written with AI assistance from a written
 description of Reticulum's behaviour (Reticulum-post's
@@ -141,4 +152,6 @@ description of Reticulum's behaviour (Reticulum-post's
 ## License
 
 MIT (`LICENSE`). `lib/reticulum/` and `lib/post/` are MIT under Reticulum-post's
-notice (Copyright (c) 2026 James LaFarge).
+notice (Copyright (c) 2026 James LaFarge), except `lib/reticulum/vendor/`,
+which is `@noble/curves` and `@noble/hashes`, MIT under Paul Miller's notice
+(see Dependencies).

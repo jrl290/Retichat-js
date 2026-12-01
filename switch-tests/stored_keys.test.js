@@ -4,9 +4,8 @@
 // A load failure never erases or replaces a stored key (James, 2026-11-30):
 // lib/stored_keys.js opens a stored private key and writes nothing, and the
 // Distro identity's load (lib/distro.js) leaves a key that does not open as
-// it is and says why. Also lib/browser_check.js's check of WebCrypto. The
-// page itself, in a browser without Ed25519 and X25519, is pinned by
-// browser_support_page.test.mjs.
+// it is and says why. lib/browser_check.js's check is in
+// browser_check.test.js, and the pages in browser_support_page.test.mjs.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,11 +13,11 @@ import assert from 'node:assert/strict';
 import { toHex } from '../lib/reticulum/bytes.js';
 import { Identity } from '../lib/reticulum/identity.js';
 import { openStoredKey } from '../lib/stored_keys.js';
-import { missingCryptography } from '../lib/browser_check.js';
 import DistroManager from '../lib/distro.js';
 
-// WebCrypto without Ed25519 and X25519, as in an older browser: those two
-// refused with NotSupportedError, everything else as it is.
+// WebCrypto refusing Ed25519 and X25519 with NotSupportedError, everything
+// else as it is. The curves were taken from WebCrypto when the first key was
+// made, so from then on a key fails to load.
 function withoutCurves() {
   const subtle = globalThis.crypto.subtle;
   const curve = (alg) => /^(ed25519|x25519)$/i.test(typeof alg === 'string' ? alg : alg?.name ?? '');
@@ -62,7 +61,7 @@ function useStorage(fake) {
   };
 }
 
-test('a stored key opens; nothing stored is none; what is not a key, or a key the browser cannot load, gives why', async () => {
+test('a stored key opens; nothing stored is none; what is not a key, or a key that fails to load, gives why', async () => {
   const identity = await Identity.create();
   const hex = toHex(identity.privateKey);
   const opened = await openStoredKey(hex);
@@ -134,15 +133,5 @@ test("the Distro identity's load writes nothing when the key stored does not ope
   } finally {
     DistroManager._identity = null;
     restoreFine();
-  }
-});
-
-test('the browser check finds what WebCrypto lacks of Ed25519 and X25519', async () => {
-  assert.deepEqual(await missingCryptography(), [], 'Node has both');
-  const restore = withoutCurves();
-  try {
-    assert.deepEqual(await missingCryptography(), ['Ed25519', 'X25519']);
-  } finally {
-    restore();
   }
 });

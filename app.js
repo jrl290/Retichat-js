@@ -22,10 +22,14 @@
 import { Buffer } from "./lib/buffer_global.js";
 
 // ---- Before anything else runs: can this browser run it? ----
-// (lib/browser_check.js; index.html loads it on its own too.) In a browser
-// whose WebCrypto lacks Ed25519 or X25519 it has put a plain page in place
-// of the app, and nothing below runs: nothing reads or writes storage.
+// (lib/browser_check.js; index.html loads it on its own too.) Where the
+// browser's WebCrypto lacks Ed25519 or X25519, the check has loaded the small
+// library for them (lib/reticulum/vendor/). In a browser that cannot run the
+// app, or where that library could not be loaded, it has put a plain page in
+// place of the app, and nothing below runs: nothing reads or writes storage.
+// RetichatAppRan tells lib/too_old.js that this code could be read.
 import { browserReady, showNotOpened } from "./lib/browser_check.js";
+globalThis.RetichatAppRan = true;
 if (!(await browserReady)) await new Promise(() => {});
 
 // ---- The network: lib/reticulum, lib/post and lib/lxmf ----
@@ -169,6 +173,21 @@ await DistroManager.init();
 /** §11.2: the stored identity and Distro keys, opened where they are kept
  *  now (`storage`): `{ title, why }` for one that does not open, else null.
  *  Writes nothing; nothing is written when one does not open. */
+// The identity's private key as stored, when it is one (the 128 hex
+// characters Settings shows), for the "Show my private key" of the page that
+// says a stored key did not open; else null. Only read.
+function storedIdentityKey(storage) {
+    try {
+        const raw = storage?.getItem("retichat_identity_private_key") ?? null;
+        if (raw === null) return null;
+        let value = raw;
+        try { value = JSON.parse(raw); } catch { /* stored as it is */ }
+        return typeof value === "string" && /^[0-9a-f]{128}$/i.test(value) ? value : null;
+    } catch {
+        return null;
+    }
+}
+
 async function storedKeysGate(storage) {
     let identityWhy = null;
     try {
@@ -177,14 +196,14 @@ async function storedKeysGate(storage) {
     } catch (e) {
         identityWhy = `what is stored here cannot be read (${e?.message || e})`;
     }
-    if (identityWhy) return { title: "Your identity couldn't be opened", why: identityWhy };
+    if (identityWhy) return { title: "Your identity couldn't be opened", why: identityWhy, key: storedIdentityKey(storage) };
     let distroWhy = null;
     try {
         distroWhy = (await openStoredKey(storage?.getItem("retichat_distro_identity") ?? null)).why ?? null;
     } catch (e) {
         distroWhy = `what is stored here cannot be read (${e?.message || e})`;
     }
-    return distroWhy ? { title: "Your Distro identity couldn't be opened", why: distroWhy } : null;
+    return distroWhy ? { title: "Your Distro identity couldn't be opened", why: distroWhy, key: storedIdentityKey(storage) } : null;
 }
 
 // =========================================================================
@@ -12155,7 +12174,7 @@ const App = {
             : null;
         if (failed) {
             console.error(`[retichat] ${failed.title}: ${failed.why}. Nothing was changed.`);
-            showNotOpened(failed);
+            showNotOpened({ ...failed, key: storedIdentityKey(localStorage) });
             return;
         }
         if (!loaded) { this.state.view = "onboarding"; this.render(); return; }

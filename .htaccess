@@ -92,7 +92,10 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 #                           checks they agree and prints the hash). The
 #                           importmap holds only `buffer`, from esm.sh; the
 #                           network code (lib/reticulum, lib/post, lib/lxmf)
-#                           is this origin's, on the browser's WebCrypto. No
+#                           is this origin's, on the browser's WebCrypto, and
+#                           so is the curve library it loads where WebCrypto
+#                           lacks X25519 or Ed25519 (lib/reticulum/vendor/),
+#                           as is lib/too_old.js, a classic script. No
 #                           'unsafe-eval': nothing the page runs evaluates a
 #                           string.
 #   style-src 'self'        style.css; the app sets styles through the DOM

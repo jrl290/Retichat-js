@@ -14,8 +14,10 @@
     <!--
         Import map: the one outside module the app uses, `buffer`, served
         from a CDN (esm.sh). The network code (lib/reticulum, lib/post,
-        lib/lxmf) uses only the browser's own WebCrypto. No npm, no build
-        step, no tooling: just copy this folder to any static web server.
+        lib/lxmf) uses the browser's own WebCrypto, and where that lacks
+        X25519 or Ed25519, a small library served from this site
+        (lib/reticulum/vendor/). No npm, no build step, no tooling: just copy
+        this folder to any static web server.
 
         Changing a byte of the map below changes the hash the page's
         Content-Security-Policy (.htaccess) must carry for it
@@ -32,10 +34,14 @@
 <body>
     <div id="app"></div>
     <!--
-        First, on its own: whether this browser can run Retichat
-        (lib/browser_check.js). Where it cannot, a plain page says so in place
-        of the app, even when the rest of the code is too new for it to load.
+        First, a classic script in the oldest JavaScript (lib/too_old.js): the
+        page for a browser that cannot run Retichat at all, one without
+        modules or one that cannot read the app's code, in place of the app.
+        Then, on its own: whether this browser can run Retichat
+        (lib/browser_check.js), which loads the small curve library where its
+        WebCrypto lacks X25519 or Ed25519.
     -->
+    <script src="lib/too_old.js" defer></script>
     <script type="module" src="lib/browser_check.js"></script>
     <script type="module" src="app.js"></script>
 </body>
