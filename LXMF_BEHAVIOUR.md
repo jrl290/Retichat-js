@@ -922,10 +922,34 @@ the web client takes each for).*
   its `extendedLifetime` option for up to 30 seconds after the last tab
   closes, so a reload of the only tab keeps the worker.
 - **The next open.** Once the worker has stopped, the next tab to open
-  starts the session again from storage. Unfinished sends carry on, and a
-  stamp that was being made starts its work again. Nothing is lost by
-  starting it again, because each try is a fresh draw (§8.5). No message
-  fails because its tab closed or its page was reloaded.
+  starts the session again from storage. A send that had not gone out yet
+  carries on: one waiting for its stamp, for its turn, or for the session to
+  be ready. A stamp that was being made starts its work again. Nothing is
+  lost by starting it again, because each try is a fresh draw (§8.5). No
+  message fails because its tab closed or its page was reloaded.
+- **Unconfirmed** (James, 2026-11-30). A send that had gone out with no
+  answer yet when the worker stopped (a packet without its proof, an upload
+  without the node's answer) is not sent again at the next open, and no
+  longer shows as being sent:
+  - *A direct message* is marked unconfirmed, and says that the session
+    stopped before its delivery was confirmed. The web client still waits
+    on its delivery-notification ticket, so a notification that comes later
+    marks it delivered (§9).
+  - *A Group post*: the members whose envelopes had gone out with no answer
+    count as unconfirmed, and the post says so.
+  - *A channel post* is decided by the node's echo of it, as every post is:
+    the node fans each post it stores out to the channel's subscribers, the
+    poster's own device among them when it is subscribed (`RFed.md` §4.3),
+    so when the echo comes, in a push or a pull, the post shows as sent.
+    Until then it is marked unconfirmed.
+
+  Nothing sends an unconfirmed message again by itself; the user can, with
+  their own action. A direct message goes again as the same message, with
+  the same hash, so a recipient that has it already keeps one (§6.3). A
+  Group post goes again to the members it was not confirmed for. A channel
+  post goes again as the same post, and a node that has it already answers
+  `[true]` without storing it or fanning it out again (`RFed.md` §4.2). No
+  timer decides any of this.
 - **In the background.** Chrome on Android, which has shared workers since
   version 148, may stop the worker when the browser goes to the background.
   The session then starts again from storage when a tab comes back.
@@ -947,11 +971,19 @@ kept where the worker reaches it.
 **Our rule** (James, 2026-11-30):
 
 - **The curves first.** At startup, before anything reads or writes
-  storage, the web client checks that the browser's WebCrypto has Ed25519
-  and X25519 (R§2.2). If either is missing, a plain page takes the app's
-  place. It says that the browser is too old, that the identity and the
-  messages stay on this device, and to open the page in an up-to-date
-  browser. Nothing is written.
+  storage, the web client checks whether the browser's WebCrypto has
+  Ed25519 and X25519 (R§2.2). Where it lacks either, the web client uses a
+  small JavaScript implementation of the missing curve: audited, under the
+  MIT License, pinned to an exact version, served from the web client's own
+  site and never from a CDN, and loaded only when it is needed. Its notice
+  goes in the third-party notices. (James, 2026-11-30: "Add small library".
+  `@noble/curves` is the one suggested; its size is to be confirmed.) If it
+  cannot be loaded, the web client says so, and reads and writes nothing.
+- **Too old to run.** A browser that cannot run the web client at all, one
+  without JavaScript modules or import maps for instance, gets a plain page
+  in the app's place. It says that the browser is too old, that the
+  identity and the messages stay on this device, and to open the page in an
+  up-to-date browser. Nothing is written.
 - **Moving the identity.** That page has a "Show my private key" button,
   the same as the app's own export, with the same warning, so that the
   identity can be moved to another device. It reads the key only when
