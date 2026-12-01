@@ -65,6 +65,9 @@ try {
   await until(() => A.page.evaluate(() => document.body.innerText.includes('Create New Identity')), { what: 'the welcome screen' });
   await createIdentity(A);
   await until(async () => (await statusOf(A)) === 'online', { timeout: 90000, what: 'online' });
+  // The rig's PHP node may answer for the peer with an earlier announce that
+  // asks a stamp (switch-tests/SESSION_NOTES.md): made, not asked about.
+  await A.page.evaluate(() => window.RetichatTest.client.setMaxStampCost(30));
   await A.page.evaluate((p) => window.RetichatTest.addPeer(p), peer);
   await until(() => A.page.evaluate((p) => window.RetichatTest.contacts().some((r) => r.destHash.startsWith(p.slice(0, 12)) && r.hasPublicKey), peer), { timeout: 30000, what: "the peer's key" });
   const channel = `unconfirmed-${Date.now().toString(36)}`;
@@ -76,7 +79,7 @@ try {
   const text = 'unconfirmed: sent while the peer could not answer';
   pause(peerPid, 'the stock peer');
   say('sends:', await A.page.evaluate(([p, t]) => window.RetichatTest.send(p, t), [peer, text]));
-  await until(async () => (await mine(A, text))[0]?.wentOut, { timeout: 20000, what: 'the message to go out' });
+  await until(async () => (await mine(A, text))[0]?.wentOut, { timeout: 60000, what: 'the message to go out (after its stamp, if one is asked)' });
   // A moment for the session's storage to take it (lib/kv_store.js writes a
   // little behind); well inside the 5 s before a propagated copy would go.
   await wait(1500);

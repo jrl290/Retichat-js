@@ -4464,7 +4464,8 @@ const RnsClient = {
         const asked = this._lxmf?.costAskedBy?.(contact.destHash) ?? null;
         const waitsForStamp = asked !== null && !this._lxmf.ticketFor?.(contact.destHash) && asked <= (outMsg.stampAllowed ?? this.maxStampCost?.() ?? Infinity);
         const status = waitsForStamp ? { status: "queued", waitFor: "stamp" } : { status: "sending" };
-        MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName, resumed: undefined });
+        // §11.1: not gone out yet (the "going" of its send marks it gone).
+        MsgStore.update(contact.destHash, outMsg.id, { ...status, srcHash: signer.hash, lxmfName, resumed: undefined, wentOut: false });
         if (outMsg.status !== status.status) this._onMsg.forEach(fn => fn(null, contact.destHash));
 
         // The propagated copy goes once: at once when the direct attempt
@@ -5370,7 +5371,8 @@ const RnsClient = {
         for (const contact of ContactStore.getAll()) {
             for (const msg of MsgStore.get(contact.destHash)) {
                 const waiting = (msg.status === "queued" && msg.waitFor === "stamp") || (msg.status === "sending" && msg.stamping);
-                if (msg.dir !== "out" || !waiting || this._stampingSends.has(msg.id)) continue;
+                // One that had gone out is never sent again by itself (§11.1, _decideStoppedSends).
+                if (msg.dir !== "out" || !waiting || msg.wentOut === true || this._stampingSends.has(msg.id)) continue;
                 MsgStore.update(contact.destHash, msg.id, { status: "queued", waitFor: "init", stamping: false, resumed: true });
                 console.log(`[retichat] ⛏️ ${msg.id.slice(0,8)} to ${contact.destHash.slice(0,8)}: its stamp was being made when the session stopped — it carries on, its stamp started again`);
                 this._onMsg.forEach(fn => fn(null, contact.destHash));
@@ -11323,6 +11325,10 @@ const RnsClient = {
     async _publishChannelPost(channelName, outMsg, poster, { again = false } = {}) {
         // A send of this session's (§11.1: never decided as a stopped one's).
         this._liveSends.add(outMsg.id);
+        // Not gone out yet, unless it went before: a post sent again stays
+        // gone out, so a session that stops before it goes again leaves it
+        // unconfirmed, never published anew as other bytes.
+        if (!again) ChannelMsgStore.update(channelName, outMsg.id, { wentOut: false });
         const posterHash = outMsg.srcHash;
         const content = outMsg.content;
         const previousSend = this._rfedSendChain;

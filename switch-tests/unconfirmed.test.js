@@ -15,10 +15,14 @@ import { UNCONFIRMED, channelPostAtOpen, directMessageAtOpen, groupPostAtOpen, g
 test('a direct message that had gone out is unconfirmed; one that had not carries on as the same message; anything else is left', () => {
   assert.deepEqual(directMessageAtOpen({ dir: 'out', status: 'sending', wentOut: true }), { status: UNCONFIRMED, waitFor: null, stamping: false });
   // Never handed to the network: it carries on, as the same message (resumed).
-  assert.deepEqual(directMessageAtOpen({ dir: 'out', status: 'sending' }), { status: 'queued', waitFor: 'init', stamping: false, resumed: true });
+  assert.deepEqual(directMessageAtOpen({ dir: 'out', status: 'sending', wentOut: false }), { status: 'queued', waitFor: 'init', stamping: false, resumed: true });
+  // Its stamp was being made: it had not gone.
   assert.deepEqual(directMessageAtOpen({ dir: 'out', status: 'sending', stamping: true }), { status: 'queued', waitFor: 'init', stamping: false, resumed: true });
+  // Kept before the marks (an earlier version): it may have gone out, so it is unconfirmed.
+  assert.deepEqual(directMessageAtOpen({ dir: 'out', status: 'sending' }), { status: UNCONFIRMED, waitFor: null, stamping: false });
   // Gone out, even with a stamp being made for its propagated copy: never sent again by itself.
   assert.equal(directMessageAtOpen({ dir: 'out', status: 'sending', stamping: true, wentOut: true }).status, UNCONFIRMED);
+  assert.equal(directMessageAtOpen({ dir: 'out', status: 'queued', waitFor: 'stamp', stamping: true, wentOut: true }).status, UNCONFIRMED);
   for (const record of [
     { dir: 'out', status: 'queued', waitFor: 'stamp' },
     { dir: 'out', status: 'queued', waitFor: 'init' },
@@ -79,7 +83,9 @@ test("a Group post's status follows its members: sending while any is on its way
 
 test('a channel post that had gone out is unconfirmed until its echo; one that had not carries on', () => {
   assert.deepEqual(channelPostAtOpen({ dir: 'out', status: 'sending', wentOut: true }), { status: UNCONFIRMED });
-  assert.deepEqual(channelPostAtOpen({ dir: 'out', status: 'sending' }), { status: 'queued', waitFor: 'init' });
+  assert.deepEqual(channelPostAtOpen({ dir: 'out', status: 'sending', wentOut: false }), { status: 'queued', waitFor: 'init' });
+  // Kept before the marks: it may have gone out.
+  assert.deepEqual(channelPostAtOpen({ dir: 'out', status: 'sending' }), { status: UNCONFIRMED });
   for (const record of [{ dir: 'out', status: 'sent', wentOut: true }, { dir: 'out', status: 'failed', wentOut: true }, { dir: 'in' }]) {
     assert.equal(channelPostAtOpen(record), null);
   }
