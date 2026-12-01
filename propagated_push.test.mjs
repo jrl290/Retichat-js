@@ -45,7 +45,9 @@ import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.j
 import { receivedRecord } from "./lib/retichat_message.js";
 import { groupEntriesOf } from "./lib/group_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, compile, fn, install, memoryStorage } from "./test_app_source.mjs";
+import { app, compile, fn, install, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const Harness = { recordInbound() {}, event() {}, error() {} };

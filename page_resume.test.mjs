@@ -38,6 +38,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { LinkState } from "./lib/reticulum/index.js";
+import { until, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
@@ -130,6 +133,7 @@ function makeResume({ rfedLink = null, distro = true, held = true, connected = t
     const calls = [];
     const helloOn = [];
     const warnings = [];
+    const said = events(); // each warning, as it is said
     const self = {
         _endpoint: connected ? {} : null,
         _exchangeIsDown: () => exchangeDown,
@@ -145,9 +149,9 @@ function makeResume({ rfedLink = null, distro = true, held = true, connected = t
         _initPropagation: (trigger) => calls.push(`propagation (${trigger})`),
     };
     const env = { ActiveTab: { held }, DistroManager: { has: distro }, LinkState, RFED_PERSISTENT_KEYS,
-        console: { ...quiet, warn: (...a) => warnings.push(a.join(" ")) } };
+        console: { ...quiet, warn: (...a) => { warnings.push(a.join(" ")); said.notify(); } } };
     self._onPageResume = compile("_onPageResume(trigger)", env)(self);
-    return { self, calls, helloOn, warnings };
+    return { self, calls, helloOn, warnings, said };
 }
 
 test("a resume with rfed.link up says the hello again on it, whose answer lists what waits at the node, and turns to the propagation node", async () => {
@@ -161,8 +165,8 @@ test("a resume with rfed.link up says the hello again on it, whose answer lists 
     // A hello again that fails is said, never thrown out of the page's event.
     const failing = makeResume({ rfedLink, helloAgain: () => Promise.reject(new Error("the link closed")) });
     failing.self._onPageResume("online");
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(failing.warnings.some((w) => /hello again \(online\) failed: the link closed/.test(w)), `said: ${failing.warnings}`);
+    await until(failing.said.watch, () => failing.warnings.some((w) => /hello again \(online\) failed: the link closed/.test(w)),
+        "the failed hello again said");
 
     // While the backup node is in use, home is linked again at each resume (the plan's §7).
     const onBackup = makeResume({ rfedLink });

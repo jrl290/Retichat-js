@@ -48,8 +48,10 @@ import { Context, Endpoint, Identity, LinkState, PacketType, UNKNOWN_HOPS, Virtu
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { decodePacket } from "./lib/reticulum/packet.js";
 import { PostInterface } from "./lib/post/post_interface.js";
-import { captureLog, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
-import { compile, constValue, fn, install, withoutBackup } from "./test_app_source.mjs";
+import { captureLog, eventually, fakeTimers, microtasksRun, signingInterface, stage1Node } from "./test_stage1_node.mjs";
+import { compile, constValue, fn, install, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const rttMs = fn("rttMs", "link", {});
@@ -168,7 +170,11 @@ test("the exchange's return is not swallowed by an attempt whose LINKREQUEST the
     assert.notEqual(fresh, doomed);
     assert.equal(fresh.state, LinkState.PENDING, "one new attempt, on its way");
     assert.equal(self._rfedLinkPromises.has("link"), true);
-    await tick(); await tick();
+    // Anything more the return started has been through the endpoint (its WebCrypto) and on to the
+    // interface's next exchange, which asks the node on microtasks alone.
+    await endpoint.idle();
+    await microtasksRun();
+    assert.deepEqual(endpoint.links(), [fresh], "the endpoint holds that one attempt alone");
     assert.equal(linkRequests(node).length, 2, "exactly one: the return is one event");
     assert.deepEqual(calls, [], "nothing is asked before a link is up: no hello is said on a link that is not established");
 });
@@ -201,7 +207,8 @@ async function establishedLink(node, endpoint, rfed) {
     const rtt = await node.pending("exchange");
     await take(rtt);
     rtt.respond(200, {});
-    await tick(); await tick();
+    // Its answer carries nothing: the interface ends that exchange on microtasks alone.
+    await microtasksRun();
     return link;
 }
 

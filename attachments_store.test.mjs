@@ -23,11 +23,18 @@ import { sha256 } from "./lib/hashes.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { AttachmentStore, attachmentKey, keysOf, memoryBackend, indexedDbBackend } from "./lib/attachment_store.js";
 import { ObjectUrls } from "./lib/object_urls.js";
-import { build, fn, install, memoryStorage } from "./test_app_source.mjs";
+import { build, fn, install, memoryStorage, until, settles, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const sha = (b) => createHash("sha256").update(Buffer.from(b)).digest("hex");
-const flush = () => new Promise((r) => setTimeout(r, 0));
+/** Until each attachment of `convHash`'s message `id` in `store` has its
+ *  write decided (no longer "saving"): the record is updated on the
+ *  attachment store's own promise of the write (_keepAttachments). */
+const written = (c, store, convHash, id) => until(c.storage.watch,
+    () => store.get(convHash).find((m) => m.id === id)?.attachments?.every((a) => a.stored !== "saving"),
+    `the attachments of ${id} written to the attachment store`);
 
 // ── the store ───────────────────────────────────────────────────────────────
 
@@ -177,7 +184,7 @@ test("a received attachment: bytes to the store, {key, name, mime, size, sha256,
     assert.equal(kept.content, "", "captionless: content stays empty, the bubble shows the attachment");
     // The record in localStorage holds no bytes.
     assert.ok(c.storage.data.get(`msg_${peer}`).length < 2000, "only metadata in localStorage");
-    await flush();
+    await written(c, c.MsgStore, peer, record.id);
     assert.equal(c.MsgStore.get(peer)[0].attachments[0].stored, "persisted");
     assert.ok(c.backend.data.has(`${record.id}:0`));
     // The staging hook (test-harnesses/staging/lib/attach.mjs): read back.
@@ -193,7 +200,7 @@ test("the hook's sha256 is of what the store holds, not of what arrived", async 
     c.contacts.set(peer, { destHash: peer });
     const record = c.MsgStore.add(peer, { dir: "in", content: "x" });
     c.self._keepAttachments(c.MsgStore, peer, record, found({ name: "f.bin", mime: "application/octet-stream", bytes: Buffer.from("original"), field: 5 }));
-    await flush();
+    await written(c, c.MsgStore, peer, record.id);
     c.backend.data.set(`${record.id}:0`, new Uint8Array(Buffer.from("corrupted")));
     const [got] = await c.self.attachmentsFor(record.id);
     assert.equal(got.sha256, sha(Buffer.from("corrupted")));
@@ -208,7 +215,7 @@ test("a write that fails shows on the record (and so the bubble), and the attach
     c.self._onAttachmentState.push((conv, id) => told.push([conv, id]));
     const record = c.MsgStore.add(peer, { dir: "in", content: "look" });
     c.self._keepAttachments(c.MsgStore, peer, record, found({ name: "big.jpg", mime: "image/jpeg", bytes: Buffer.alloc(10, 1), field: 5 }));
-    await flush();
+    await written(c, c.MsgStore, peer, record.id);
     const [meta] = c.MsgStore.get(peer)[0].attachments;
     assert.equal(meta.stored, "failed");
     assert.match(meta.storeError, /quota/);
@@ -224,8 +231,7 @@ test("without IndexedDB: stored \"session\" on the record, and the UI is told", 
     c.self._onAttachmentState.push((conv, id) => told.push(id));
     const record = c.MsgStore.add(peer, { dir: "in", content: "" });
     c.self._keepAttachments(c.MsgStore, peer, record, found({ name: "p.png", mime: "image/png", bytes: Buffer.alloc(4), field: 5 }));
-    await flush();
-    await flush();
+    await written(c, c.MsgStore, peer, record.id);
     assert.equal(c.MsgStore.get(peer)[0].attachments[0].stored, "session");
     assert.deepEqual(told, [record.id]);
 });
@@ -245,6 +251,11 @@ test("deleting a conversation, or trimming its oldest messages, deletes their at
     const s = stores();
     const backend = memoryBackend({ persistent: true });
     const Attachments = new AttachmentStore(backend, { warn() {} });
+    // Each removal discardAttachments starts, kept, so the test waits for it.
+    const removals = [];
+    const remove = Attachments.remove.bind(Attachments);
+    Attachments.remove = (keys) => { const removal = remove(keys); removals.push(removal); return removal; };
+    const removed = () => settles(Promise.all(removals), "the discarded messages' attachments deleted");
     const discard = fn("discardAttachments", "records", { keysOf, Attachments, console: quiet });
     s.MsgStore.onDiscard = discard;
     s.GroupMsgStore.onDiscard = discard;
@@ -254,16 +265,17 @@ test("deleting a conversation, or trimming its oldest messages, deletes their at
     s.MsgStore.add(peer, { id: "dm1", dir: "in", content: "", attachments: [{ key: "dm1:0" }] });
     // Trim: the 501st message pushes out the oldest, and its bytes go.
     for (let i = 0; i < 499; i++) s.MsgStore.add(peer, { dir: "in", content: `m${i}` });
-    await flush();
+    assert.equal(removals.length, 1, "the trim deleted its message's attachments");
+    await removed();
     assert.deepEqual([...backend.data.keys()], ["dm1:0"], "the trimmed message's bytes are gone, the kept one's stay");
     s.MsgStore.remove(peer);
-    await flush();
+    await removed();
     assert.deepEqual([...backend.data.keys()], [], "the conversation's");
     // Groups the same.
     await Attachments.put("g0:0", Buffer.from("y"));
     s.GroupMsgStore.add("g".repeat(32), { id: "g0", dir: "in", content: "", attachments: [{ key: "g0:0" }] });
     s.GroupMsgStore.remove("g".repeat(32));
-    await flush();
+    await removed();
     assert.equal(backend.data.size, 0);
 });
 

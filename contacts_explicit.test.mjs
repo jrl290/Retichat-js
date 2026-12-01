@@ -52,8 +52,10 @@ import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { lastMessageTime, sentTimeMs } from "./lib/day_markers.js";
-import { app, build, compile, fn, install, installMethods, methodBody, memoryStorage, objectLiteral, RECORD_METHODS, recordEnv } from "./test_app_source.mjs";
+import { app, build, compile, fn, install, installMethods, methodBody, memoryStorage, objectLiteral, RECORD_METHODS, recordEnv, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, lxm as packedLxm, lxmfHash, hex, GROUP_FIELDS, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const CHANNEL = "public.general";
 const quiet = { log() {}, warn() {}, error() {} };

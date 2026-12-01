@@ -39,6 +39,9 @@ import {
     png, pngChunk, pngChunks, pngScanlines, textChunk, XMP_PACKET,
     webp, riffChunk, webpChunks,
 } from "./test_photos.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 /** withoutLocation's result, which must be bytes, as a Buffer view. */
 function clean(bytes) {

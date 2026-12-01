@@ -57,7 +57,9 @@ import { DistroUploads } from "./lib/distro_upload.js";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId } from "./lib/distro_outbox.js";
 import { sealForSync } from "./lib/distro_sync.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { install, memoryStorage, withoutBackup, until, events as signals, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 
 const COPY = new URL("./distro_sync_vectors.json", import.meta.url);
@@ -115,7 +117,6 @@ test("sealForSync refuses, with nothing made: an identity without D's private ke
 
 const R = "0123456789abcdef0123456789abcdef";
 const CHANNEL = { channelName: "public.sync", channelHash: "cd".repeat(16) };
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** LXMF's terms at the RFed node, as its lxmf.propagation announce gives
  *  them (lib/rfed.js readPropagationTerms): a Distro Sync is stamped at
@@ -207,9 +208,12 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
     const logged = [];
     const log = { log() {}, warn: (...a) => logged.push(["warn", a.join(" ")]), error: (...a) => logged.push(["error", a.join(" ")]) };
     const events = [];
+    // What the page says of an upload's outcome, and its outbox's writes:
+    // what a test waits on (`until`).
+    const said = signals();
     const Harness = {
-        event: (kind, detail) => events.push({ kind, detail }),
-        error: (where, e) => events.push({ kind: "error", detail: { where, message: e?.message ?? String(e) } }),
+        event: (kind, detail) => { events.push({ kind, detail }); said.notify(); },
+        error: (where, e) => { events.push({ kind: "error", detail: { where, message: e?.message ?? String(e) } }); said.notify(); },
     };
     const DistroManager = {};
     const hold = (identity) => Object.assign(DistroManager, identity
@@ -256,8 +260,7 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
     const hello = async () => {
         const link = rfedLink(requests);
         self._rfedLinks.set("link", link);
-        await self._sendDistroOutbox(link, "hello");
-        await tick();
+        await self._sendDistroOutbox(link, "hello"); // each owed upload is handed to the link before it settles
         return link;
     };
     /** The exchange reports the packet of `request` lost (`unsent`: it never
@@ -278,8 +281,10 @@ async function device({ distro = null, override = "", rfed = Buffer.from(globalT
         self, env, storage, distro, hold, requests, minedOver, pathRequests, registrations, logged, events, hello, closed, lose, derived, rfed,
         owed: () => env.DistroOutboxStore.list(),
         errors: () => logged.filter(([level]) => level === "error").map(([, line]) => line),
-        sendCopy: async (content = "hello from the web") => { await self._sendDistroSentCopy(R, "", content); await tick(); },
-        join: async (at = 1_790_000_000_000) => { self._sendDistroChannelSync("join", CHANNEL, at); await Promise.allSettled(owing.splice(0)); await tick(); },
+        sendCopy: async (content = "hello from the web") => { await self._sendDistroSentCopy(R, "", content); await Promise.allSettled(owing.splice(0)); },
+        join: async (at = 1_790_000_000_000) => { self._sendDistroChannelSync("join", CHANNEL, at); await Promise.allSettled(owing.splice(0)); },
+        /** Until `check()` holds, looked at each thing the page says (Harness) and each write of its storage. */
+        until: (check, what) => until([storage.watch, said.watch], check, what),
     };
 }
 
@@ -334,7 +339,7 @@ test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed whe
 
         // No answer: still owed, and the next coming-up sends it again.
         request.fail(new ReticulumError("timeout", "the request timed out"));
-        await tick();
+        await d.until(() => harnessErrors(d).length === 1, `${kind}: the failed request said`);
         assert.equal(d.owed().length, 1);
         assert.deepEqual(harnessErrors(d), [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync", "its request failed (the request timed out)"]],
             "no answer is a loss, and said");
@@ -345,7 +350,7 @@ test("each kind goes as Distro Sync on rfed.link: the mark, the bytes sealed whe
         assert.ok(second.sealed.equals(first.sealed), `${kind}: byte for byte the same sealed message, so the node holds it under the same id and the distro's devices get it once`);
         assert.ok(!second.stamp.equals(first.stamp), "a new stamp");
         d.requests[1].answer([true]);
-        await tick();
+        await d.until(() => d.owed().length === 0 && d.events.some((e) => e.kind !== "error"), `${kind}: proved, and said`);
         assert.deepEqual([d.owed(), d.errors()], [[], []], `${kind}: proved by the node's [true], owed no more`);
         assert.deepEqual(d.events.filter((e) => e.kind !== "error").map((e) => [e.kind, e.detail.how]),
             [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync-sent", "packet"]]);
@@ -371,13 +376,13 @@ test("a Distro Sync's request keeps waiting for the node's answer when the excha
         assert.equal(request.options.failOnLost, false, `${kind}: a lost packet decided by the page while the request waits for the node's answer`);
         // The exchange that carried its packet failed: the request hears it, and so does the page.
         d.lose(request);
-        await tick();
+        await d.until(() => harnessErrors(d).length === 1, `${kind}: the loss said`);
         assert.deepEqual(harnessErrors(d), [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync", "its packet was lost (the exchange failed)"]],
             `${kind}: decided by the page from the exchange's report, a loss, said`);
         assert.equal(d.owed().length, 1, `${kind}: still owed`);
         // The node had taken the batch before the exchange failed: its [true] comes after the report.
         request.answer([true]);
-        await tick();
+        await d.until(() => d.owed().length === 0 && d.events.some((e) => e.kind !== "error"), `${kind}: proved after the report, and said`);
         assert.deepEqual(d.owed(), [], `${kind}: the [true] after the report is the truth: owed no more`);
         assert.deepEqual(d.events.filter((e) => e.kind !== "error").map((e) => [e.kind, e.detail.how]),
             [[kind === "sent" ? "distro-sent-copy" : "distro-channel-sync-sent", "packet"]], `${kind}: and said proved`);
@@ -436,7 +441,7 @@ test("a sent-copy owed to a distro this device has since given up still goes, se
     assert.ok(sync.sealed.subarray(0, 16).equals(lxmfHash(first)), "to the distro it was made for");
     assert.ok((await opened(first, sync.sealed.subarray(16)))?.equals(Buffer.from(entry.packed, "base64").subarray(16)), "that distro's key opens it");
     d.requests[0].answer([true]);
-    await tick();
+    await d.until(() => d.owed().length === 0, "proved: owed no more");
     assert.deepEqual(d.owed(), []);
 });
 
@@ -454,7 +459,7 @@ test("an entry owed before entries were sealed is encrypted to its distro at eac
     assert.deepEqual(d.errors(), [], "nothing to say: such an entry was made before entries were sealed");
     // Not taken, then the next coming-up: encrypted again.
     d.requests[0].answer([false, Rfed.REASON.FAILED]);
-    await tick();
+    await d.until(() => harnessErrors(d).length === 1, "the refusal said");
     d.closed(link1);
     await d.hello();
     const second = readSync(d.requests[1]);
@@ -475,7 +480,7 @@ test("a message that cannot be sealed is said as an error, recorded as a Harness
     const sync = readSync(d.requests[0]);
     assert.ok((await opened(d.distro, sync.sealed.subarray(16)))?.equals(Buffer.from(entry.packed, "base64").subarray(16)), "encrypted to D at the send");
     d.requests[0].answer([true]);
-    await tick();
+    await d.until(() => d.owed().length === 0, "proved: owed no more");
     assert.deepEqual(d.owed(), []);
 });
 
@@ -499,7 +504,7 @@ test("what an older page kept of the distro sync proof beside the sealed bytes (
         assert.ok(readSync(d.requests[0]).sealed.equals(Buffer.from(entry.sealed, "base64")), `${why}: the bytes sealed when it was owed`);
         assert.deepEqual([d.errors(), harnessErrors(d)], [[], []], `${why}: nothing to say`);
         d.requests[0].answer([true]);
-        await tick();
+        await d.until(() => d.owed().length === 0, `${why}: proved, owed no more`);
         assert.deepEqual(d.owed(), [], `${why}: proved, owed no more`);
     }
 });
@@ -528,7 +533,7 @@ test("a sealed message kept broken (not base64, or no longer than an address: a 
             assert.deepEqual([d.errors(), harnessErrors(d)], [[], []], `${why}: nothing to say`);
         }
         d.requests[0].answer([true]);
-        await tick();
+        await d.until(() => d.owed().length === 0, `${why}: proved, owed no more`);
         assert.deepEqual(d.owed(), [], `${why}: proved, owed no more`);
     }
 });
@@ -550,7 +555,7 @@ test("a Distro Sync the node does not take is a loss, still owed for the next co
         if (giveUp) d.hold(await Identity.create());
         const link = await d.hello();
         d.requests[0].answer([false, reason]);
-        await tick();
+        await d.until(() => harnessErrors(d).length === 1, `${reason}: the refusal said`);
         assert.equal(d.owed().length, 1, `${reason}: still owed`);
         assert.equal(d.self._distroUnproved.size, 1, `${reason}: recorded, so the next coming-up sends it`);
         assert.deepEqual(harnessErrors(d), [["distro-sent-copy", `the node did not take it (refused: ${reason})`]], `${reason}: a loss, said`);

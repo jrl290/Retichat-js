@@ -11,6 +11,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DistroUploads, PROOF_LIVE_MS } from "./lib/distro_upload.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 /** DistroUploads on a virtual clock, its timers run by the test. */
 function uploads() {

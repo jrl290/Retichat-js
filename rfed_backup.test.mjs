@@ -14,7 +14,9 @@ import {
     BackupState, NodesHeard, OneRunAtATime, IN_STEP_AGAIN_MS, KEY,
     backupFieldRefusal, homeIsDown, nodeHash,
 } from "./lib/rfed_backup.js";
-import { memoryStorage } from "./test_app_source.mjs";
+import { memoryStorage, until, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const HOME = "aa".repeat(16);
 const B = "bb".repeat(16);
@@ -158,9 +160,11 @@ test("a node heard keeps its key and the announce it last gave, for a link to it
 
 test("one in-step run at a time: asks during a run are one more run after it, never two at once", async () => {
     const started = [];
+    const starts = events(); // each run, as it starts
     const gates = [];
     const runs = new OneRunAtATime((why) => {
         started.push(why);
+        starts.notify();
         return new Promise((resolve) => gates.push(resolve));
     }, { log: { error: () => assert.fail("no run fails") } });
     const first = runs.ask("a hello at home");
@@ -171,7 +175,7 @@ test("one in-step run at a time: asks during a run are one more run after it, ne
     assert.deepEqual(started, ["a hello at home"], "one at a time");
     gates.shift()();
     await first;
-    await new Promise((r) => setImmediate(r));
+    await until(starts.watch, () => started.length === 2, "the run after it");
     assert.deepEqual(started, ["a hello at home", "a channel joined"], "one more after it, for the first ask that came during it");
     gates.shift()();
     await second;

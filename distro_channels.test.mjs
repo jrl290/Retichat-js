@@ -76,7 +76,10 @@ import { KnownSiblings } from "./lib/group_distro.js";
 import * as Rfed from "./lib/rfed.js";
 import {
     app, build, compile, constValue, fn, install, methodBody, methodName, memoryStorage, withoutBackup,
+    failOnSilentThrows,
 } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const quiet = { log() {}, warn() {}, error() {} };

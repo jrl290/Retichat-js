@@ -36,6 +36,9 @@ import {
 } from "./lib/message_fields.js";
 import { messageRecord } from "./lib/retichat_message.js";
 import { channelIdentity, channelDeliveryHash, channelLxmUnpack } from "./lib/rfed_channel.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const bytes = (n, fill = 7) => Buffer.alloc(n, fill);
 const shape = (list) => list.map(({ name, mime, bytes: b, field }) => ({ name, mime, size: b.length, field }));

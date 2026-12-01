@@ -71,10 +71,13 @@ import { readGroupSync, groupEntriesOf, groupEntriesOfPayload } from "./lib/grou
 import {
     app, methodBody, objectLiteral, compile, compileMethod, install, installMethods, build, fn, constValue, methodName,
     GROUP_STATUS_METHODS, groupStatusEnv, installGroupSelf, RECORD_METHODS, recordEnv,
+    failOnSilentThrows,
 } from "./test_app_source.mjs";
 import {
     groupClient, settle as settleClients, lxm, lxmfHash, hex, quiet, appFunction, groupRule, GROUP_FIELDS, Identity,
 } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 

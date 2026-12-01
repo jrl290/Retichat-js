@@ -47,7 +47,9 @@ import { GroupDeliveryEvidence } from "./lib/group_fallback.js";
 import { formatSize } from "./lib/attachment_limits.js";
 import { SendTransfers, propagationFailure } from "./lib/send_progress.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
-import { build, constValue, fn, install, installMethods, memoryStorage } from "./test_app_source.mjs";
+import { build, constValue, fn, install, installMethods, memoryStorage, until, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -89,6 +91,7 @@ function makeSender({ storage, me }) {
         ContactStore: { setReachable() {} }, console: quiet,
         Field, applyDisplayName, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"), propagationFailure,
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const self = {
         ownHash: lxmfHash(me),
@@ -222,23 +225,25 @@ test("the group propagation fallback uploads the exact direct envelope, so the s
     const { sent, client } = sendingClient();
     client.addressHex = lxmfHash(me);
     let fallback = null;
+    const scheduled = events();
     const self = {
         _lxmf: client,
         _decideMessageName: () => ABSENT,
         _rememberLxmfKey: async () => {},
-        _groupFallbacks: { schedule: (key, ms, fn) => { fallback = fn; return true; }, prove() {} },
+        _groupFallbacks: { schedule: (key, ms, fn) => { fallback = fn; scheduled.notify(); return true; }, prove() {} },
     };
     installMethods(self, {
         ContactStore: { get: () => contact, keep: () => contact }, IdMgr: { id: me }, Buffer, console: quiet, crypto: globalThis.crypto,
         applyDisplayName, applyGroupFields, Field, reactionField, packMessage, fromHex, GroupDeliveryEvidence, Date,
         NameLedgerStore: { recordDelivered() {} },
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // an envelope's "failed" listener reads it
     }, [
         "async _sendGroupEnvelope(memberHash, content, fields, signer = null, onSubmitted = null, { at = null, name = null, onPacked = null, onGoing = null } = {})",
         "_deliverGroupEnvelope(memberHash, message, onDelivered = null, onGoing = null)",
     ]);
     self._sendGroupEnvelope(memberHash, "group words", { groupId: "9".repeat(32), groupSender: lxmfHash(me) });
-    for (let i = 0; i < 50 && !fallback; i++) await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(fallback, "the fallback is scheduled");
+    // The envelope is packed (WebCrypto) and goes direct; its fallback is scheduled then.
+    await until(scheduled.watch, () => fallback, "the group fallback scheduled");
     fallback(); // no direct proof within the fallback window
     assert.deepEqual(sent.map((s) => s.method), ["direct", "propagated"]);
     assert.ok(Buffer.from(sent[1].message.packed).equals(Buffer.from(sent[0].message.packed)), "the same bytes go both ways");

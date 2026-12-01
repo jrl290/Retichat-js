@@ -58,6 +58,9 @@ import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { channelHash } from "./lib/rfed_channel.js";
 import { decode } from "./lib/reticulum/msgpack.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -228,11 +231,17 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             await within(page.waitForFunction((k) => window.__published.length > k, n, { timeout: 0 }), `"${text}" published`);
             return n;
         };
-        /** rfed answers publish `i` with `value`, and the page has handled it. */
-        const answer = (i, value) => within(page.evaluate(([k, v]) => {
-            window.__published[k].resolve({ data: v });
-            return new Promise((resolve) => setTimeout(resolve, 0));
-        }, [i, value]), `rfed's answer to publish ${i} handled`);
+        /** The bubble of the post `text` says `status`: waited for in the page (it handles an answer
+         *  on its own events), within 10 s of real time, a failure bound only. */
+        const says = (text, status) => within(page.waitForFunction(([txt, want]) => {
+            const row = [...document.querySelectorAll(".msg-row[data-msg-id]")].find((r) => r.textContent.includes(txt));
+            return (row?.querySelector(".msg-status")?.getAttribute("data-msg-status") ?? null) === want;
+        }, [text, status], { timeout: 0 }), `"${text}" says ${status}`);
+        /** rfed answers publish `i` with `value`; then until the bubble of `text` says `status`. */
+        const answer = async (i, value, text, status) => {
+            await page.evaluate(([k, v]) => { window.__published[k].resolve({ data: v }); }, [i, value]);
+            await says(text, status);
+        };
         /** rfed's echo of publish `i`: its fan-out to this subscriber, as /channel/delivery carries
          *  it (RFed.md §4.3): the channel and the post of the publish `[channel, post, stamp]`
          *  (§4.2), the stamp left behind. */
@@ -249,27 +258,33 @@ chromiumTest("the real page: a channel post's bubble says sent at rfed's answer 
             ["/channel/publish", true, false], "the publish request on rfed.link, with no watch of the link's own (lib/channel_publish.js keeps it)");
         assert.deepEqual(await page.evaluate(() => window.__linksAsked), ["link"]);
         assert.equal(await statusOf("first post"), "sending");
-        await answer(first, [true, null]);
+        await answer(first, [true, null], "first post", "sent");
         assert.equal(await statusOf("first post"), "sent", "the bubble says sent as rfed's answer is handled");
 
         // 2. rfed's echo before its answer, as rfed sends them: sent at the echo.
         const second = await post("second post");
         assert.equal(await echo(second), true);
         assert.equal(await statusOf("second post"), "sent", "the bubble says sent as rfed's echo is handled");
-        await answer(second, [true, null]);
+        // The answer after the echo changes nothing: the page handles it on
+        // microtasks alone (the answer is the stand-in's resolved promise),
+        // and one turn of the page's event loop runs them all.
+        await within(page.evaluate((k) => {
+            window.__published[k].resolve({ data: [true, null] });
+            return new Promise((resolve) => setTimeout(resolve, 0));
+        }, second), `rfed's answer to publish ${second} handled`);
         assert.equal(await statusOf("second post"), "sent");
 
         // 3. rfed refuses: failed at once, saying why.
         const third = await post("third post");
-        await answer(third, [false, "stamp_invalid"]);
+        await answer(third, [false, "stamp_invalid"], "third post", "failed");
         assert.equal(await statusOf("third post"), "failed", "rfed's refusal fails the post at once");
 
         // 4. The exchange lost the publish: failed now; rfed's echo after it: sent.
         const fourth = await post("fourth post");
-        await within(page.evaluate((k) => {
+        await page.evaluate((k) => {
             window.__published[k].reject(Object.assign(new Error("the request's packet was lost: HTTP 502"), { code: "lost" }));
-            return new Promise((resolve) => setTimeout(resolve, 0));
-        }, fourth), "the lost publish handled");
+        }, fourth);
+        await says("fourth post", "failed");
         assert.equal(await statusOf("fourth post"), "failed", "a lost publish fails the post at once");
         assert.equal(await echo(fourth), true);
         assert.equal(await statusOf("fourth post"), "sent", "rfed had it after all: the bubble follows");

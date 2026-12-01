@@ -30,6 +30,9 @@ import test from "node:test";
 import { VirtualClock } from "./lib/reticulum/index.js";
 import { PostInterface } from "./lib/post/post_interface.js";
 import { signingInterface, stage1Node, useClock, useLog } from "./test_stage1_node.mjs";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const T0 = 1_790_000_000;
 

@@ -8,6 +8,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Buffer } from "node:buffer";
+import { afterEach, after } from "node:test";
+import { setTimeout as setRealTimeout, clearTimeout as clearRealTimeout } from "node:timers";
+import { Emitter } from "./lib/reticulum/emitter.js";
+import { Endpoint } from "./lib/reticulum/endpoint.js";
+import { LxmfClient } from "./lib/lxmf/client.js";
+import { PostInterface } from "./lib/post/post_interface.js";
 import { addInOrder } from "./lib/message_order.js";
 import { statusChangeVerdict, packedMessage, packedHeld } from "./lib/group_status.js";
 import { GROUP_ENTRIES_IN_RETICHAT_FIELD } from "./lib/retichat_field.js";
@@ -152,13 +158,16 @@ export function withoutBackup() {
     };
 }
 
-/** localStorage as sGet/sSet see it. */
+/** localStorage as sGet/sSet see it. `watch` is until()'s event for what
+ *  the stores built over it keep: each write, once it is made. */
 export function memoryStorage() {
     const data = new Map();
+    const writes = events();
     return {
         data,
         sGet: (k) => (data.has(k) ? JSON.parse(data.get(k)) : null),
-        sSet: (k, v) => data.set(k, JSON.stringify(v)),
+        sSet: (k, v) => { const kept = data.set(k, JSON.stringify(v)); writes.notify(); return kept; },
+        watch: writes.watch,
     };
 }
 
@@ -229,21 +238,44 @@ export const RECORD_METHODS = [
  * the modules); a test spreads it under its own stubs.
  */
 export async function appImports() {
-    const head = app.slice(0, app.search(/\n(?:const|let|var|function|class) /));
     const names = {};
-    for (const [, clause, spec] of head.matchAll(/^import\s+([\s\S]*?)\s+from\s+["']([^"']+)["'];/gm)) {
+    for (const { spec, star, byDefault, named } of importClauses()) {
         const mod = await import(spec === "buffer" ? "node:buffer" : new URL(spec, new URL("./app.js", import.meta.url)).href);
-        const star = clause.trim().match(/^\*\s+as\s+([\w$]+)$/);
-        if (star) { names[star[1]] = mod; continue; }
-        const named = clause.match(/\{([\s\S]*)\}/);
-        const byDefault = clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, "").trim();
+        if (star) { names[star] = mod; continue; }
         if (byDefault) names[byDefault] = mod.default;
-        for (const part of named ? named[1].split(",").map((p) => p.trim()).filter(Boolean) : []) {
-            const [from, as = from] = part.split(/\s+as\s+/).map((p) => p.trim());
-            names[as] = mod[from];
-        }
+        for (const [from, as] of named) names[as] = mod[from];
     }
     return names;
+}
+
+/** app.js's import statements: each one's module, and the names it binds
+ *  (`star` for `import * as X`, `byDefault`, `named` as [export, local]). */
+function importClauses() {
+    const head = app.slice(0, app.search(/\n(?:const|let|var|function|class) /));
+    return [...head.matchAll(/^import\s+([\s\S]*?)\s+from\s+["']([^"']+)["'];/gm)].map(([, clause, spec]) => {
+        const star = clause.trim().match(/^\*\s+as\s+([\w$]+)$/)?.[1] ?? null;
+        const list = clause.match(/\{([\s\S]*)\}/);
+        const byDefault = star ? null : clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, "").trim() || null;
+        const named = star || !list ? [] : list[1].split(",").map((p) => p.trim()).filter(Boolean).map((part) => {
+            const [from, as = from] = part.split(/\s+as\s+/).map((p) => p.trim());
+            return [from, as];
+        });
+        return { spec, star, byDefault, named };
+    });
+}
+
+/** Every name app.js binds at its top level: what it imports, and what it
+ *  declares (const, let, function, class). A method cut out of it reads
+ *  these, and nothing else of its module. */
+export function appTopLevelNames() {
+    const names = new Set();
+    for (const { star, byDefault, named } of importClauses()) {
+        if (star) names.add(star);
+        if (byDefault) names.add(byDefault);
+        for (const [, as] of named) names.add(as);
+    }
+    for (const [, name] of app.matchAll(/^(?:const|let|var|(?:async\s+)?function\*?|class)\s+([A-Za-z_$][\w$]*)/gm)) names.add(name);
+    return [...names];
 }
 
 /** What RECORD_METHODS import from lib/; `PeerRatchets` and `ContactStore`
@@ -350,4 +382,143 @@ export function installGroupSelf(self, { GroupStore, own, me = null, DistroManag
  *  page after it). */
 export function groupStatusEnv(overrides = {}) {
     return { statusChangeVerdict, packedMessage, packedHeld, readMessage, PayloadRefused, GROUP_ENTRIES_IN_RETICHAT_FIELD, ...overrides };
+}
+
+// ── Waiting for what the code does ─────────────────────────────────────────
+
+/** The real-time bound on a wait: a failure bound only, never a pass path
+ *  (DESIGN_PRINCIPLES §7), and generous, so that only a wait that would
+ *  never end reaches it, on any machine and under any load. */
+export const WAIT_BOUND_MS = 30_000;
+
+/** An event a stand-in reports (a store's writes, a stub's calls):
+ *  `notify()` reports one; `watch(look)` calls `look` at each, and gives
+ *  back a function that stops it. until() takes `watch`. */
+export function events() {
+    const looks = new Set();
+    return {
+        notify: () => { for (const look of [...looks]) look(); },
+        watch: (look) => { looks.add(look); return () => looks.delete(look); },
+    };
+}
+
+/**
+ * Waits for state the code reaches asynchronously, on the code's own events
+ * (DESIGN_PRINCIPLES §5: its completion signal, never a sleep, a poll or a
+ * count of turns): `check()` is looked at now and at each event of `watch`
+ * (one, or a list: memoryStorage's `watch`, each write of the stores built
+ * over it; an events() a stand-in reports its calls on), and the wait ends
+ * with check()'s value once it holds. A check that throws has not held yet
+ * (a record not written yet). A wait that never ends fails once
+ * WAIT_BOUND_MS of real time have passed, naming `what` it waited for.
+ */
+export function until(watch, check, what, ms = WAIT_BOUND_MS) {
+    return new Promise((resolve, reject) => {
+        const stops = [];
+        let ended = false;
+        let threw = null;
+        const end = (settle, value) => {
+            if (ended) return;
+            ended = true;
+            clearRealTimeout(bound);
+            for (const stop of stops) stop();
+            settle(value);
+        };
+        const bound = setRealTimeout(() => end(reject, new assert.AssertionError({
+            message: `not within ${ms / 1000} s (real time): ${what}${threw ? ` (its check last threw ${threw})` : ""}`,
+        })), ms);
+        const look = () => {
+            if (ended) return;
+            let held;
+            try { held = check(); } catch (error) { threw = error; return; }
+            if (held) end(resolve, held);
+        };
+        for (const w of [watch].flat()) stops.push(w(look));
+        look();
+    });
+}
+
+/** `promise`'s own outcome: the code's own promise as the event a test
+ *  waits for, with a failure naming `what` once WAIT_BOUND_MS of real time
+ *  have passed without one, so that a hang fails instead of hanging. */
+export function settles(promise, what, ms = WAIT_BOUND_MS) {
+    let bound;
+    const hung = new Promise((resolve, reject) => {
+        bound = setRealTimeout(() => reject(new assert.AssertionError({ message: `not settled within ${ms / 1000} s (real time): ${what}` })), ms);
+    });
+    return Promise.race([Promise.resolve(promise).finally(() => clearRealTimeout(bound)), hung]);
+}
+
+/** Whether `promise` is still pending once every microtask queued so far,
+ *  and every one they queue, has run (one turn of the event loop drains
+ *  them). For a check that the code waits on what never comes (a read
+ *  never answered) where all else it does runs on microtasks: exact, never
+ *  a guess at time. Not a wait for anything that takes time (WebCrypto). */
+export async function stillPending(promise) {
+    let settled = false;
+    promise.then(() => { settled = true; }, () => { settled = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    return !settled;
+}
+
+// ── Nothing thrown where only a log sees it ────────────────────────────────
+
+const unseen = [];
+let keeping = false;
+
+/**
+ * Called once at the top of a test file: a listener that throws, or a read
+ * of a name app.js binds at its top level by code whose sandbox does not
+ * give it that name, fails the test it happened in, saying what and where.
+ *
+ * Until 2026-12-01 neither failed anything. lib/'s emitters catch what a
+ * listener throws and only report it (onListenerError: console.error, or
+ * the `log` of an Endpoint, LxmfClient or PostInterface), and app.js's own
+ * catches only log what they catch. send_queue.test.mjs's sandbox lacked
+ * STAMP_CANCELLED: the propagated copy's "failed" listener threw a
+ * ReferenceError, its work was never done, and the test passed. Here each
+ * such report is kept as well as made; each top-level name of app.js that
+ * is not also one of Node's own globals reads, wherever no sandbox binds
+ * it, as the ReferenceError it was, and is kept too (Buffer and
+ * localStorage are Node's as well: a sandbox without them gets Node's, and
+ * this cannot see it). After each test, anything kept fails it.
+ */
+export function failOnSilentThrows() {
+    if (!keeping) {
+        keeping = true;
+        for (const kind of [Emitter, Endpoint, LxmfClient, PostInterface]) {
+            const report = kind.prototype.onListenerError;
+            kind.prototype.onListenerError = function onListenerError(name, error) {
+                unseen.push(`a listener for "${name}" of ${this.constructor.name} threw ${error?.stack ?? error}`);
+                return report.call(this, name, error);
+            };
+        }
+        for (const name of appTopLevelNames()) {
+            if (name in globalThis) continue;
+            Object.defineProperty(globalThis, name, {
+                configurable: true,
+                get() {
+                    const error = new ReferenceError(`${name} is not defined`);
+                    unseen.push(`${name}, which app.js binds at its top level, was read where its sandbox does not give it: ${error.stack}`);
+                    throw error;
+                },
+                set() {
+                    unseen.push(`${name}, which app.js binds at its top level, was written where its sandbox does not give it: ${new Error("written").stack}`);
+                },
+            });
+        }
+    }
+    const check = () => {
+        if (!unseen.length) return;
+        const found = unseen.splice(0);
+        assert.fail(`${found.length === 1 ? "this was" : `these ${found.length} were`} thrown where only a log could see it:\n\n${found.join("\n\n")}`);
+    };
+    afterEach(check);
+    after(check);
+}
+
+/** What failOnSilentThrows has kept and no test has failed on yet, taken
+ *  (sandbox_guard.test.mjs checks that it keeps what it should). */
+export function takeSilentThrows() {
+    return unseen.splice(0);
 }

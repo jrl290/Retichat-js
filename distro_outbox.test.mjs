@@ -10,7 +10,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DistroOutbox, UnprovedUploads, channelSyncEntryId, sentCopyEntryId, groupSyncEntryId } from "./lib/distro_outbox.js";
-import { memoryStorage } from "./test_app_source.mjs";
+import { memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const D = "d".repeat(32);
 const entry = (id, packed, extra = {}) => ({ id, kind: "channel", distro: D, packed, label: `the join of #${id}`, op: "join", name: id, at: 1, ...extra });

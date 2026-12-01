@@ -18,11 +18,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { app, compile, constValue, install, methodBody } from "./test_app_source.mjs";
+import { app, compile, constValue, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import * as Rfed from "./lib/rfed.js";
 import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf, destinationHash, identityHash, nameHash } from "./lib/hashes.js";
+
+failOnSilentThrows();
 
 /** app.js without its comment lines and its comment blocks that open a
  *  line, so what the comments say of the old protocol is not read as code. */

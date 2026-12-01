@@ -42,7 +42,9 @@ import { toHex } from "./lib/reticulum/bytes.js";
 import { distroAppData } from "./lib/lxmf/index.js";
 import { channelHash } from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, constValue, install, methodBody, memoryStorage, withoutBackup } from "./test_app_source.mjs";
+import { app, constValue, install, methodBody, memoryStorage, withoutBackup, until, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const RFED_LINK_FAILED = constValue("RFED_LINK_FAILED");
 const RFED_HELLO_PULL_PAGES = constValue("RFED_HELLO_PULL_PAGES");
@@ -90,8 +92,6 @@ function gate() {
     return { wait: () => opened, open };
 }
 
-const tick = () => new Promise((r) => setImmediate(r));
-
 /**
  * A page connected to its node, its rfed.link up with the node's hello
  * accepted. It holds the stored `channels` (by name) and, with `distro`, a
@@ -108,6 +108,9 @@ const tick = () => new Promise((r) => setImmediate(r));
  * `wire` is what the page did, in order: each request (a channel by name),
  * and the steps that are not RFed requests: "channels at …" (moved to this
  * node), "outbox: …" (what the distro is owed), "lxmf: …" (LXMF's own /get).
+ * `asked` reports each request as it is made; `distroPulls` each call of
+ * _pullDistroMessages (`count` of them), one that joins the pull already
+ * out among them: what a test waits on (until()).
  */
 async function page({
     distro = true, channels = ["a", "b"], announced = { ageMs: HOUR }, announceName = null,
@@ -115,6 +118,7 @@ async function page({
 } = {}) {
     const wire = [];
     const requests = [];
+    const asked = events();
     const handled = [];
     const posts = [];
     const closes = [];
@@ -184,6 +188,7 @@ async function page({
             const value = Rfed.decode(packed);
             requests.push({ path, value });
             wire.push(label(path, value));
+            asked.notify();
             if (onRequest) await onRequest(path, value, self);
             const given = answer(path, value);
             if (given instanceof Error) throw given;
@@ -249,6 +254,9 @@ async function page({
             appData: announced.appData ?? self._distroAppData().toString("hex"), ...(announced.over ?? {}),
         });
     }
+    const distroPulls = { ...events(), count: 0 };
+    const pullDistro = self._pullDistroMessages;
+    self._pullDistroMessages = () => { const pulling = pullDistro(); distroPulls.count++; distroPulls.notify(); return pulling; };
     /** The hello `answer` accepted on the link (`comingUp`: of a new link): the run, to await. */
     const accept = (answer, comingUp = true) => {
         self._takeHello(link, answer, comingUp);
@@ -259,7 +267,7 @@ async function page({
     /** The run's own failure, which _takeHello says: none expected. */
     const runFailures = () => logged.error.filter((l) => l.startsWith("[retichat] The run after RFed's hello failed"));
     return {
-        self, link, wire, requests, handled, posts, closes, logged, storage, store, pages, me, distroIdentity, D, OwnNames,
+        self, link, wire, requests, asked, distroPulls, handled, posts, closes, logged, storage, store, pages, me, distroIdentity, D, OwnNames,
         ChannelStore, console, accept, message, runFailures,
     };
 }
@@ -511,7 +519,7 @@ test("a Distro pull already in flight is joined, not doubled: one /distro/pull, 
     p.pages.distro.push([true, [p.message("leave:b")], false]);
     const earlier = p.self._pullDistroMessages();     // an adopt's pull, say
     const run = p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }), false);
-    await tick();
+    await until(p.distroPulls.watch, () => p.distroPulls.count === 2, "the run asks for the Distros' queue, whose pull is out");
     assert.deepEqual(p.wire, ["/distro/pull", AT_NODE], "the run's pull is the one out: nothing more while it is");
     held.open();
     await Promise.all([earlier, run]);
@@ -587,11 +595,12 @@ test("one run at a time: a hello accepted while one runs waits for it, the newes
     const second = hello({ channels: all, waiting: [["b", 1]] });
     const third = hello({ channels: all, waiting: [["c", 1]] });
     const run = p.accept(first, true);
-    await tick();
+    await until(p.asked.watch, () => p.wire.includes("/channel/pull #a"), "the first run's pull of #a, held at the node");
     assert.deepEqual(p.wire, [AT_NODE, "outbox: hello", "/channel/pull #a"]);
+    // Each is parked within _takeHello, while the first runs: nothing of
+    // theirs is left to run.
     p.accept(second, true);     // a new link's hello, say
     p.accept(third, false);     // then the hello said again on it
-    await tick();
     assert.deepEqual(p.wire, [AT_NODE, "outbox: hello", "/channel/pull #a"], "nothing runs beside the first");
     assert.equal(p.self._rfedHello.answer, third, "the newest hello is recorded at once");
     held.open();
@@ -700,7 +709,7 @@ test("/forget (the user chose another node): a hello on the link, what it lists 
     p.pages.distro.push([true, [p.message("one")], false]);
     p.pages.channels.a = [[true, [Buffer.from("waited")], false]];
     const run = p.accept(hello({ distros: [[p.D, true]], waiting: [[p.D, 1]] }));
-    await tick();
+    await until(p.asked.watch, () => p.wire.includes("/distro/pull"), "the run's Distro pull, held at the node");
     // The hello said again on the link that is up (the shipped one runs in
     // rfed_link_recovery.test.mjs): its answer is taken, and lists what waits.
     p.self._rfedHelloAgain = async (link, trigger) => {
@@ -710,7 +719,9 @@ test("/forget (the user chose another node): a hello on the link, what it lists 
         return answer;
     };
     const forgotten = p.self._forgetAtNode("the user chose another RFed node");
-    await tick();
+    // What the hello lists as waiting is pulled first: the Distros' queue,
+    // whose pull is out (held), and which the forget joins.
+    await until(p.distroPulls.watch, () => p.distroPulls.count === 2, "the forget's pull of what waits joins the one out");
     assert.ok(p.logged.log.includes("[retichat] RFed hello accepted while this device tells the node to forget it (the user chose another RFed node): nothing follows it"));
     assert.ok(!p.requests.some((r) => r.path === "/forget"), "not before what waits is pulled");
     held.open();

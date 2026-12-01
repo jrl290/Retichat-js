@@ -14,6 +14,9 @@ import { destinationHashFor } from "./lib/reticulum/names.js";
 import { buildAnnounce } from "./lib/reticulum/announce.js";
 import { decodePacket } from "./lib/reticulum/packet.js";
 import * as Rfed from "./lib/rfed.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const a = (byte) => Buffer.alloc(16, byte);
 const hex = (b) => Buffer.from(b).toString("hex");

@@ -22,6 +22,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const BOOT_TESTS = process.env.RETICHAT_BOOT_TESTS === "1";
 const chromiumTest = BOOT_TESTS ? test

@@ -22,6 +22,14 @@
  * only with `advance(seconds)`, so a wait in the library (a link's
  * establishment, a request's timeout, a keepalive) is reached only when a
  * test moves the clock past it.
+ *
+ * `settle()` and `advance()` wait for the endpoints' work, and for the
+ * application's own that `track(promise)` names (a post packed or opened
+ * on WebCrypto, outside the endpoints): the medium counts it as a
+ * client's. Untracked, such work could still be running when the clock
+ * moved on: with WebCrypto slowed, as on a loaded machine, a request's
+ * wait ran out in virtual time before the answer it waited for was made
+ * (channel_send_status.test.mjs, 2026-12-01).
  */
 import assert from "node:assert/strict";
 
@@ -29,6 +37,7 @@ import { Identity, VirtualClock } from "./lib/reticulum/index.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { decodePacket, packetHash } from "./lib/reticulum/packet.js";
 import { Medium, T0 } from "./lxmf-tests/helpers.js";
+import { WAIT_BOUND_MS } from "./test_app_source.mjs";
 
 export { T0 };
 
@@ -36,6 +45,17 @@ export async function rfedPair({ clock = new VirtualClock(T0), drop = null, dela
     const medium = new Medium(clock, latency);
     const client = medium.add("client");
     const node = medium.add("node");
+    // The application's work the medium's settle() waits for, as it waits
+    // for an LXMF client's (`_work`, `idle()`).
+    const app = { _work: new Set(), async idle() { while (this._work.size) await Promise.allSettled([...this._work]); } };
+    medium.clients.push(app);
+    const track = (work) => {
+        if (!work || typeof work.then !== "function") return work;
+        app._work.add(work);
+        const done = () => app._work.delete(work);
+        work.then(done, done);
+        return work;
+    };
     if (drop || delay) {
         medium.drop = (side, raw) => {
             if (drop && drop(raw, side.name)) return true;
@@ -78,6 +98,10 @@ export async function rfedPair({ clock = new VirtualClock(T0), drop = null, dela
         wire: { client: client.sent, node: node.sent },
         settle: () => medium.settle(),
         advance: (seconds) => medium.advance(seconds),
+        /** `promise`, the application's work, counted by settle() and advance() until it settles. */
+        track,
+        /** `f` (an asynchronous function of lib/ the application calls), each call's promise tracked. */
+        tracked: (f) => (...args) => track(f(...args)),
         /** `from`'s interface reports `raws` (packets it sent) lost, as
          *  PostInterface does when an exchange fails (§5.7). */
         lose: async (from, raws, { abandoned = false, unsent = false } = {}) => {
@@ -98,15 +122,17 @@ export function packets(raws) {
 /**
  * Settle `pair` (and the promises around it) until `probe()` holds: a
  * failure bound only, never a wait for time to pass (the clock does not
- * move here).
+ * move here). The bound is real time (test_app_source.mjs WAIT_BOUND_MS),
+ * not a count of settles: on a loaded machine the work a probe waits for
+ * can outlast any such count.
  */
-export async function until(pair, probe, what) {
-    for (let i = 0; i < 200; i++) {
+export async function until(pair, probe, what, ms = WAIT_BOUND_MS) {
+    for (const started = Date.now(); ;) {
         if (probe()) return;
+        if (Date.now() - started > ms) assert.fail(`never happened within ${ms / 1000} s (real time): ${what}`);
         await pair.settle();
         await new Promise((resolve) => setImmediate(resolve));
     }
-    assert.fail(`never happened: ${what}`);
 }
 
 /**

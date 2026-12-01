@@ -44,6 +44,9 @@ import { fileURLToPath } from "node:url";
 import { Identity } from "./lib/reticulum/index.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];

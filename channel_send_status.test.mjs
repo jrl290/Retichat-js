@@ -68,8 +68,10 @@ import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { ChannelPublishes, CHANNEL_PUBLISH_PATH } from "./lib/channel_publish.js";
 import { DistroUploads } from "./lib/distro_upload.js";
-import { app, build, constValue, fn, install, methodBody, memoryStorage, compile, withoutBackup } from "./test_app_source.mjs";
+import { app, build, constValue, fn, install, methodBody, memoryStorage, compile, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
 import { packets, rfedPair, within } from "./test_link_pair.mjs";
+
+failOnSilentThrows();
 
 const CHANNEL = "public.indicator";
 const quiet = { log() {}, warn() {}, error() {} };
@@ -180,7 +182,9 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
         LinkState, rttMs, RFED_LINK_MAX_REQUEST_SIZE, RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"),
         RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"), RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"),
         RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"), RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
-        ChannelMsgStore, ChannelStore, channelLxmPack, channelLxmUnpack, CHANNEL_PUBLISH_PATH,
+        // A post packed or opened (WebCrypto) is the app's own work, which
+        // the pair's clock waits for before it moves (test_link_pair.mjs).
+        ChannelMsgStore, ChannelStore, channelLxmPack: pair.tracked(channelLxmPack), channelLxmUnpack: pair.tracked(channelLxmUnpack), CHANNEL_PUBLISH_PATH,
         ChannelPostNamesStore: new ChannelPostNames(names), ChannelSenderNamesStore: new ChannelSenderNames(names),
         OwnNames: { channel: null }, RFED_HELLO_RENEW_MS,
         DistroManager: { has: false }, Harness: { event() {} }, ContactStore: { keep: () => null },

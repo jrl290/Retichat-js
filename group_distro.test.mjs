@@ -10,7 +10,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 import { HeldGroupArrivals, FilteredInvites, DistroLeftGroups, KnownSiblings } from "./lib/group_distro.js";
-import { memoryStorage } from "./test_app_source.mjs";
+import { memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const store = (s = memoryStorage()) => ({ get: s.sGet, set: s.sSet });
 const D = "d".repeat(32);

@@ -41,8 +41,10 @@ import { msgpack } from "./lib/reticulum/index.js";
 import { toHex } from "./lib/reticulum/bytes.js";
 import { SendTransfers } from "./lib/send_progress.js";
 import { Medium, addClient, addNode, introduce } from "./lxmf-tests/helpers.js";
-import { appImports, constValue, installMethods } from "./test_app_source.mjs";
+import { appImports, constValue, installMethods, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, settle, quiet } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 const IMPORTS = await appImports();
 const STAMP_CANCELLED = constValue("STAMP_CANCELLED");

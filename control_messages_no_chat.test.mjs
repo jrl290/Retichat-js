@@ -36,13 +36,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
-import { install, methodBody } from "./test_app_source.mjs";
+import { install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, network, settle, lxmfHash, lxm, quiet, Identity } from "./test_group_net.mjs";
 import { Field } from "./lib/lxmf/index.js";
 import * as LXMF from "./lib/message_fields.js";
 import { DISTRO_CHANNEL_TYPE } from "./lib/channel_sync.js";
 import { DISTRO_GROUP_TYPE } from "./lib/group_sync.js";
 import { applyReaction } from "./lib/reactions.js";
+
+failOnSilentThrows();
 
 /** The direct-message rows the chat list shows, as _buildSidebarContent picks them. */
 const chatRows = (c) => c.ContactStore.chats((hash) => c.MsgStore.get(hash).length > 0).map((r) => r.destHash);

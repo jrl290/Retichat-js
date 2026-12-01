@@ -29,6 +29,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const read = (f) => readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
 const htaccess = read(".htaccess");

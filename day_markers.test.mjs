@@ -28,7 +28,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { DAY_KEYS_MAX, dayKey, dayLabel, dayMarkers, dayStamp, deviceDayContext } from "./lib/day_markers.js";
-import { app, compile, fn, install, methodBody } from "./test_app_source.mjs";
+import { app, compile, fn, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 

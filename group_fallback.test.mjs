@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GroupDeliveryEvidence, GroupFallbackRegistry } from "./lib/group_fallback.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 function harness() {
     const timers = new Map();

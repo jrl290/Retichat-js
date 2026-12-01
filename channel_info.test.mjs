@@ -19,6 +19,9 @@ import test from "node:test";
 import {
     channelShareText, channelShareHint, isPrivateChannelName,
 } from "./lib/channel_name.js";
+import { until, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const PRIVATE_HINT = "Share the full name to invite someone. Anyone with it can read and post.";
 const PUBLIC_HINT = "Anyone who knows the name can join.";
@@ -64,8 +67,6 @@ class FakeEl {
     fire(t) { for (const f of this.listeners[t] || []) f({ target: this, preventDefault() {} }); }
 }
 
-const flush = () => new Promise((r) => setImmediate(r));
-
 async function renderInfo({ channelName, share = false, clipboardFails = false }) {
     const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
     const brace = (from) => {
@@ -84,6 +85,9 @@ async function renderInfo({ channelName, share = false, clipboardFails = false }
     const [fo, fc] = brace(fStart + sig.length);
 
     const copied = [], shared = [], alerts = [], timers = [];
+    // What the modal does once the clipboard has answered: an alert, or the
+    // confirmation's timer. until() waits on it.
+    const ui = events();
     const document = {
         createElement: (t) => new FakeEl(t),
         createTextNode: (t) => { const e = new FakeEl("#text"); e._text = t; return e; },
@@ -101,8 +105,8 @@ async function renderInfo({ channelName, share = false, clipboardFails = false }
     const env = {
         document, navigator, ChannelStore,
         RnsClient: { leaveChannel: async () => {} },
-        alert: (m) => alerts.push(m), confirm: () => false,
-        setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; },
+        alert: (m) => { alerts.push(m); ui.notify(); }, confirm: () => false,
+        setTimeout: (f, ms) => { timers.push({ f, ms }); ui.notify(); return timers.length; },
         ...lib,
     };
     const names = Object.keys(env);
@@ -113,7 +117,7 @@ async function renderInfo({ channelName, share = false, clipboardFails = false }
     const self = { root, state: { channelInfoName: channelName, showChannelInfo: true }, render() {} };
     render.call(self, ...names.map((n) => env[n]), h);
     const btn = (re) => [...root.walk()].find((e) => e.tagName === "BUTTON" && re.test(e.textContent)) ?? null;
-    return { root, btn, copied, shared, alerts, timers };
+    return { root, btn, copied, shared, alerts, timers, ui };
 }
 
 test("info shows the full private name whole, without '#', and the hash as secondary", async () => {
@@ -137,7 +141,7 @@ test("Copy name puts exactly the full name on the clipboard and confirms briefly
     const copy = r.btn(/Copy name/);
     assert.ok(copy, "no Copy name button");
     copy.fire("click");
-    await flush();
+    await until(r.ui.watch, () => r.timers.length > 0, "the copy confirmed, its confirmation's end armed");
     assert.deepEqual(r.copied, ["abd77af5c72e6b5b.general"]);
     assert.match(copy.textContent, /Copied/);
     assert.ok(copy.classList.contains("copied"));
@@ -151,7 +155,7 @@ test("Copy name puts exactly the full name on the clipboard and confirms briefly
 test("a failed copy says so instead of pretending", async () => {
     const r = await renderInfo({ channelName: "public.general", clipboardFails: true });
     r.btn(/Copy name/).fire("click");
-    await flush();
+    await until(r.ui.watch, () => r.alerts.length > 0, "the failed copy said");
     assert.equal(r.alerts.length, 1);
     assert.doesNotMatch(r.btn(/Copy name/)?.textContent ?? "", /Copied/);
 });
@@ -160,8 +164,7 @@ test("Share uses navigator.share with the full name when available, and is absen
     const withShare = await renderInfo({ channelName: "abd77af5c72e6b5b.general", share: true });
     const share = withShare.btn(/Share/);
     assert.ok(share, "no Share button with navigator.share");
-    share.fire("click");
-    await flush();
+    share.fire("click"); // navigator.share is called within the click
     assert.deepEqual(withShare.shared, [{ text: "abd77af5c72e6b5b.general" }]);
 
     const without = await renderInfo({ channelName: "abd77af5c72e6b5b.general" });

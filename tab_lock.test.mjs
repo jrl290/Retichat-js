@@ -21,19 +21,52 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { TabLock } from "./lib/tab_lock.js";
+import { WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** Wait (a few macrotasks at most) for `probe` to return something truthy. A failure mechanism only. */
+/** Wait for `probe` to return something truthy, looked at between turns. Its bound is real time
+ *  (WAIT_BOUND_MS), a failure mechanism only. */
 async function eventually(probe, what) {
-    for (let i = 0; i < 100; i++) {
+    for (const started = Date.now(); ;) {
         const value = probe();
         if (value) return value;
+        if (Date.now() - started > WAIT_BOUND_MS) throw new Error(`never happened within ${WAIT_BOUND_MS / 1000} s (real time): ${what}`);
         await tick();
     }
-    throw new Error(`never happened: ${what}`);
+}
+
+/**
+ * What one fake browser has on its way: a message to another channel, a
+ * grant to a tab (grantLater), each a turn of the event loop after it was
+ * made (setTimeout 0, which fires in the order it was set). `settled()`
+ * resolves once nothing is on its way and a turn has passed in which
+ * nothing new was sent: by then every delivery, and all a tab did on it,
+ * has run. A real-time bound is a failure bound only.
+ */
+function deliveries() {
+    const meter = {
+        sent: 0,
+        onTheirWay: 0,
+        send(deliver) {
+            meter.sent++;
+            meter.onTheirWay++;
+            setTimeout(() => { meter.onTheirWay--; deliver(); }, 0);
+        },
+        async settled(what = "the fake browser's deliveries") {
+            for (const started = Date.now(); ;) {
+                const before = meter.sent;
+                await tick();
+                if (meter.onTheirWay === 0 && meter.sent === before) return;
+                if (Date.now() - started > WAIT_BOUND_MS) assert.fail(`not within ${WAIT_BOUND_MS / 1000} s (real time): ${what}`);
+            }
+        },
+    };
+    return meter;
 }
 
 /**
@@ -43,17 +76,18 @@ async function eventually(probe, what) {
  * posted earlier can arrive first.
  */
 class FakeLocks {
-    constructor({ grantLater = false } = {}) {
+    constructor({ grantLater = false, meter = deliveries() } = {}) {
         this.holder = new Map(); // name → the grant holding it
         this.queues = new Map();
         this.grantLater = grantLater;
+        this.meter = meter;
     }
     request(name, options, callback) {
         return new Promise((resolve, reject) => {
             const grant = { reject };
             const run = () => {
                 this.holder.set(name, grant);
-                const deliver = this.grantLater ? (fn) => setTimeout(fn, 0) : queueMicrotask;
+                const deliver = this.grantLater ? (fn) => this.meter.send(fn) : queueMicrotask;
                 deliver(() => {
                     Promise.resolve()
                         .then(() => callback({ name, mode: "exclusive" }))
@@ -94,23 +128,25 @@ const throwingLocks = {
 };
 
 /** BroadcastChannel for one origin: a message reaches every other channel of the same name, later. */
-function channelsOf() {
+function channelsOf(meter = deliveries()) {
     const open = new Set();
     return class FakeChannel {
         constructor(name) { this.name = name; this.onmessage = null; open.add(this); }
         postMessage(data) {
             for (const other of open) {
                 if (other === this || other.name !== this.name) continue;
-                setTimeout(() => other.onmessage?.({ data: structuredClone(data) }), 0);
+                const copy = structuredClone(data);
+                meter.send(() => other.onmessage?.({ data: copy }));
             }
         }
         close() { open.delete(this); }
     };
 }
 
-/** One browser profile: tabs share its locks and channels. */
-function browser(options) {
-    return { locks: new FakeLocks(options), BroadcastChannel: channelsOf() };
+/** One browser profile: tabs share its locks and channels; `settled()` waits for what it has on its way. */
+function browser(options = {}) {
+    const meter = deliveries();
+    return { locks: new FakeLocks({ ...options, meter }), BroadcastChannel: channelsOf(meter), settled: meter.settled };
 }
 
 const NAME = "retichat:tab:" + "ab".repeat(16);
@@ -159,7 +195,7 @@ test("\"Use here\" stops the active tab before the new tab holds the lock, once"
 
     // Pressed again: it already holds the lock; nobody else is stopped.
     assert.equal(await newTab.takeOver(), true);
-    await tick(); await tick();
+    await b.settled();
     assert.equal(order.length, 3);
     assert.equal(await active.tryAcquire(), false, "the old tab is now the blocked one");
 });
@@ -170,7 +206,7 @@ test("a tab waiting on \"Use here\" gets the lock when the active tab closes ins
     const newTab = new TabLock(NAME, b);
     assert.equal(await active.tryAcquire(), true);
     const granted = newTab.takeOver();
-    await tick();
+    await b.settled();
     assert.equal(newTab.held, false);
     active.release(); // the tab closed: the browser releases its lock
     assert.equal(await granted, true);
@@ -226,7 +262,7 @@ test("two tabs pressing \"Use here\" at once: the one left waiting asks again, a
     const firstGranted = first.takeOver();
     const secondGranted = second.takeOver();
     assert.equal(await firstGranted, true);
-    await tick(); await tick();
+    await b.settled();
     // The second request reached the first tab before its grant did.
     assert.deepEqual(stopped, ["active"]);
     assert.equal(second.held, false);
@@ -254,7 +290,7 @@ test("a lock the browser takes from the active tab stops it, as a takeover does"
     const next = new TabLock(NAME, { ...b, onTakenOver: () => stopped.push("next") });
     assert.equal(await next.tryAcquire(), true);
     next.release();
-    await tick(); await tick();
+    await b.settled();
     assert.deepEqual(stopped, ["active"]);
 });
 
@@ -408,7 +444,7 @@ test("the \"Taking over…\" pop-up keeps \"Use here\": pressed, it asks the act
     const startedB = b2.start();
     const startedC = c2.start();
     await startedB;
-    await tick(); await tick();
+    await b.settled();
     assert.deepEqual(log.slice(3), ["A disconnect", "B connect"], "C's request reached B before B held the lock");
     assert.deepEqual(c2.shown, ["taking-over"], "C is left waiting");
 

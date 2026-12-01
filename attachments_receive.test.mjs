@@ -37,8 +37,11 @@ import { AttachmentStore, memoryBackend } from "./lib/attachment_store.js";
 import { Medium, addClient, addNode } from "./lxmf-tests/helpers.js";
 import {
     appImports, build, constValue, install, installGroupSelf, installMethods, memoryStorage, messageHandler, RECORD_METHODS, recordEnv,
+    until, failOnSilentThrows,
 } from "./test_app_source.mjs";
 import { recordOf, lxmfHash, appFunction, GROUP_FIELDS, Identity } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 /** Every name app.js imports, as the page binds it: the methods below are compiled over it. */
 const IMPORTS = await appImports();
@@ -182,8 +185,13 @@ async function within(r, done, seconds, what) {
 /** The record of the message whose LXMF hash `h`, in the conversation with `peer`. */
 const byHash = (r, peer, h) => r.MsgStore.get(peer).find((m) => m.lxmfHash === h);
 
+/** What the store holds for message `msgId` (the staging hook,
+ *  attachmentsFor), once each of its attachments' writes has landed: the
+ *  record says so then ("saving" no more), written on the store's own
+ *  promise of the write. */
 async function storedBytes(r, msgId) {
-    for (let i = 0; i < 3; i++) await new Promise((done) => setImmediate(done));
+    await until(r.storage.watch, () => (r.self._findRecord(msgId)?.record?.attachments ?? []).every((a) => a.stored !== "saving"),
+        `the attachments of ${msgId} written to the attachment store`);
     return r.self.attachmentsFor(msgId);
 }
 

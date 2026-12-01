@@ -28,8 +28,10 @@ import { Identity } from "./lib/reticulum/index.js";
 import { equal, fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { PostInterface } from "./lib/post/post_interface.js";
-import { build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
-import { captureLog, eventually, fakeTimers, signingInterface, stage1Node, tick } from "./test_stage1_node.mjs";
+import { build, compile, constValue, fn, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+import { captureLog, eventually, fakeTimers, signingInterface, stage1Node } from "./test_stage1_node.mjs";
+
+failOnSilentThrows();
 
 class El {
     constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.style = {}; this.className = ""; this.title = ""; }
@@ -187,9 +189,9 @@ test("a stop's reason shows under the status dot, survives a re-render, and is n
     }
 
     // A down or an up heard later moves nothing (as once blocked).
+    // The connection's listeners (_followExchange) decide within each emit.
     iface.emit("down", "Failed to fetch");
     iface.emit("up");
-    await tick(); await tick();
     assert.equal(RnsClient._status, "stopped");
     assert.equal(page.line.textContent, REASON);
     assert.deepEqual(statuses, ["online", "offline", "stopped"],
@@ -197,7 +199,6 @@ test("a stop's reason shows under the status dot, survives a re-render, and is n
 
     // And so does a second stop: the first reason stays.
     iface.emit("stopped", "Something else.");
-    await tick(); await tick();
     assert.equal(RnsClient.exchangeStopped, REASON);
     assert.equal(harness.filter((e) => e.kind === "exchange-stopped").length, 1);
 });
@@ -206,8 +207,7 @@ test("a stop heard from an interface that is no longer this connection's changes
     const iface = new Emitter();
     const { RnsClient, statuses } = connection(iface);
     RnsClient._iface = null; // disconnect() replaced it
-    iface.emit("stopped", PostInterface.STOP_SUPERSEDED);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    iface.emit("stopped", PostInterface.STOP_SUPERSEDED); // its listener decides within the emit
     assert.equal(RnsClient.exchangeStopped, null);
     assert.deepEqual(statuses, []);
 

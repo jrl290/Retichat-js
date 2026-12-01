@@ -36,7 +36,9 @@ import { addressHexOf, destinationHash, identityHash, nameHash } from "./lib/has
 import { distroAppData } from "./lib/lxmf/index.js";
 import * as Rfed from "./lib/rfed.js";
 import { BackupState, NodesHeard, OneRunAtATime, KEY, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
-import { compile, constValue, fn, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { compile, constValue, fn, install, memoryStorage, methodBody, WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const hex = (b) => Buffer.from(b).toString("hex");
 /** A value as the link hands it over: packed by the node, decoded by lib/reticulum's msgpack. */
@@ -59,16 +61,29 @@ function counted(identity) {
     return identity;
 }
 
-/** Let the links' events, the nodes' answers and the promise chains run. */
-async function settle(rounds = 60) {
-    for (let i = 0, spins = 0; i < rounds; i++) {
+/**
+ * The stand-in links' own steps on their way (a link coming up, a node's
+ * answer, a close), each a turn of the event loop after it was set
+ * (setImmediate, which runs in the order it was set): `step(fn)` sets one.
+ * A request held at a node's gate is not on its way until the gate opens.
+ */
+const steps = { set: 0, onTheirWay: 0 };
+function step(fn) {
+    steps.set++;
+    steps.onTheirWay++;
+    setImmediate(() => { steps.onTheirWay--; fn(); });
+}
+
+/** Let the links' events, the nodes' answers and the promise chains run: until
+ *  no step and no signature is on its way, and a turn has passed in which no
+ *  new step was set (every promise chain a step or a signature started has run
+ *  by then). A real-time bound (WAIT_BOUND_MS) is a failure bound only. */
+async function settle() {
+    for (const started = Date.now(); ;) {
+        const before = steps.set;
         await new Promise((r) => setImmediate(r));
-        if (signing === 0) continue;
-        while (signing > 0) {
-            assert.ok(++spins < 100_000, "a signature never completed");
-            await new Promise((r) => setImmediate(r));
-        }
-        i = 0;
+        if (steps.onTheirWay === 0 && signing === 0 && steps.set === before) return;
+        assert.ok(Date.now() - started < WAIT_BOUND_MS, `the links' steps and the signatures did not settle within ${WAIT_BOUND_MS / 1000} s (real time)`);
     }
 }
 
@@ -273,7 +288,7 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
             this.established.catch(() => {});
             links.push(this);
             wire.push(`${node.name} link`);
-            setImmediate(() => {
+            step(() => {
                 if (this.state !== LinkState.PENDING) return;
                 // The exchange that carried the link request failed: the
                 // interface reports the request lost, and lib/reticulum
@@ -306,7 +321,7 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
             this._pending.add(pending);
             (async () => {
                 await (node.gate[path]?.wait() ?? null);
-                await new Promise((r) => setImmediate(r));
+                await new Promise((r) => step(r));
                 if (this.state !== LinkState.ACTIVE || !node.up) return;
                 const given = answer(node, path, value);
                 this._pending.delete(pending);
@@ -320,7 +335,7 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
             if (this.state === LinkState.CLOSED || this._closing) return Promise.resolve();
             this._closing = true;
             wire.push(`${this.node.name} closed`);
-            return new Promise((resolve) => setImmediate(() => {
+            return new Promise((resolve) => step(() => {
                 this._teardown("closed", "closed by this end", true);
                 resolve();
             }));

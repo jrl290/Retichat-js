@@ -18,6 +18,9 @@ import {
     initialChannelValue, regenerateRoot, pasteChannelName, typeChannelName,
     validateChannelName, visibilityHint,
 } from "./lib/channel_name.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const fixedRoot = () => "0123456789abcdef";
 
@@ -342,8 +345,7 @@ test("form: opens Public with public. and Join disabled until a name is typed", 
     f.type("public.General Chat");
     assert.equal(f.inp.value, "public.generalchat");
     assert.equal(f.join.disabled, false);
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, ["public.generalchat"]);
 });
 
@@ -368,8 +370,7 @@ test("form: pasting a shared private name joins that channel", async () => {
     f.paste("4cdc4115.nametest-096499");
     assert.equal(f.inp.value, "4cdc4115.nametest-096499");
     assert.equal(f.join.disabled, false);
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, ["4cdc4115.nametest-096499"]);
 });
 
@@ -381,8 +382,7 @@ test("form: Private refuses the root public and an empty root", async () => {
     f.join.fire("click");
     f.type(".general");
     assert.equal(f.join.disabled, true);
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, []);
 });
 
@@ -391,8 +391,7 @@ test("form F2: typing a shared private name after the default root joins it", as
     for (const ch of "4cdc4115.nametest-096499") f.typeChar(ch);
     assert.equal(f.inp.value, "4cdc4115.nametest-096499");
     assert.equal(f.join.disabled, false);
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, ["4cdc4115.nametest-096499"]);
 });
 
@@ -400,8 +399,7 @@ test("form F1: a full name pasted over the selected root joins that channel", as
     const f = await renderForm({ vis: "private" });
     f.paste("4cdc4115.nametest-096499", 0, 16);
     assert.equal(f.inp.value, "4cdc4115.nametest-096499");
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, ["4cdc4115.nametest-096499"]);
 });
 
@@ -410,8 +408,7 @@ test("form F4: Public refuses a root other than public, and says why", async () 
     f.type("team.foo");
     assert.equal(f.join.disabled, true);
     assert.match(f.top.textContent, /Public channels use the root "public"/);
-    f.join.fire("click");
-    await new Promise((r) => setImmediate(r));
+    f.join.fire("click"); // RnsClient.joinChannel is asked within the click, or not at all
     assert.deepEqual(f.joined, []);
 });
 

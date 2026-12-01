@@ -56,8 +56,10 @@ import { formatSize } from "./lib/attachment_limits.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import * as Rfed from "./lib/rfed.js";
-import { build, compile, constValue, install, memoryStorage, methodBody } from "./test_app_source.mjs";
-import { captureLog, eventually, fakeTimers, rawPacket, record, signingInterface, stage1Node, tick, upSigned } from "./test_stage1_node.mjs";
+import { build, compile, constValue, install, memoryStorage, methodBody, settles, WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
+import { captureLog, eventually, fakeTimers, microtasksRun, rawPacket, record, signingInterface, stage1Node, upSigned } from "./test_stage1_node.mjs";
+
+failOnSilentThrows();
 
 const quietConsole = { log() {}, warn() {}, error() {} };
 
@@ -159,7 +161,7 @@ test("disconnect() aborts a registration in flight, and one answered anyway is n
     iface.disconnect();
     assert.equal(registering.signal.aborted, true, "the registration is aborted");
     await node.serve(registering);   // its answer was on its way
-    await tick(); await tick();
+    await settles(iface.lastSend, "the disconnected interface's end, its aborted registration's answer handled");
     assert.equal(iface.isRegistered, false, "not kept");
     assert.deepEqual(events.kinds(), [], "nothing registered, nothing up");
     assert.equal(node.count("exchange"), 0);
@@ -200,9 +202,8 @@ test("block(): an exchange the page's policy blocks is never asked again; what i
     const b = await rawPacket(0xf6);
     assert.throws(() => iface.send(b.raw, b.hash), (e) => e.code === "no-interface" && e.message === REASON);
     const asked = node.requests.length;
-    iface.check("online");
+    iface.check("online"); // a stopped interface's check() decides within itself
     iface.check("visible");
-    await tick(); await tick();
     assert.equal(node.requests.length, asked, "never asked again, a check included");
     assert.equal(clock.live().length, 0, "nothing armed");
 });
@@ -229,7 +230,8 @@ test("block() during the registration, whether the browser's refusal lands first
         } else {
             iface.block(REASON);
             assert.equal(registering.signal.aborted, true, "the request in flight is ended");
-            await tick(); await tick();
+            // Its abort fails the registration in flight: the interface's run hears of it, on microtasks alone.
+            await microtasksRun();
         }
         const label = refusedFirst ? "refused, then blocked" : "blocked first";
         assert.equal(clock.live().length, 0, `${label}: no attempt armed`);
@@ -237,9 +239,8 @@ test("block() during the registration, whether the browser's refusal lands first
         assert.equal(iface.isDown, true, `${label}: down`);
         const a = await rawPacket(0xa1);
         assert.throws(() => iface.send(a.raw, a.hash), (e) => e.code === "no-interface" && e.message === REASON, `${label}: refused at once, saying why`);
-        iface.check("online");
+        iface.check("online"); // a blocked interface's check() decides within itself
         iface.check("visible");
-        await tick(); await tick();
         assert.deepEqual([node.count("challenge"), node.count("register"), node.count("exchange")], [1, 1, 0],
             `${label}: nothing is asked of it again, a check included`);
     }
@@ -273,8 +274,8 @@ test("reconnect() registers again only after the old interface's last send; a ta
         disconnect() { calls.push("disconnect"); return lastSends; },
         async connect() { calls.push("connect"); },
     };
+    // reconnect() waits, within its first step, for what disconnect() gives.
     const reconnecting = compile('async reconnect(why = "reconnect()")', {})(self)("reconnect() for the saved settings");
-    await tick();
     assert.deepEqual(calls, ["disconnect"], "no registration while the old session still sends");
     assert.equal(self._stopWhy, "reconnect() for the saved settings");
     finish([]);
@@ -335,6 +336,7 @@ async function makeDmClient(iface) {
         DistroManager: { has: false }, IdMgr: { id: me }, applyDisplayName, Field, setAttachmentFields, packMessage, withStamp, fromHex, toHex,
         newNotificationTicket, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure, Attachments: { peek: () => null, get: async () => null },
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const propagated = [];
     const self = {
@@ -349,10 +351,14 @@ async function makeDmClient(iface) {
         _propagationLimits: () => null,
     };
     install(self, env, DM_METHODS);
+    // Each copy the fallback starts, kept, so a test waits for its end.
+    const copies = [];
+    const propagate = self._propagateMessage;
+    self._propagateMessage = (...args) => { const copy = propagate(...args); copies.push(copy); return copy; };
     // A propagated copy would go to lib/lxmf: none may, here.
     const send = lxmf.send.bind(lxmf);
     lxmf.send = (message, options) => { if (options?.method === "propagated") propagated.push(message); return send(message, options); };
-    return { self, endpoint, lxmf, MsgStore, events, appTimers, cleared, propagated };
+    return { self, endpoint, lxmf, MsgStore, events, appTimers, cleared, propagated, copies };
 }
 
 test("a DM whose packet is lost with a failed exchange fails at once and is never sent again", async (t) => {
@@ -385,7 +391,7 @@ test("a DM whose packet is lost with a failed exchange fails at once and is neve
 
     // The propagation fallback comes due: a failed DM is dead (D3).
     fallback.fn();
-    await tick(); await tick();
+    await settles(Promise.all(c.copies), "the copy the fallback starts");
     assert.deepEqual(c.propagated, [], "no propagated copy of a message the user saw fail");
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "failed");
 
@@ -413,7 +419,7 @@ test("a DM sent while the exchange is down fails at once and sends nothing", asy
     assert.equal(msg.status, "failed", "shown failed at once");
     assert.deepEqual(c.MsgStore.get(alice.destHash).map((m) => m.status), ["failed"]);
     assert.equal(c.appTimers.length, 0, "no fallback, no ceiling: nothing will send it");
-    await tick(); await tick();
+    // Failed within sendMessage(): nothing of it was dispatched.
     assert.equal(node.requests.length, requests, "nothing left the browser");
 });
 
@@ -583,8 +589,7 @@ test("the app follows the exchange: the dot on up and down, lost packets to the 
     self._iface = null;
     clock.fire(await clock.next("the poll"));
     (await node.pending("exchange")).fail();
-    await eventually(() => iface.isDown, "down");
-    await tick(); await tick();
+    await eventually(() => iface.isDown, "down"); // it goes down and says so in one step; the page's listeners decide within that
     assert.deepEqual(statuses, ["online", "offline", "online"], "a stopped interface does not move the dot");
     assert.deepEqual(resumes, ["exchange back"], "nor re-drive anything");
     assert.deepEqual(distroReturns, ["exchange back"], "nor send anything for the distro");
@@ -634,9 +639,9 @@ async function rfedRig(t, { answers = true } = {}) {
         await node.serve(request);
     };
     const pendingExchange = () => node.requests.find((r) => !r.settled && r.path === "/v1/interfaces/exchange");
-    /** Exchanges answered, and polls fired, until `until()` holds. A failure bound only. */
+    /** Exchanges answered, and polls fired, until `until()` holds. A failure bound only, in real time (WAIT_BOUND_MS). */
     const pump = async (until, what) => {
-        for (let i = 0; i < 500; i++) {
+        for (const started = Date.now(); Date.now() - started < WAIT_BOUND_MS;) {
             await page.idle(); await rfed.idle();
             await new Promise((resolve) => setTimeout(resolve, 0));
             if (until()) return;
@@ -719,7 +724,7 @@ test("a Distro Sync whose packet the node took after all is proved by its late [
     await eventually(() => upload.settled !== null, "reported lost");
     for (const raw of taken) r.deliverRaw(raw);
     await r.rfed.idle(); await r.page.idle();
-    for (let i = 0; i < 20 && upload.settled !== "proved" && !upload.lateProof; i++) await tick();
+    await eventually(() => upload.settled === "proved" || upload.lateProof, "the node's late [true] proves it");
     assert.ok(upload.settled === "proved" || upload.lateProof, `proved by the node's late [true] (it is "${upload.settled}")`);
 });
 

@@ -56,10 +56,13 @@ import { Medium, addClient, addNode } from "./lxmf-tests/helpers.js";
 import {
     app, methodBody, compile, install, installMethods, build, fn, constValue, memoryStorage, messageHandler,
     RECORD_METHODS, recordEnv, GROUP_STATUS_METHODS, groupStatusEnv, installGroupSelf,
+    failOnSilentThrows,
 } from "./test_app_source.mjs";
 import {
     lxm as packedLxm, recordOf, lxmfHash, hex, appFunction, groupRule, groupClient, GROUP_FIELDS, Identity,
 } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 
@@ -631,6 +634,7 @@ function makeSender({ me, messageName = "Alice", storage = memory() }) {
         Field, packMessage, newNotificationTicket, setAttachmentFields, DELIVERY_LIMIT_BYTES, formatSize, propagationFailure,
         withStamp, toHex,
         LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // the propagated copy's "failed" listener reads it
     };
     const self = {
         _onMsg: [], _pendingTickets: new Map(), _pendingTimeouts: new Map(),
@@ -764,6 +768,7 @@ test("§4.1 group envelopes (invites included) carry the name per member; only a
         ContactStore: { get: () => contact, add: () => contact, keep: () => contact },
         Buffer, Date, fromHex, Field, reactionField, packMessage, applyGroupFields, GroupDeliveryEvidence, crypto: globalThis.crypto, console: quiet,
         IdMgr: { id: me }, applyDisplayName: DN.applyToFields, NameLedgerStore: ledger, OwnNames: { message: "Me" },
+        STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // an envelope's "failed" listener reads it
     };
     const edge = lxmfEdge(me);
     const self = {
@@ -803,6 +808,7 @@ test("§10 the group envelope: old fields now, the 0xD1 map after the switch; th
             Buffer, Date, fromHex, Field, reactionField, packMessage, applyGroupFields: groupFields, GroupDeliveryEvidence,
             crypto: globalThis.crypto, console: quiet, IdMgr: { id: me }, applyDisplayName: DN.applyToFields,
             NameLedgerStore: new NameLedger({ get: storage.sGet, set: storage.sSet }), OwnNames: { message: "Me" },
+            STAMP_CANCELLED: constValue("STAMP_CANCELLED"), // an envelope's "failed" listener reads it
         };
         const edge = lxmfEdge(me);
         const self = {

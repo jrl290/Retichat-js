@@ -33,7 +33,9 @@ import test from "node:test";
 import { Buffer } from "node:buffer";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import * as Rfed from "./lib/rfed.js";
-import { app as source, constValue, fn, install } from "./test_app_source.mjs";
+import { app as source, constValue, fn, install, until, settles, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 // ── a fake DOM, just enough for h(), getElementById and replaceWith ─────────
 
@@ -78,7 +80,6 @@ const document = {
     getElementById: (id) => page.find((e) => e.id === id),
 };
 const h = fn("h", "tag, a={}, ...kids", { document });
-const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)); };
 
 /** The body of `RnsClient.onMessage((msg, peerHash) => {…})` in App, compiled over `env`. */
 function onMessageListener(env) {
@@ -118,12 +119,13 @@ const RFED_HELLO_PULL_PAGES = constValue("RFED_HELLO_PULL_PAGES");
 function openChannel() {
     page.children = [];
     const requests = [];
+    const asked = events();
     const handled = [];
     const said = [];
     const closed = [];
     const client = {
         _rfedPullState: new Map(), _rfedLinkGeneration: 1, _onMsg: [],
-        _rfedRequest: (path, payload) => new Promise((resolve, reject) => requests.push({ path, payload, answer: resolve, fail: reject })),
+        _rfedRequest: (path, payload) => new Promise((resolve, reject) => { requests.push({ path, payload, answer: resolve, fail: reject }); asked.notify(); }),
         _handleChannelPacket: async (data) => {
             const bytes = Buffer.from(data);
             assert.equal(bytes.subarray(0, 16).toString("hex"), CHANNEL.channelHash, "a post is handled in the channel's wire form, channel | post");
@@ -136,6 +138,13 @@ function openChannel() {
         ChannelStore, Rfed, Buffer, RFED_HELLO_PULL_PAGES,
         console: { log: (...a) => said.push(a.join(" ")), warn: (...a) => said.push(a.join(" ")) },
     }, ["async pullChannel(channelName)", "channelPullState(channelName)", "async _pullListedChannel(ch)", "_rfedRefusalClosesLink(read, what)"]);
+    // Every pull, the control's clicks' among them, kept: a pull tells its
+    // end (channel-pull-complete) before its promise settles, and the click
+    // took its promise first, so once they have settled all of it has run.
+    const pulls = [];
+    const pull = client.pullChannel;
+    client.pullChannel = (...args) => { const pulling = pull(...args); pulls.push(pulling); return pulling; };
+    const settle = () => settles(Promise.allSettled(pulls), "the pulls started");
 
     const ui = [];
     const app = {
@@ -170,7 +179,7 @@ function openChannel() {
         };
         step();
     };
-    return { client, app, requests, handled, ui, warnings, said, closed, control, button, answerEach };
+    return { client, app, requests, asked, handled, ui, warnings, said, closed, control, button, answerEach, settle };
 }
 
 test("the control appears once the node says it holds more, pulls one page per click, and says Loading… meanwhile", async () => {
@@ -185,8 +194,7 @@ test("the control appears once the node says it holds more, pulls one page per c
     assert.equal(v.requests[0].path, "/channel/pull");
     assert.match(v.control().className, /\bhidden\b/, "still nothing known while the first page comes");
     v.requests[0].answer(page_([post(1)], true));
-    assert.equal(await opening, true);
-    await settle();
+    assert.equal(await opening, true); // the end of its work
     assert.deepEqual(v.handled, ["post-1"]);
     assert.equal(v.requests.length, 1, "nothing pulls the next page on its own");
     assert.doesNotMatch(v.control().className, /\bhidden\b/);
@@ -206,7 +214,7 @@ test("the control appears once the node says it holds more, pulls one page per c
 
     // The last page.
     v.requests[1].answer(page_([post(2), post(3)], false));
-    await settle();
+    await v.settle();
     assert.deepEqual(v.handled, ["post-1", "post-2", "post-3"], "each post of the page, in order");
     assert.match(v.control().className, /\bhidden\b/, "the node holds no more: the control goes");
     assert.equal(v.requests.length, 2);
@@ -217,13 +225,12 @@ test("a pull that fails leaves the control as the last answer left it, ready for
     const v = openChannel();
     const first = v.client.pullChannel(CHANNEL.channelName);
     v.requests[0].answer(page_([post(1)], true));
-    await first;
-    await settle();
+    await first; // the end of its work
 
     // No answer: the request failed by its own events.
     v.button().click();
     v.requests[1].fail(new Error("/channel/pull: the link closed before a response"));
-    await settle();
+    await v.settle();
     assert.equal(v.button().textContent, "Load earlier messages");
     assert.equal(v.button().disabled, false);
     assert.equal(v.warnings.length, 1, "the failure is logged");
@@ -231,7 +238,7 @@ test("a pull that fails leaves the control as the last answer left it, ready for
     // A refusal: said, and the control is as the last page left it.
     v.button().click();
     v.requests[2].answer(asSent([false, "invalid"]));
-    await settle();
+    await v.settle();
     assert.equal(v.button().textContent, "Load earlier messages");
     assert.equal(v.warnings.length, 2);
     assert.match(v.warnings[1], /Load earlier for #general failed: channel pull: refused: invalid$/);
@@ -240,7 +247,7 @@ test("a pull that fails leaves the control as the last answer left it, ready for
     // no_hello: the link is closed, so the next one says hello afresh (RFed.md §3.1).
     v.button().click();
     v.requests[3].answer(asSent([false, "no_hello"]));
-    await settle();
+    await v.settle();
     assert.deepEqual(v.closed, ["link: 📡 channel /channel/pull refused no_hello"]);
     assert.equal(v.button().textContent, "Load earlier messages", "ready for the click on the next link");
     assert.equal(v.requests.length, 4);
@@ -250,8 +257,7 @@ test("a pull's start and completion repaint only the open channel's control: not
     const v = openChannel();
     const pull = v.client.pullChannel(CHANNEL.channelName);
     v.requests[0].answer(page_([], true));
-    await pull;
-    await settle();
+    await pull; // the end of its work
     assert.deepEqual(v.ui, [], "the posts a pull brings repaint the list with their own event (channel-receive)");
     assert.equal(v.button().textContent, "Load earlier messages");
 
@@ -272,8 +278,7 @@ test("the hello's run follows more, page after page, and stops when the node hol
     const v = openChannel();
     const listed = v.client._pullListedChannel(CHANNEL);
     v.answerEach([page_([post(1)], true), page_([post(2)], true), page_([post(3)], false)]);
-    await listed;
-    await settle();
+    await listed; // the end of its work
     assert.equal(v.requests.length, 3, "each page that said more followed, and the last one not");
     assert.ok(v.requests.every((r) => r.path === "/channel/pull"));
     assert.deepEqual(v.handled, ["post-1", "post-2", "post-3"]);
@@ -286,8 +291,7 @@ test("the hello's run pulls at most RFED_HELLO_PULL_PAGES pages; what is left af
     const v = openChannel();
     const listed = v.client._pullListedChannel(CHANNEL);
     v.answerEach(Array.from({ length: RFED_HELLO_PULL_PAGES + 2 }, (_, i) => page_([post(i + 1)], true)));
-    await listed;
-    await settle();
+    await listed; // the end of its work
     assert.equal(v.requests.length, RFED_HELLO_PULL_PAGES, "the bound, though the node still says more");
     assert.equal(v.handled.length, RFED_HELLO_PULL_PAGES);
     assert.ok(v.said.includes(`[retichat] 📡 RFed hello: #general pulled ${RFED_HELLO_PULL_PAGES} pages, more is queued: "Load earlier messages" pulls it`));
@@ -300,7 +304,7 @@ test("a pull the hello's run asks that fails is said, and the run is not stopped
     const v = openChannel();
     const listed = v.client._pullListedChannel(CHANNEL);
     v.requests[0].answer(page_([post(1)], true));
-    await settle();
+    await until(v.asked.watch, () => v.requests.length === 2, "the run's next page asked");
     v.requests[1].fail(new Error("/channel/pull: no response within 14000 ms"));
     await listed;
     assert.equal(v.requests.length, 2, "not asked again: the next hello, or a click, is the next event");
@@ -324,15 +328,13 @@ test("/distro/pull still drains on its own, one pull per non-empty page; /channe
         DistroManager: { has: true }, Rfed, console: { log() {}, warn() {}, error() {} },
         RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
     }, ["async _pullDistroMessages()"]);
-    await self._pullDistroMessages();
-    await settle();
+    await self._pullDistroMessages(); // the end of its work
     assert.deepEqual(requests, ["/distro/pull c0", "/distro/pull c0", "/distro/pull c0"],
         "two pages that said more, each followed; the empty one that also said more is not");
 
     const v = openChannel();
     const pull = v.client.pullChannel(CHANNEL.channelName);
     v.requests[0].answer(page_([post(1)], true));
-    await pull;
-    await settle();
+    await pull; // the end of its work
     assert.equal(v.requests.length, 1, "the same answer for a channel waits for the user");
 });

@@ -54,6 +54,9 @@ import { channelHash, channelLxmPack, channelLxmUnpack } from "./lib/rfed_channe
 import { SYNC_MARK } from "./lib/rfed.js";
 import { ABSENT } from "./lib/display_name.js";
 import { channelSyncFields, readChannelSync } from "./lib/channel_sync.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];

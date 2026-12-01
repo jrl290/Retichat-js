@@ -11,7 +11,9 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compile, fn } from "./test_app_source.mjs";
+import { compile, fn, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 class El {
     constructor(tag) {

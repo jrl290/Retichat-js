@@ -61,7 +61,9 @@ import { Identity } from "./lib/reticulum/index.js";
 import { Emitter } from "./lib/reticulum/emitter.js";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { addressHexOf } from "./lib/hashes.js";
-import { app, build, compile, constValue, fn, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, constValue, fn, methodBody, settles, stillPending, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const htaccess = readFileSync(new URL("./.htaccess", import.meta.url), "utf8");
 const POLICY = htaccess.match(/^\s*Header\s+(?:always\s+)?set\s+Content-Security-Policy\s+"([^"]+)"\s*$/m)[1];
@@ -124,8 +126,7 @@ test("PagePolicy.header: a read its server has not answered in 5 s is a §1 fail
     // DESIGN_PRINCIPLES.md §1: a fetch has no deadline, so a read never
     // answered would otherwise never be heard of. It decides nothing.
     const hung = pagePolicy(() => new Promise(() => {}));
-    hung.PagePolicy.header();
-    await new Promise((resolve) => setImmediate(resolve));
+    hung.PagePolicy.header(); // arms its §1 timer within itself, before the read
     assert.deepEqual(hung.timers.map((x) => [x.ms, x.cleared]), [[5000, false]], "armed as the read starts");
     assert.deepEqual(hung.errors, []);
     hung.timers[0].fn();
@@ -241,6 +242,9 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
         PrivacyFilter: {},
         OwnNames: { announce: null },
         lxmfStore: () => ({}),
+        // The session's storage (app.js's localStorage, Session.storage), with nothing a build before 2026-10-14
+        // left in it for connect() to take away.
+        localStorage: { keys: () => [], removeItem: (key) => assert.fail(`nothing to remove here: ${key}`) },
         ownLxmfDestinationHash: () => null,
         Rfed: { propagationAddress: () => "c".repeat(32) },
         addressHexOf: () => "",
@@ -255,20 +259,17 @@ async function runConnect({ exchangeUrl, saved, serve = servedWithPolicy, during
     self._watchExchangeRefusal = compile("_watchExchangeRefusal(iface, exchangeUrl)", { document: doc, location: { href: PAGE }, exchangeRefusalFromViolation })(self);
     self._exchangeIsBlocked = compile("_exchangeIsBlocked(iface, exchangeUrl, reason, found)", { Harness, console })(self);
     // Everything connect() does up to the client waits on nothing outside it
-    // once the config is loaded (settled promises here), so by the next
-    // macrotask it has returned or thrown, unless it waits on something
-    // outside it (the policy read): then the outcome is PENDING, and the test
-    // fails at once instead of hanging.
-    const outcome = await Promise.race([
-        compile("async connect()", env)(self)().catch((e) => e),
-        new Promise((resolve) => setImmediate(() => resolve(PENDING))),
-    ]);
+    // once the config is loaded (settled promises here): it returns, or
+    // throws, by its own promise. One that waited on something outside it
+    // (the policy read, which some of these never answer) fails at the
+    // wait's real-time bound instead of hanging.
+    const outcome = await settles(compile("async connect()", env)(self)().catch((e) => e),
+        "connect() up to the client, waiting on nothing outside it (the policy read)");
     const atReturn = { made: [...made], statuses: [...statuses], blocks: [...blocks] };
     afterReturn?.();
     if (awaitCheck) await self._exchangeCheck;
     return { made, statuses, events, warnings, blocks, outcome, STOP, self, atReturn, fetched: p.fetched, doc, listenersAtAdd };
 }
-const PENDING = Symbol("connect() still waiting");
 
 /** A document as _watchExchangeRefusal uses it: its securitypolicyviolation
  *  listeners, and `fire(event)` to dispatch one to them. */
@@ -311,8 +312,7 @@ test("connect(): nothing waits on the policy read: one the page's server never a
     assert.equal(never.outcome, never.STOP, "connect() went on to the client while the read hangs");
     assert.deepEqual(never.made, ["Endpoint", `PostInterface ${ALLOWED}`, "attach", "LxmfClient"], "the exchange's interface attached: it is asked once connect() ends");
     assert.deepEqual(never.fetched, [[PAGE, "no-store"]], "the read was started");
-    const pending = Symbol("pending");
-    assert.equal(await Promise.race([never.self._exchangeCheck, new Promise((resolve) => setImmediate(() => resolve(pending)))]), pending, "and is still out");
+    assert.equal(await stillPending(never.self._exchangeCheck), true, "and is still out");
     assert.deepEqual([never.statuses, never.blocks, never.self.exchangeBlocked], [["connecting"], [], null], "nothing stopped, nothing said");
 });
 
@@ -372,8 +372,7 @@ test("connect(): the browser's refusal of the exchange, a securitypolicyviolatio
     assert.equal(run.self.exchangeBlocked, exchangeUrlRefusal(BLOCKED, POLICY, PAGE), "Settings' words, from the policy the event carries");
     assert.deepEqual(run.events, [["exchange-blocked", { exchangeUrl: BLOCKED, found: "violation" }]]);
     assert.match(run.warnings.at(-1), /^\[retichat\] The exchange URL https:\/\/other-node\.example\/reticulum is blocked by this page's Content-Security-Policy \(the browser refused a request to it\): its interface is stopped\. This page's/);
-    const pending = Symbol("pending");
-    assert.equal(await Promise.race([run.self._exchangeCheck, new Promise((resolve) => setImmediate(() => resolve(pending)))]), pending, "while the read is still out");
+    assert.equal(await stillPending(run.self._exchangeCheck), true, "while the read is still out");
 
     // Once per connection: a second refusal (the goodbye beacon, another
     // request) changes nothing.

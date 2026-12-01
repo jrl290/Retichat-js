@@ -17,7 +17,7 @@ import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { senderKeyEntry } from "./lib/group_status.js";
 import { shortHash } from "./lib/display_name.js";
-import { app, compile, methodBody } from "./test_app_source.mjs";
+import { app, compile, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { groupClient, network, settle, lxmfHash, lxm, recordOf, oldFields, quiet, appFunction, logLines, Identity, GROUP_FIELDS } from "./test_group_net.mjs";
 import { HeldGroupArrivals } from "./lib/group_distro.js";
 import { sha256 } from "./lib/hashes.js";
@@ -25,6 +25,8 @@ import { readMessage } from "./lib/lxmf/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { groupSyncFields } from "./lib/group_sync.js";
 import * as LXMF from "./lib/message_fields.js";
+
+failOnSilentThrows();
 
 const decodeFields = (m) => LXMF.extractGroupFields(m.fields);
 const hex = (b) => Buffer.from(b).toString("hex");

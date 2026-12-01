@@ -30,7 +30,10 @@
  * MsgStore / GroupMsgStore over an in-memory localStorage — against stubs;
  * lib/lxmf's client is a stand-in that keeps what it is given and answers as
  * the test says. No clock decides a result: timers are captured and fired
- * by hand.
+ * by hand, and a test waits for what the code does asynchronously by the
+ * code's own events (a store's write, a method's promise), never by a count
+ * of turns: on a loaded machine a copy's packing (WebCrypto) can take longer
+ * than any such count (2026-12-01).
  *
  * Run: node --test send_queue.test.mjs
  */
@@ -52,7 +55,9 @@ import { formatSize } from "./lib/attachment_limits.js";
 import { propagationFailure } from "./lib/send_progress.js";
 import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js";
 import { groupPostStatus } from "./lib/unconfirmed.js";
-import { constValue, withoutBackup } from "./test_app_source.mjs";
+import { constValue, withoutBackup, memoryStorage, until, settles, events, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 const css = await readFile(new URL("./style.css", import.meta.url), "utf8");
@@ -99,23 +104,15 @@ function compile(signature, env) {
 const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
 const lxmfHash = (identity) => addressHexOf(identity.publicKey, "lxmf.delivery");
 
-// What a send set going settles on later turns (WebCrypto, the stand-in's
-// answers): a few macrotasks observe it.
-const afterLinkEvents = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
-
-/** localStorage as sGet/sSet see it: JSON in, JSON out, survives a "reload". */
-function makeStorage() {
-    const data = new Map();
-    return {
-        data,
-        sGet: (k) => (data.has(k) ? JSON.parse(data.get(k)) : null),
-        sSet: (k, v) => data.set(k, JSON.stringify(v)),
-    };
-}
+/** localStorage as sGet/sSet see it: JSON in, JSON out, survives a "reload";
+ *  `watch` reports each write (test_app_source.mjs memoryStorage). */
+const makeStorage = memoryStorage;
 
 /**
  * A stub RnsClient carrying the real bodies of `methods`, over the real
  * message stores. Timers are captured, not run: `timers` holds {fn, ms}.
+ * `until(check, what)` waits for state the stores reach: check() is looked
+ * at each write of theirs (test_app_source.mjs until).
  */
 function makeClient({ storage = makeStorage(), contacts = [], groups = [], channels = [], methods = [], env: extra = {} } = {}) {
     let clock = 1_000;
@@ -169,7 +166,17 @@ function makeClient({ storage = makeStorage(), contacts = [], groups = [], chann
         _recordNameDelivered() {},
     };
     for (const signature of methods) self[methodName(signature)] = compile(signature, env)(self);
-    return { self, MsgStore, GroupMsgStore, ChannelMsgStore, storage, logs, timers, cleared };
+    const untilStored = (check, what) => until(storage.watch, check, what);
+    return { self, MsgStore, GroupMsgStore, ChannelMsgStore, storage, logs, timers, cleared, until: untilStored };
+}
+
+/** Keeps hold of the promise of each call of `self[name]`, so that a test
+ *  can wait for the end of the work it started: the list of them. */
+function keepPromises(self, name) {
+    const method = self[name];
+    const kept = [];
+    self[name] = (...args) => { const work = method(...args); kept.push(work); return work; };
+    return kept;
 }
 
 const peer = await Identity.create();
@@ -284,6 +291,8 @@ test("a group message sent before initialization is queued and fanned out once w
         fanouts.push({ targets, content, fields });
         return { fulfilled: targets.length, total: targets.length, methods: [], outcomes: targets.map((target) => ({ target, ok: true })) };
     };
+    // Each dispatch _dispatchQueued starts settles once its post is marked.
+    const dispatches = keepPromises(c.self, "_dispatchGroupMessage");
 
     const stored = await c.self.sendGroupMessage(group.groupId, "hello group");
     assert.equal(stored.status, "queued");
@@ -292,7 +301,8 @@ test("a group message sent before initialization is queued and fanned out once w
 
     c.self.ownHash = OWN; // connect() built the client
     c.self._onExchangeRegistered();
-    await afterLinkEvents();
+    assert.equal(dispatches.length, 1, "dispatched at the registration");
+    await settles(Promise.all(dispatches), "the queued group message's dispatch");
     assert.equal(fanouts.length, 1);
     assert.deepEqual(fanouts[0].targets, [M1], "own address and invited members excluded");
     assert.equal(fanouts[0].content, "hello group");
@@ -303,8 +313,9 @@ test("a group message sent before initialization is queued and fanned out once w
     assert.equal(after.srcHash, OWN, "signed as whoever sent it once connected");
 
     c.self._onExchangeRegistered();
-    c.self._dispatchQueued();
-    await afterLinkEvents();
+    await c.self._dispatchQueued();
+    await settles(Promise.all(dispatches), "every group dispatch started");
+    assert.equal(dispatches.length, 1, "no second dispatch");
     assert.equal(fanouts.length, 1, "once");
 });
 
@@ -397,6 +408,8 @@ function makePropagationClient({ node = "unreachable", contacts }) {
             IdMgr: { id: me }, DistroManager: { has: false }, ActiveTab: { held: true },
             Field, setAttachmentFields, packMessage, fromHex, toHex, withStamp, newNotificationTicket, formatSize, propagationFailure,
             LXMF_PROPAGATION_FORM_OVERHEAD: constValue("LXMF_PROPAGATION_FORM_OVERHEAD"),
+            // The copy's "failed" listener compares a cancel's reason with it.
+            STAMP_CANCELLED: constValue("STAMP_CANCELLED"),
         },
     });
     Object.assign(c.self, {
@@ -410,12 +423,19 @@ function makePropagationClient({ node = "unreachable", contacts }) {
         _rememberLxmfKey: async () => {},
         _followTransfer() {},
     });
-    // Keep hold of every flush so a test can await it.
-    const flush = c.self._flushPropagation;
-    c.flushes = [];
-    c.self._flushPropagation = () => { const p = flush(); c.flushes.push(p); return p; };
+    // Keep hold of every flush, and every copy a fallback or a flush
+    // starts, so a test can await the end of that work.
+    c.flushes = keepPromises(c.self, "_flushPropagation");
+    c.copies = keepPromises(c.self, "_propagateMessage");
     c.lxmf = lxmf;
     c.uploads = lxmf.uploads;
+    /** The stored record of `msg`, as the stores hold it now. */
+    c.stored = (contact, msg) => c.MsgStore.get(contact.destHash).find((m) => m.id === msg.id);
+    /** Until `msg`'s copy is parked: stored "queued", waiting for the propagation node. */
+    c.parked = (contact, msg) => c.until(() => {
+        const m = c.stored(contact, msg);
+        return m.status === "queued" && m.waitFor === "propagation";
+    }, `"${msg.content}" parked for the propagation node`);
     return c;
 }
 
@@ -438,7 +458,8 @@ test("a copy the propagation node cannot take yet is parked, then propagated onc
 
     await c.self._propagateMessage(alice, a);
     await c.self._propagateMessage(alice, b);
-    await afterLinkEvents();
+    await c.parked(alice, a);
+    await c.parked(alice, b);
     assert.deepEqual(c.MsgStore.get(alice.destHash).map((m) => [m.status, m.waitFor]),
         [["queued", "propagation"], ["queued", "propagation"]], "parked and persisted, not dropped");
 
@@ -449,7 +470,7 @@ test("a copy the propagation node cannot take yet is parked, then propagated onc
     c.lxmf.client.node = "takes";
     const before = c.uploads().length;
     await c.self._flushPropagation();
-    await afterLinkEvents();
+    await c.until(() => c.stored(alice, a).status === "propagated", "A's flushed copy taken by the node");
     const flushed = c.uploads().slice(before);
     assert.equal(flushed.length, 1, "only the parked, unproved copy");
     assert.equal(flushed[0].message.destinationHashHex, alice.destHash, "addressed to the contact");
@@ -460,9 +481,11 @@ test("a copy the propagation node cannot take yet is parked, then propagated onc
     assert.equal(storedB.status, "proved", "delivery outranks the parked copy");
     assert.deepEqual(c.timers.filter((t) => t.ms === 30000).length, 1, "the 30 s ceiling is armed for the flushed copy");
 
-    // The next event: nothing is parked any more.
+    // The next event: nothing is parked any more. A copy hands its upload
+    // to lib/lxmf before its promise settles, so once the flush and every
+    // copy it started have settled, every upload there is to be is counted.
     await c.self._flushPropagation();
-    await afterLinkEvents();
+    await settles(Promise.all(c.copies), "every copy started");
     assert.equal(c.uploads().length, before + 1, "propagated once");
 });
 
@@ -471,7 +494,7 @@ test("the flush never touches a record still inside its direct window", async ()
     const c = makePropagationClient({ node: "takes", contacts: [alice] });
     sendingRecord(c, alice, "direct attempt in flight");
     await c.self._flushPropagation();
-    await afterLinkEvents();
+    assert.equal(c.copies.length, 0, "no copy started");
     assert.equal(c.lxmf.sent.length, 0, "its own fallback timer propagates it; a second upload is a double delivery");
     assert.deepEqual(c.MsgStore.get(alice.destHash).map((m) => [m.status, m.waitFor]), [["sending", undefined]]);
     assert.equal(c.timers.length, 0, "no ceiling re-armed for it either");
@@ -489,8 +512,10 @@ test("the 30 s ceiling fails a send still \"sending\", never a parked copy", asy
     assert.equal(fallback.ms, 5000);
     assert.equal(ceiling.ms, 30000, "the existing ceiling");
     fallback.fn();
-    await afterLinkEvents();
+    // The copy is packed (WebCrypto) and fails before its upload: parked.
+    await c.parked(alice, parked);
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "queued");
+    // The ceiling decides at once: nothing of it is stamping or in flight.
     ceiling.fn();
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "queued", "a parked copy is not a failed send");
 
@@ -509,7 +534,7 @@ test("a direct failure after the copy was parked leaves it parked for the flush"
     const m = sendingRecord(c, alice, "direct link never came up");
     await c.self._dispatchMessage(alice, m);
     c.timers.find((t) => t.ms === 5000).fn();
-    await afterLinkEvents();
+    await c.parked(alice, m);
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "queued");
     // The peer's delivery link closes before establishment, long after.
     directFailed();
@@ -558,10 +583,10 @@ test("a propagation proof never downgrades a direct proof", async () => {
     const m = sendingRecord(c, alice, "both ways");
     await c.self._propagateMessage(alice, m);
     const [{ outgoing }] = c.uploads();
+    await outgoing.ready; // made ready (it takes no stamp), and what follows it has run
     outgoing.uploading = true; // handed on: a direct proof cannot stop it now
     c.MsgStore.updateStatus(alice.destHash, m.id, "proved"); // the direct proof wins the race
-    outgoing.emit("sent");
-    await afterLinkEvents();
+    outgoing.emit("sent"); // its listeners run within the emit
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "proved");
 });
 
@@ -586,9 +611,9 @@ test("a direct proof that lands while the copy is made stops the upload", async 
     const { m, direct } = await dispatchedDirect(c, alice, "proved meanwhile");
     // The proof lands while the copy's key is handed to the endpoint, the last step before it goes.
     c.self._rememberLxmfKey = async () => { direct.prove(); };
-    await c.self._propagateMessage(alice, m); // the copy goes, as the fallback sends it
-    await afterLinkEvents();
+    await c.self._propagateMessage(alice, m); // the copy goes, as the fallback sends it; its promise is the end of it
     assert.equal(c.MsgStore.get(alice.destHash)[0].status, "proved");
+    assert.equal(c.uploads().length, 0, "never handed to lib/lxmf");
     assert.equal(c.lxmf.uploaded().length, 0, "no upload of a delivered message");
 });
 
@@ -599,14 +624,17 @@ test("a direct proof that lands while lib/lxmf makes the copy ready cancels it b
     await c.self._propagateMessage(alice, m); // the copy goes, as the fallback sends it
     const [{ outgoing }] = c.uploads();
     assert.equal(c.self._propagationCopies.get(m.id), outgoing, "kept while lib/lxmf makes it ready");
+    // The proof cancels the copy, whose "failed" listeners run within it.
     direct.prove();
-    await afterLinkEvents();
     assert.equal(outgoing.error?.code, "cancelled", "stopped before it was handed to the link");
     assert.equal(c.lxmf.uploaded().length, 0, "no upload of a delivered message");
     assert.equal(c.self._propagationCopies.has(m.id), false, "forgotten once it failed");
     const [stored] = c.MsgStore.get(alice.destHash);
     assert.equal(stored.status, "proved", "the cancelled copy fails nothing");
     assert.notEqual(stored.waitFor, "propagation", "and parks nothing for a flush");
+    // Its listener told this cancel from a cancelled stamp (STAMP_CANCELLED),
+    // which would have said so on the record.
+    assert.equal(stored.sendError, undefined, "not a cancelled stamp");
 });
 
 function parkedRecords(c, contact, texts) {
@@ -617,25 +645,15 @@ function parkedRecords(c, contact, texts) {
     });
 }
 
-/**
- * Resolves "hung" if `p` has not settled by the next few macrotasks: a
- * flush that waits on something only the network could bring is a hang.
- */
-const settledOrHung = (p) => Promise.race([
-    p.then(() => "settled", () => "settled"),
-    (async () => {
-        for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
-        return "hung";
-    })(),
-]);
-
 test("a flush the node cannot take leaves every copy parked, and ends", async () => {
     const alice = contactFor(peer);
     const c = makePropagationClient({ node: "unreachable", contacts: [alice] });
-    parkedRecords(c, alice, ["one", "two", "three"]);
-    const flush = c.self._flushPropagation();
-    assert.equal(await settledOrHung(flush), "settled", "the flush ends instead of waiting on the node");
-    await afterLinkEvents();
+    const records = parkedRecords(c, alice, ["one", "two", "three"]);
+    // A flush that waited on something only the network could bring would
+    // hang: it fails at the wait's real-time bound.
+    await settles(c.self._flushPropagation(), "the flush ends instead of waiting on the node");
+    // Each was claimed ("sending") before its copy went, and parked again.
+    for (const m of records) await c.parked(alice, m);
     assert.deepEqual(c.MsgStore.get(alice.destHash).map((m) => [m.status, m.waitFor]),
         [["queued", "propagation"], ["queued", "propagation"], ["queued", "propagation"]],
         "all three wait for the next event");
@@ -645,17 +663,21 @@ test("two overlapping flushes propagate each parked copy once", async () => {
     const alice = contactFor(peer);
     const c = makePropagationClient({ node: "takes", contacts: [alice] });
     parkedRecords(c, alice, ["one", "two", "three"]);
-    // Each copy waits until released, so the second flush starts mid-way.
+    // The first copy waits at its last step until released, so the second
+    // flush starts mid-way through the first; after that, each goes on at once.
+    const asked = events();
     const gates = [];
-    c.self._rememberLxmfKey = () => new Promise((resolve) => gates.push(resolve));
+    let released = false;
+    c.self._rememberLxmfKey = () => (released ? Promise.resolve()
+        : new Promise((resolve) => { gates.push(resolve); asked.notify(); }));
     c.self._flushPropagation();
-    await afterLinkEvents();
+    await until(asked.watch, () => gates.length === 1, "the first flush's first copy waiting at its last step");
     c.self._flushPropagation(); // the next event while the first flush is still going
-    for (let i = 0; i < 10; i++) {
-        gates.splice(0).forEach((open) => open());
-        await afterLinkEvents();
-    }
-    assert.equal(await settledOrHung(Promise.all(c.flushes)), "settled");
+    released = true;
+    gates.splice(0).forEach((open) => open());
+    await settles(Promise.all(c.flushes), "both flushes end");
+    await settles(Promise.all(c.copies), "every copy they started");
+    assert.equal(c.flushes.length, 2);
     assert.equal(c.uploads().length, 3, "one upload per parked copy, however many flushes ran");
 });
 
@@ -689,19 +711,21 @@ test("disconnect resets initialization and the page's hooks, closes every link, 
     c.self._pageHooks = [[target, "online", () => {}], [target, "visibilitychange", () => {}]];
     // The interface's lastSend settles once its last send has ended
     // (PostInterface.disconnect); RnsClient.disconnect() settles after it,
-    // or reconnect() would register again over the old session.
+    // or reconnect() would register again over the old session. Its own
+    // work is done when it returns; what it returns follows the last send:
+    // settled at once, it would be told before the last send's end is.
     let finishLastSend;
     const lastSend = new Promise((resolve) => { finishLastSend = resolve; });
+    const order = [];
+    lastSend.then(() => order.push("the interface's last send ended"));
     c.self._iface = { disconnect() {}, lastSend };
     c.self._lxmf = {};
-    let settled = false;
     const disconnected = c.self.disconnect();
-    disconnected.then(() => { settled = true; });
-    await afterLinkEvents();
-    assert.equal(settled, false, "not settled while the interface's last send runs");
+    disconnected.then(() => order.push("disconnect() settled"));
     finishLastSend();
-    await disconnected;
-    assert.equal(settled, true);
+    await settles(disconnected, "disconnect() once the interface's last send has ended");
+    assert.deepEqual(order, ["the interface's last send ended", "disconnect() settled"],
+        "not settled while the interface's last send runs");
     assert.deepEqual([c.self._endpoint, c.self._iface, c.self._lxmf], [null, null, null]);
     assert.deepEqual(closed, ["a", "b"], "every link of the endpoint closed, one that throws included");
     assert.deepEqual(removed, ["online", "visibilitychange"], "the page events are unhooked: a stopped tab re-drives nothing");
@@ -715,7 +739,7 @@ test("disconnect resets initialization and the page's hooks, closes every link, 
     const again = makeClient({ methods: ["disconnect()", "_unhookPageLifecycle()"], env: { clearInterval() {}, clearTimeout() {} } });
     Object.assign(again.self, { ...c.self, _iface: { disconnect() { throw new Error("broken"); } }, _endpoint: null, _setStatus() {} });
     again.self.disconnect = compile("disconnect()", { MsgStore: again.MsgStore, console: { log() {}, warn() {} }, clearInterval() {}, clearTimeout() {} })(again.self);
-    assert.equal(await settledOrHung(again.self.disconnect()), "settled");
+    await settles(again.self.disconnect(), "disconnect() though the interface's disconnect() throws");
 });
 
 // ── D: the queued status renders ────────────────────────────────────────────
@@ -731,10 +755,10 @@ test("every status change of a queued record repaints the bubble", async () => {
     const queued = c.MsgStore.add(alice.destHash, { dir: "out", content: "q", status: "queued", waitFor: "init", srcHash: lxmfHash(me) });
     await c.self._dispatchMessage(alice, queued); // ⏳ → ●
     c.timers.find((t) => t.ms === 5000).fn();
-    await afterLinkEvents(); // ● → ⏳ (parked)
+    await c.parked(alice, queued); // ● → ⏳ (parked)
     c.lxmf.client.node = "takes";
     await c.self._flushPropagation(); // ⏳ → ● (claimed), then ✓ when the node takes the upload
-    await afterLinkEvents();
+    await c.until(() => c.stored(alice, queued).status === "propagated", "the flushed copy taken by the node");
     assert.deepEqual(repaints.map(([, status]) => status), ["sending", "queued", "sending", "propagated"]);
     assert.ok(repaints.every(([hash]) => hash === alice.destHash));
 });

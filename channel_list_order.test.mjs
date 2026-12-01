@@ -26,7 +26,9 @@ import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { lastMessageTime, sentTimeMs } from "./lib/day_markers.js";
-import { app, build, compile, install, memoryStorage, methodBody } from "./test_app_source.mjs";
+import { app, build, compile, install, memoryStorage, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };

@@ -26,7 +26,9 @@ import { packMessage, readMessage, validityOf } from "./lib/lxmf/index.js";
 import { addressHexOf } from "./lib/hashes.js";
 import { addInOrder } from "./lib/message_order.js";
 import { dayMarkers } from "./lib/day_markers.js";
-import { appImports, build, fn, install, memoryStorage, messageHandler, methodBody } from "./test_app_source.mjs";
+import { appImports, build, fn, install, memoryStorage, messageHandler, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const quiet = { log() {}, warn() {}, error() {} };
 const Harness = { recordInbound() {}, event() {}, error() {} };

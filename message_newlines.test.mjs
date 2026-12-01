@@ -43,8 +43,11 @@ import { Medium, addClient } from "./lxmf-tests/helpers.js";
 import {
     app, appImports, build, compile, constValue, fn, install, installGroupSelf, installMethods, memoryStorage, messageHandler, methodBody,
     RECORD_METHODS, recordEnv,
+    failOnSilentThrows,
 } from "./test_app_source.mjs";
 import { GROUP_FIELDS, Identity, lxm, lxmfHash, recordOf } from "./test_group_net.mjs";
+
+failOnSilentThrows();
 
 /** Every name app.js imports, as the page binds it: the ground of the
  *  environments below that compile code using many of them. */

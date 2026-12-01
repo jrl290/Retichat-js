@@ -19,6 +19,9 @@ import { Buffer } from "node:buffer";
 import { encode } from "./lib/reticulum/msgpack.js";
 import * as DN from "./lib/display_name.js";
 import { NameLedger, ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const COPY = new URL("./display_name_vectors.json", import.meta.url);
 const ORIGINAL = new URL("../LXMF-rust/tests/display_name_vectors.json", import.meta.url);

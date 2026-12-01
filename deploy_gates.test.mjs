@@ -42,6 +42,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PLAYWRIGHT_DIR = resolve(ROOT, "../test-harnesses/distro-pipeline");

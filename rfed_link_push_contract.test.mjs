@@ -44,7 +44,9 @@ import { Identity, LinkState } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { DistroUploads } from "./lib/distro_upload.js";
 import { rfedPair, until } from "./test_link_pair.mjs";
-import { app, constValue, fn, install, methodBody, withoutBackup } from "./test_app_source.mjs";
+import { app, constValue, fn, install, methodBody, withoutBackup, failOnSilentThrows } from "./test_app_source.mjs";
+
+failOnSilentThrows();
 
 const DISTRO = "d1".repeat(16);
 const OWN = "e2".repeat(16);

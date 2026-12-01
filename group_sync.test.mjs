@@ -36,13 +36,15 @@ import { readHead, skipValue } from "./lib/msgpack_raw.js";
 import { refusal, refuseAsPython, isRefusal, NESTING_MAX_DEPTH } from "./lib/msgpack_keys.js";
 import { receivedRecord, groupInfoOf } from "./lib/retichat_message.js";
 import { extractGroupFields, groupFieldsOfPayload, groupInfo } from "./lib/message_fields.js";
-import { methodBody } from "./test_app_source.mjs";
+import { methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 import { STATUS_PACKED_LIMIT, packedMessage } from "./lib/group_status.js";
 import {
     DISTRO_GROUP_TYPE, DISTRO_MARKERS, INVITE_SPACE, MAX_AT_MS, GROUP_SYNC_LEFT_MAX,
     inviteMembers, isInviteSpace, groupEntriesOf, groupSyncFields, readGroupSync, readGroupSyncFields, groupSyncDisposition,
 } from "./lib/group_sync.js";
 import * as GroupSync from "./lib/group_sync.js";
+
+failOnSilentThrows();
 
 const COPY = new URL("./distro_group_sync_vectors.json", import.meta.url);
 const ORIGINAL = new URL("../LXMF-rust/tests/distro_group_sync_vectors.json", import.meta.url);
