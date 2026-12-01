@@ -136,6 +136,11 @@ time and Cancel added once the shared session worked.
     never sent again by itself. (A browser killed within milliseconds of the
     mark can lose it, as any write: then the send carries on, as the same
     message, which a recipient keeps once.)
+  - Only a send marked as not gone out (`wentOut` false, set when it
+    starts; a Group member "packed"; a DM whose stamp was being made)
+    carries on. One kept before these marks, by the version now on
+    selectiv, may have gone out: it is unconfirmed, never sent again by
+    itself. So is a DM gone out and waiting for a later stamp.
   - A DM: its delivery-notification ticket is waited on again at every
     connection, so a notification that comes later marks it delivered (§9).
     Send again sends the same message (signer, name, time, ticket: the same
