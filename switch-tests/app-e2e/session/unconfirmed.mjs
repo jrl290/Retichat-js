@@ -43,6 +43,9 @@ const pidOf = (pattern) => {
 const paused = new Set();
 const pause = (pid, what) => { process.kill(pid, 'SIGSTOP'); paused.add(pid); say(`${what} paused`); };
 const resume = (pid, what) => { process.kill(pid, 'SIGCONT'); paused.delete(pid); say(`${what} resumed`); };
+// Whatever ends this run, nothing it paused stays paused.
+process.on('exit', () => { for (const pid of paused) { try { process.kill(pid, 'SIGCONT'); } catch {} } });
+process.on('unhandledRejection', (e) => { fails++; say('FAIL', e?.message ?? e); });
 
 const tabs = [];
 let context = null;
@@ -112,10 +115,12 @@ try {
   check(await row.locator('.msg-unconfirmed').count() === 0, 'its bubble no longer says it is unconfirmed');
 
   // ---- A channel post ----
-  const rfedPid = pidOf('-m rfed --config');
+  const rfedPid = pidOf('[-]m rfed --config');
   const postText = 'unconfirmed: posted while the RFed node could not answer';
   pause(rfedPid, 'the RFed node');
-  A.page.evaluate(([c, t]) => window.RetichatTest.postChannel(c, t).catch(() => null), [channel, postText]);
+  // Not waited for: it settles only once the node answers, and its page
+  // closes before that.
+  A.page.evaluate(([c, t]) => window.RetichatTest.postChannel(c, t).catch(() => null), [channel, postText]).catch(() => {});
   await until(async () => (await posts(A, channel, postText))[0]?.wentOut, { timeout: 60000, what: 'the post to go out' });
   await wait(1500);
   check((await posts(A, channel, postText))[0]?.status === 'sending', 'the post had gone out and was waiting for its answer');

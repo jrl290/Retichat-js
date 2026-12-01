@@ -180,6 +180,8 @@ runs use Playwright's headless Chromium against the local rig:
     node switch-tests/app-e2e/session/uiprobe.mjs <url> <rfed identity>
     node switch-tests/app-e2e/session/misnamed.mjs <url> <rfed identity>
     node switch-tests/app-e2e/session/unconfirmed.mjs <url> <rfed identity>
+    node switch-tests/app-e2e/session/nocurves.mjs <url> <rfed identity>
+    node switch-tests/app-e2e/session/cspcurves.mjs
     node switch-tests/app-e2e/session/profile.mjs <url> <rfed identity> <client folder> <name>
 
 `PLAYWRIGHT_DIR` names a folder whose node_modules has Playwright (by default
@@ -200,6 +202,8 @@ finding below.
 - `restart.mjs`: the browser closes while a stamp is being made. At the next open the session starts again from storage, the stamp is made again, and the message is delivered once.
 - `uiprobe.mjs`: the composer in a tab. Asked first, above the max stamp setting, with the time it takes here; drawn in both tabs; delivered; the answer drawn in both.
 - `misnamed.mjs`: a worker whose code is not its named version sends the tab to reload and runs no session.
+- `nocurves.mjs` (§11.2): WebCrypto refusing Ed25519 and X25519 in the pages (an init script) and in the shared worker (the rig serves a copy of the client whose lib/session_worker.js imports the refusal first: neither an init script nor the browser's request routing reaches a shared worker). A profile made with WebCrypto's curves opens on the library with the same identity and messages, and sends a DM (delivered), gets one, and posts to a channel; a new user makes an identity on the library and does the same. The tab and the worker each say the curves come from the library, which is fetched from lib/reticulum/vendor/.
+- `cspcurves.mjs` (no rig): the same refusal, with .htaccess's Content-Security-Policy on index.html and lib/session_worker.js: the page and the worker each load the library under `script-src 'self'`, no script is refused, lib/too_old.js loads, and an identity is made on the library in the worker.
 - `unconfirmed.mjs`: the browser closes while a DM to the stock peer, then a channel post, has gone out with no answer (the peer, then the RFed node, paused with SIGSTOP and always resumed). At the next open each is unconfirmed, says so, and is not sent again by itself (ten seconds on, the DM is still unconfirmed: its propagated copy would have gone after 5 s); Send again delivers the DM as the same message, which the peer keeps once, and the post as the same post.
 - `csp.mjs` (no rig): the client served with .htaccess's Content-Security-Policy on index.html and lib/session_worker.js, its config.json naming an exchange the policy does not allow. The browser refuses the worker, and the page says so under the status dot, as today. With the policy on index.html alone, the worker connects anywhere: the header on the worker's script is what keeps the policy's wall (.htaccess).
 - `profile.mjs`, from main (f550fce) and from web-stamps (8a54654):
