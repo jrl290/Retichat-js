@@ -2741,6 +2741,12 @@ const RnsClient = {
     // re-open is armed, and the count of rfed.link establishments (each
     // pull records the generation it completed on, _rfedPullState .gen).
     _rfedReopenArmed: new Set(),
+    // When home goes quiet (_rfedRelinkIfQuiet): the held link being closed
+    // to link home again once it has closed, the next link to be marked, and
+    // the links so marked (no further relink on them until an answer).
+    _rfedRelinkAfterClose: null,
+    _rfedRelinkNext: false,
+    _rfedRelinked: new WeakSet(),
     _rfedLinkGeneration: 0,
     // The node's rfed.link announce as this connection last heard it
     // (lib/rfed.js readNodeAnnounce: { name, cost, version, backup }), and
@@ -5150,6 +5156,11 @@ const RnsClient = {
         });
         const forget = () => { if (watched && this._lossWatch.get(watched) === heardLost) this._lossWatch.delete(watched); };
         request.response.then(forget, forget);
+        // Home gone quiet, or answering again (_rfedRelinkIfQuiet).
+        request.response.then(
+            () => this._rfedAnsweredOn?.(link, path),
+            (e) => { if (e?.code === "timeout") this._rfedRelinkIfQuiet?.(link, path); },
+        );
         return request;
     },
 
@@ -8278,6 +8289,14 @@ const RnsClient = {
         const pending = this._rfedPending.get(key);
         if (!pending) return;
         this._rfedPending.delete(key);
+        // Never give up on home's link (James, 2026-12-01: "Yes, fix it"):
+        // its own parked re-open has no expiry. The announce that brought us
+        // here links it again itself, whatever the re-open's age
+        // (_markRfedServiceReady), so it is done by that, once.
+        if (RFED_PERSISTENT_KEYS.includes(key)) {
+            console.log(`[retichat] 🔁 rfed.${key} announced: ${pending.label}, parked ${Math.round((Date.now() - (pending.expiresAt - RFED_PENDING_TIMEOUT_MS)) / 60000)} min ago, is done by this announce`);
+            return;
+        }
         if (Date.now() > pending.expiresAt) {
             console.warn(`[retichat] ⌛ ${pending.label} expired before rfed.${key} `
                 + `announced again — not re-driving (reference: PR_NO_PATH)`);
@@ -8325,6 +8344,11 @@ const RnsClient = {
         // taken by the link; it is bounded before the link exists: one over
         // RFED_LINK_MAX_REQUEST_SIZE is refused at its advertisement.
         const link = this._endpoint.openLink(destination.hash, { resources: "all", maxRequestSize: RFED_LINK_MAX_REQUEST_SIZE });
+        // Linked again after home went quiet: marked (_rfedRelinkIfQuiet).
+        if (this._rfedRelinkNext) {
+            this._rfedRelinkNext = false;
+            this._rfedRelinked.add(link);
+        }
         // Its hello, and what its outcome means for the backup (RFed.md §7.3).
         const opening = this._rfedOpening(link);
         const startedAt = Date.now();
@@ -8415,6 +8439,13 @@ const RnsClient = {
                     // for the backup (at home, home down unless the hello
                     // was answered: RFed.md §7.3, _rfedOpening).
                     if (own) opening.failed({ established, hello: said });
+                }
+                // Closed because home went quiet (_rfedRelinkIfQuiet): home
+                // is linked again now, once, and the new link is marked.
+                else if (this._rfedRelinkAfterClose === link) {
+                    this._rfedRelinkAfterClose = null;
+                    this._rfedRelinkNext = true;
+                    if (!this._redriveRfedLink(key, "home went quiet")) this._rfedRelinkNext = false;
                 }
                 // A persistent link that was up and closed under us is
                 // re-opened once (RFED_PERSISTENT_KEYS). Not one that
@@ -8718,10 +8749,19 @@ const RnsClient = {
      * (_followExchange). Returns whether it started one.
      */
     _redriveRfedLink(key, trigger) {
-        if (!this._endpoint || !ActiveTab.held) return false;
-        if (!this._rfedPersistentBound(key)) return false;
-        if (this._rfedLinks.get(key)?.state === LinkState.ACTIVE) return false;
-        if (this._rfedLinkPromises.has(key)) return false;
+        // Why an announce did not link (it is the event that must, James
+        // 2026-12-01): said, so a link left down says why.
+        const declined = (why) => {
+            if (trigger === "announce") console.log(`[retichat] 🔗 rfed.${key} announced, and its link is not opened: ${why}`);
+            else if (trigger === "home went quiet") console.warn(`[retichat] 🔗 Home went quiet, and its rfed.${key} is not linked again: ${why}`);
+            return false;
+        };
+        if (!this._endpoint) return declined("this session is not connected");
+        if (!ActiveTab.held) return declined("this session does not hold the identity's lock (another tab or session is active)");
+        if (!this._rfedPersistentBound(key)) return declined("no RFed node is configured");
+        const held = this._rfedLinks.get(key);
+        if (held?.state === LinkState.ACTIVE) return false;
+        if (this._rfedLinkPromises.has(key)) return declined(held ? `the held link is ${held.state}, and its keepalive decides` : "a link to the node is being opened");
         if (this._exchangeIsDown()) {
             console.log(`[retichat] RFed ${key} link is down, and so is the exchange — its return re-drives the link (${trigger})`);
             return false;
@@ -8857,10 +8897,52 @@ const RnsClient = {
             const { data } = await link.request(path, msgpack.raw(packedValue)).response;
             this._heardOn(link);
             console.log(`[retichat] ${path} answered in ${Date.now() - startedAt}ms`);
+            this._rfedAnsweredOn?.(link, path);
             return data;
         } catch (e) {
+            // Home gone quiet: its held link is linked again (not this request).
+            if (e?.code === "timeout") this._rfedRelinkIfQuiet?.(link, path);
             throw new Error(`${path}: ${e.message} (rtt=${rttMs(link)}ms)`);
         }
+    },
+
+    /**
+     * Home went quiet (the old client's rule, James 2026-11-30: "Yes, fix
+     * them"): a request on home's held rfed.link got no answer within its own
+     * wait (only that failure: not a closed link, a lost packet or a failed
+     * transfer). Then, when `link` is home's held link (not the backup's
+     * while it serves, not one the device let go of): it is closed, and home
+     * is linked again at once, once, on that event, with no timer (once the
+     * close is done, in the link's close handler). The request is not sent
+     * again: its caller gets the failure as before, and the next event or
+     * action uses the new link, which says its hello as every new link does.
+     * The new link is marked (_rfedRelinked): while it is, an unanswered
+     * request on it is only a failure, with no further relink, and an
+     * unanswered hello on it means home is down (the backup path, RFed.md
+     * §7.3, _rfedOpening). An answer to any request on it other than its
+     * hello clears the mark (_rfedAnsweredOn).
+     */
+    _rfedRelinkIfQuiet(link, path) {
+        const home = this._cfg?.rfedNodeHash ?? "";
+        if (!home || this._rfedLinks.get("link") !== link || this._rfedNodeInUse() !== home) return;
+        const hex = link.idHex?.slice(0, 12) ?? "?";
+        if (this._rfedRelinked.has(link)) {
+            console.warn(`[retichat] 🔗 ${path} got no answer on home's rfed.link ${hex}, linked again after a silence: no further relink until it answers`);
+            return;
+        }
+        if (this._rfedRelinkAfterClose) return;
+        console.warn(`[retichat] 🔁 Home went quiet: ${path} got no answer on its rfed.link ${hex} within its wait — the link is closed, and home is linked again once`);
+        this._rfedRelinkAfterClose = link;
+        this._rfedReopenArmed.delete("link");
+        link.close();
+    },
+
+    /** An answer on `link` to a request other than its hello: a link marked
+     *  after a silence (_rfedRelinkIfQuiet) is marked no more. */
+    _rfedAnsweredOn(link, path) {
+        if (!this._rfedRelinked.has(link)) return;
+        this._rfedRelinked.delete(link);
+        console.log(`[retichat] 🔗 Home answered ${path} on the rfed.link linked again after a silence: its mark is cleared`);
     },
 
     /**
@@ -9272,7 +9354,8 @@ const RnsClient = {
             return;
         }
         const since = this._backup.activated === backup ? null : this._backup.since(home);
-        console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}): the backup node ${backup.slice(0,8)} is used, with an active hello (since ${since ?? "nil"})`);
+        // No time when none is known (it never heard from home), rather than nil or the epoch.
+        console.warn(`[retichat] 🛟 The home node ${home.slice(0,8)} cannot be linked (${why}): the backup node ${backup.slice(0,8)} is used, with an active hello${since === null ? "" : ` (asking for what arrived in the last ${since} s, since home was last heard)`}`);
         Harness.event("rfed-backup-over", { home: home.slice(0, 8), backup: backup.slice(0, 8), since });
         this._rfedRetarget(backup, `home is down: ${why}`);
     },
