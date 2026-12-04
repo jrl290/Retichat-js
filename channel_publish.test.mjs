@@ -137,7 +137,7 @@ test("the request's own failure (the link's budget, a closed link, a failed requ
     assert.equal(post.status, "failed");
     assert.equal(await settled(post.outcome), "failed: no response within 14000 ms");
     assert.equal(c.lines.length, 1, "the 5 s were said once, when they were up");
-    assert.match(c.lines[0], /^\[retichat\] §1 VIOLATION: rfed has not answered the publish of channel post abababab.* within 5 s of holding it \(the post is still sending\)/);
+    assert.match(c.lines[0], /^\[retichat\] Too slow: rfed has not answered the publish of channel post abababab.* within 5 s of holding it \(the post is still sending\)/);
     assert.equal(c.timers(), 0);
     assert.equal(c.p.answered(post, OK), false, "the request is over: nothing answers it now");
 
@@ -159,7 +159,7 @@ test("§1: an answer later than 5 s after rfed held the request is said, with it
     assert.equal(c.p.answered(post, OK), true);
     assert.equal(post.status, "sent", "a late success decides nothing else: it is said");
     assert.equal(c.lines.length, 2);
-    assert.match(c.lines[1], /§1 VIOLATION: rfed answered the publish of channel post abababab.* 6500 ms after it held it \(a late success is a failure\)/);
+    assert.match(c.lines[1], /Too slow: rfed answered the publish of channel post abababab.* 6500 ms after it held it \(a late success is a failure\)/);
 });
 
 test("the §1 clock starts when rfed holds the request: a request Resource's transfer is never counted", async () => {

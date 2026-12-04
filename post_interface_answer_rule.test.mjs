@@ -42,7 +42,7 @@ function setUp(t) {
     const lines = [];
     useClock(t, clock);
     useLog(t, (level, message) => {
-        if (String(message).startsWith("DESIGN_PRINCIPLES §1 violation")) lines.push({ at: Math.round((clock.now() - T0) * 1000), text: message });
+        if (String(message).startsWith("Too slow: ")) lines.push({ at: Math.round((clock.now() - T0) * 1000), text: message });
     });
     return { clock, lines };
 }
@@ -129,8 +129,8 @@ async function connected(t) {
     return { iface, seen };
 }
 
-const NO_ANSWER = (what) => `DESIGN_PRINCIPLES §1 violation: the ${what} request to the PHP node has no answer 5 s after it was sent; its answer, or its own failure, decides it`;
-const LATE = (what, status, s) => `DESIGN_PRINCIPLES §1 violation: the ${what} request to the PHP node was answered (HTTP ${status}) ${s} s after it was sent`;
+const NO_ANSWER = (what) => `Too slow: the ${what} request to the PHP node has no answer 5 s after it was sent; its answer, or its own failure, decides it`;
+const LATE = (what, status, s) => `Too slow: the ${what} request to the PHP node was answered (HTTP ${status}) ${s} s after it was sent`;
 const sinceT0 = (seconds) => Math.round((seconds - T0) * 1000);
 
 /** Each request, by its path and the name its lines give it. */

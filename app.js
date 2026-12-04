@@ -529,7 +529,7 @@ const PagePolicy = {
         // No answer within 5 s is a §1 failure, said when the 5 s are up: a
         // fetch has no deadline, so a read its server never answers would
         // otherwise never be heard of. It decides nothing.
-        const silence = setTimeout(() => console.error("[retichat] §1: this page's own server has not answered the read of its Content-Security-Policy in 5 s; nothing it decides is known until it does"), 5000);
+        const silence = setTimeout(() => console.error("[retichat] Too slow: this page's own server has not answered the read of its Content-Security-Policy in 5 s; nothing it decides is known until it does"), 5000);
         let resp;
         try {
             resp = await fetch(location.href, { cache: "no-store" });
@@ -538,7 +538,7 @@ const PagePolicy = {
         }
         resp.body?.cancel().catch(() => {});
         // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-        if (Date.now() - started > 5000) console.error(`[settings] §1: reading this page's Content-Security-Policy took ${Date.now() - started} ms (a late success is a failure)`);
+        if (Date.now() - started > 5000) console.error(`[settings] Too slow: reading this page's Content-Security-Policy took ${Date.now() - started} ms (a late success is a failure)`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         this._header = resp.headers.get("content-security-policy");
         return this._header;

@@ -131,7 +131,7 @@ test("PagePolicy.header: a read its server has not answered in 5 s is a §1 fail
     assert.deepEqual(hung.errors, []);
     hung.timers[0].fn();
     assert.equal(hung.errors.length, 1);
-    assert.match(hung.errors[0], /§1: this page's own server has not answered the read of its Content-Security-Policy in 5 s/);
+    assert.match(hung.errors[0], /Too slow: this page's own server has not answered the read of its Content-Security-Policy in 5 s/);
 
     for (const serve of [servedWithPolicy, () => { throw new TypeError("Failed to fetch"); }]) {
         const answered = pagePolicy(serve);

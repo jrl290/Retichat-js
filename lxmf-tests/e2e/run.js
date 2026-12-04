@@ -286,7 +286,7 @@ async function main() {
   }
   const passed = outcome.results.filter((r) => r.ok).length;
   const findings = outcome.results.filter((r) => r.finding);
-  console.log(`\nPASSED: ${passed} of ${outcome.results.length - findings.length} checks${browserMode ? ' in the browser' : ''}; ${findings.length} finding(s); ${outcome.violations.length} §1 line(s)`);
+  console.log(`\nPASSED: ${passed} of ${outcome.results.length - findings.length} checks${browserMode ? ' in the browser' : ''}; ${findings.length} finding(s); ${outcome.violations.length} "Too slow" line(s)`);
   process.exit(0);
 }
 

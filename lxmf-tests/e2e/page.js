@@ -76,7 +76,7 @@ class PagePeer {
     outcome = await runScenarioOnce({ url: node, peer: new PagePeer(), say });
     const findings = outcome.results.filter((r) => r.finding).length;
     const passed = outcome.results.filter((r) => r.ok).length;
-    resultEl.textContent = `PASSED: ${passed} of ${outcome.results.length - findings} checks; ${findings} finding(s); ${outcome.violations.length} §1 line(s)`;
+    resultEl.textContent = `PASSED: ${passed} of ${outcome.results.length - findings} checks; ${findings} finding(s); ${outcome.violations.length} "Too slow" line(s)`;
   } catch (error) {
     outcome = { error: error.message };
     resultEl.textContent = `FAILED: ${error.message}`;

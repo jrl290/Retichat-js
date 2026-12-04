@@ -1614,7 +1614,7 @@ test("§1: 5 s with no proof of C is said then, and a proof after that is logged
     await settle();
     assert.deepEqual(a.timers.map((timer) => timer.ms), [5_001]);
     a.fireTimers();
-    assert.deepEqual(a.logged.map(([level, line]) => [level, /§1 VIOLATION: the propagation node has not proved the join of #public\.tea/.test(line)]),
+    assert.deepEqual(a.logged.map(([level, line]) => [level, /Too slow: the propagation node has not proved the join of #public\.tea/.test(line)]),
         [["error", true]]);
     assert.deepEqual(a.events.filter((e) => e.kind === "distro-channel-sync-sent"), [], "said, not decided");
     clock.now += 6_000;

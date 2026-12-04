@@ -576,8 +576,8 @@ test("§6's assertions: an answer later than 5 s is a §1 violation, said once p
     // The watch's own line (no answer 5 s after the send) runs on virtual
     // time in post_interface_answer_rule.test.mjs; here its timers are
     // captured apart (fakeTimers) and only the late answer's line is said.
-    const violations = () => lines.filter((line) => line.level === "error" && line.text.startsWith("DESIGN_PRINCIPLES §1 violation"));
-    const late = (what, status, s) => new RegExp(`^DESIGN_PRINCIPLES §1 violation: the ${what} request to the PHP node was answered \\(HTTP ${status}\\) ${s} s after it was sent$`);
+    const violations = () => lines.filter((line) => line.level === "error" && line.text.startsWith("Too slow: "));
+    const late = (what, status, s) => new RegExp(`^Too slow: the ${what} request to the PHP node was answered \\(HTTP ${status}\\) ${s} s after it was sent$`);
 
     iface.start();
     const asked = await node.pending("challenge");
@@ -624,14 +624,14 @@ test("§6's assertions: an answer later than 5 s is a §1 violation, said once p
     }
     assert.deepEqual(seen.stopped(), []);
 
-    // Both §1 lines (the watch's and the late answer's) carry the
-    // principles' comment, and every request goes through both.
-    const marked = source.match(/\/\/ NEVER REMOVE EVER — see DESIGN_PRINCIPLES\.md §1\n\s+this\.log\('error', `DESIGN_PRINCIPLES §1 violation/g) ?? [];
+    // Both "Too slow" lines (the watch's and the late answer's) carry the
+    // NEVER REMOVE EVER comment, and every request goes through both.
+    const marked = source.match(/\/\/ NEVER REMOVE EVER: an answer from the PHP node later than 5 s, or none by then, is logged \(spec\/POST\.md §14\)\.\n\s+this\.log\('error', `Too slow: /g) ?? [];
     assert.equal(marked.length, 2, "the watch's line and the late answer's");
-    assert.equal((source.match(/this\.log\('error', `DESIGN_PRINCIPLES §1 violation/g) ?? []).length, 2, "every §1 line is marked");
+    assert.equal((source.match(/this\.log\('error', `Too slow: /g) ?? []).length, 2, "every \"Too slow\" line is marked");
     assert.equal([...source.matchAll(/\bthis\.fetch\(/g)].length, 2, "one fetch for every request, and the keepalive goodbye's");
-    assert.match(source, /\/\/ NEVER REMOVE EVER — see DESIGN_PRINCIPLES\.md §1\n\s+const watch = this\._watch\(what\);\n\s+let resp;/, "every request is watched from its send");
-    assert.match(source, /\/\/ NEVER REMOVE EVER — see DESIGN_PRINCIPLES\.md §1\n\s+const watch = this\._watch\('goodbye'\);\n\s+this\.fetch\(url, \{[^\n]*keepalive: true \}\)\.then\(\n\s+\(resp\) => \{\n\s+this\._unwatch\(watch\);\n\s+this\._answered\('goodbye', sentAt, resp && resp\.status\);\n\s+\},\n\s+\(\) => this\._unwatch\(watch\),/,
+    assert.match(source, /\/\/ NEVER REMOVE EVER: an answer from the PHP node later than 5 s, or none by then, is logged \(spec\/POST\.md §14\)\.\n\s+const watch = this\._watch\(what\);\n\s+let resp;/, "every request is watched from its send");
+    assert.match(source, /\/\/ NEVER REMOVE EVER: an answer from the PHP node later than 5 s, or none by then, is logged \(spec\/POST\.md §14\)\.\n\s+const watch = this\._watch\('goodbye'\);\n\s+this\.fetch\(url, \{[^\n]*keepalive: true \}\)\.then\(\n\s+\(resp\) => \{\n\s+this\._unwatch\(watch\);\n\s+this\._answered\('goodbye', sentAt, resp && resp\.status\);\n\s+\},\n\s+\(\) => this\._unwatch\(watch\),/,
         "the keepalive goodbye too");
 });
 

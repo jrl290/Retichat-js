@@ -132,7 +132,7 @@ async function advanceUntil(pair, probe, what, { step = 0.25, limit = 300 } = {}
 }
 
 /** The library's §1 lines in a side's log (lib/reticulum watch.js). */
-const violations = (log) => log.lines.filter((l) => /DESIGN_PRINCIPLES §1 violation/.test(l.message)).map((l) => l.message);
+const violations = (log) => log.lines.filter((l) => /^Too slow: /.test(l.message)).map((l) => l.message);
 
 /**
  * A client that holds #public.indicator, with its rfed.link (`link`) up to
@@ -471,7 +471,7 @@ test("no answer: the §1 watch says so at 5 s, the request's own budget fails th
     assert.deepEqual(c.lines, [], "exactly 5 s is within the rule");
     await c.pair.advance(0.01);
     assert.equal(c.lines.length, 1);
-    assert.match(c.lines[0], /§1 VIOLATION: rfed has not answered the publish of channel post .* within 5 s of holding it \(the post is still sending\)/);
+    assert.match(c.lines[0], /Too slow: rfed has not answered the publish of channel post .* within 5 s of holding it \(the post is still sending\)/);
     assert.deepEqual(violations(c.pair.clientLog), [], "one line per silence: the link keeps no watch of its own on the publish");
     assert.equal(c.record().status, "sending", "the line decides nothing");
 

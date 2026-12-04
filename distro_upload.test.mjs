@@ -52,10 +52,10 @@ test("§1: 5 s without a proof is said then; a proof after it is logged with its
     u.left(upload);
     fire();
     assert.equal(logged.length, 1);
-    assert.match(logged[0][1], /^\[distro\] §1 VIOLATION: the propagation node has not proved the leave of #x within 5 s/);
+    assert.match(logged[0][1], /^\[distro\] Too slow: the propagation node has not proved the leave of #x within 5 s/);
     clock.now += 7_250;
     assert.equal(u.proved(upload), true);
-    assert.match(logged[1][1], /§1 VIOLATION: the propagation node proved the leave of #x 7250 ms after its upload \(a late success is a failure\)/);
+    assert.match(logged[1][1], /Too slow: the propagation node proved the leave of #x 7250 ms after its upload \(a late success is a failure\)/);
     assert.deepEqual(await outcome(upload), ["proved", { waitedMs: 7_250 }]);
 });
 
