@@ -2,9 +2,8 @@
  * This device's network stamp (RnsClient._stampOwnDestination): the stamp
  * Reticulum 1.6.2 nodes require of an announce (Reticulum-post
  * RETICULUM_BEHAVIOUR.md §13.2), made once in the background on the
- * session's thread and kept with the identity. Its announces carry it only
- * while SEND_ANNOUNCE_STAMP is on, which it is not until the phone apps that
- * read past a stamp are out.
+ * session's thread and kept with the identity. Its announces carry it while
+ * SEND_ANNOUNCE_STAMP is on.
  *
  * The destination here is a stand-in with the real bytes of Bob's
  * lxmf.delivery from Reticulum-post's js/vectors/stamp_vectors.json: its
@@ -145,8 +144,8 @@ test("a disconnect stops the search: nothing is kept, the bar's count ends, noth
     assert.deepEqual(c.store.get("announce_stamp"), { destination: BOB.hash, stamp: BOB.stamp });
 });
 
-test("the hold: announces do not carry the stamp yet; each announce sees to the stamp first; a disconnect stops the search", () => {
-    assert.equal(constValue("SEND_ANNOUNCE_STAMP"), false, "turned on only once the phone apps that read past a stamp are out");
+test("announces carry the stamp; each announce sees to the stamp first; a disconnect stops the search", () => {
+    assert.equal(constValue("SEND_ANNOUNCE_STAMP"), true, "nodes of Reticulum 1.6.2 drop an announce without a stamp");
     assert.match(methodBody("_announce()"), /this\._stampOwnDestination\(\);\n(\s*\/\/.*\n)*\s*this\._lxmf\.displayName = OwnNames\.announce;\n\s*this\._lxmf\.announce\(\)/);
     assert.match(methodBody("disconnect()"), /this\._stampSearch\?\.abort\(\);\n\s*this\._stampSearch = null;/);
 });

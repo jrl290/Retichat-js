@@ -593,12 +593,10 @@ const BUSY_LINGER_MS = 800;
 
 /** Whether this device's announces carry its network stamp, which nodes of
  *  Reticulum 1.6.2 require of every announce (Reticulum-post
- *  RETICULUM_BEHAVIOUR.md §13.2). Off until the phone apps that read past a
- *  stamp are out: the apps released before them lose the whole name of a
- *  contact whose announce carries one (James, 2026-12-06: "Hold until apps
- *  update"). The stamp is made and kept meanwhile
- *  (RnsClient._stampOwnDestination), so turning this on sends it at once. */
-const SEND_ANNOUNCE_STAMP = false;
+ *  RETICULUM_BEHAVIOUR.md §13.2). The stamp is made once in the background
+ *  and kept with the identity (RnsClient._stampOwnDestination). Announces go
+ *  without one until it is made, and it is announced as soon as it is. */
+const SEND_ANNOUNCE_STAMP = true;
 
 // =========================================================================
 //  STORE — localStorage helpers
