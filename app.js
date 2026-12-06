@@ -36,7 +36,7 @@ if (!(await browserReady)) await new Promise(() => {});
 // The browser's Reticulum library (Reticulum-post js/, copied in; see
 // lib/reticulum/SOURCE.txt), its PostInterface to the PHP node, and the
 // web client's LXMF code, all written from their descriptions.
-import { Endpoint, Identity, Link, LinkState, LINK_MDU, ReticulumError, systemRandom } from "./lib/reticulum/index.js";
+import { Endpoint, Identity, Link, LinkState, LINK_MDU, ReticulumError, systemRandom, searchAnnounceStamp, isWorth, ANNOUNCE_STAMP_COST } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
@@ -590,6 +590,15 @@ const BUSY_SAYS = {
 // from one kind to the next (a link's hello, then the run after it) does
 // not blink it off and on.
 const BUSY_LINGER_MS = 800;
+
+/** Whether this device's announces carry its network stamp, which nodes of
+ *  Reticulum 1.6.2 require of every announce (Reticulum-post
+ *  RETICULUM_BEHAVIOUR.md §13.2). Off until the phone apps that read past a
+ *  stamp are out: the apps released before them lose the whole name of a
+ *  contact whose announce carries one (James, 2026-12-06: "Hold until apps
+ *  update"). The stamp is made and kept meanwhile
+ *  (RnsClient._stampOwnDestination), so turning this on sends it at once. */
+const SEND_ANNOUNCE_STAMP = false;
 
 // =========================================================================
 //  STORE — localStorage helpers
@@ -2841,6 +2850,9 @@ const RnsClient = {
     // (LXMF_BEHAVIOUR.md §8.3, §8.4), by message id: how many of their sends
     // wait for one (_showStamping). Their bubbles show it (App._shownStatus).
     _stampingNow: new Map(),
+    // The search for this device's network stamp, while it runs: its
+    // AbortController (_stampOwnDestination; disconnect() aborts it).
+    _stampSearch: null,
     // §8.5: the stamps each message waits for, by message id:
     // { conversationHash, waits: Map(key -> { cost, kind, started, estimate,
     // cancel }) }, key the send (or a channel post's stamp) it is made for.
@@ -4210,10 +4222,65 @@ const RnsClient = {
             console.log("[rns] Skipping announce — no interface ready");
             return;
         }
+        // Its network stamp: kept, used while sending it is on, else made.
+        this._stampOwnDestination();
         // [announce_name | nil, nil, []]: the Announce Display Name only
         // when the user has set one (DISPLAY_NAMES.md §2.2; LXMF_BEHAVIOUR.md §4.1).
         this._lxmf.displayName = OwnNames.announce;
         this._lxmf.announce().catch((e) => console.warn("[rns] announce error", e.message));
+    },
+
+    /** The network stamp kept for `dest` (storage "announce_stamp"), when it
+     *  is worth 25 over that destination's material; else null (none kept,
+     *  or one kept for another identity). */
+    _keptAnnounceStamp(dest) {
+        const kept = sGet("announce_stamp");
+        if (!kept || kept.destination !== toHex(dest.hash)) return null;
+        try {
+            const stamp = fromHex(kept.stamp);
+            return isWorth(dest.stampMaterial, stamp, ANNOUNCE_STAMP_COST) ? stamp : null;
+        } catch (e) {
+            return null;
+        }
+    },
+
+    /**
+     * This device's network stamp, for its lxmf.delivery destination
+     * (Reticulum-post RETICULUM_BEHAVIOUR.md §13.2): the one kept with the
+     * identity, else one searched for now in the background, on the
+     * session's thread in slices that let everything else run, and kept.
+     * Each try is a fresh chance, so a search that a disconnect() stops
+     * starts over at the next announce at no cost on average. While
+     * SEND_ANNOUNCE_STAMP is on, the destination uses the stamp, and a stamp
+     * just made is announced at once.
+     */
+    async _stampOwnDestination() {
+        const lxmf = this._lxmf;
+        const dest = lxmf?.delivery;
+        if (!dest || this._stampSearch) return;
+        const kept = this._keptAnnounceStamp(dest);
+        if (kept) {
+            if (SEND_ANNOUNCE_STAMP && !dest.stamp) dest.useStamp(kept);
+            return;
+        }
+        const search = new AbortController();
+        this._stampSearch = search;
+        const endpoint = this._endpoint;
+        const started = Date.now();
+        try {
+            const { stamp, tries } = await this.busyWith("stamp", () =>
+                searchAnnounceStamp(dest.stampMaterial, { signal: search.signal, random: endpoint.random }));
+            sSet("announce_stamp", { destination: toHex(dest.hash), stamp: toHex(stamp) });
+            console.log(`[retichat] This device's network stamp is made and kept: ${tries} tries in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+            if (SEND_ANNOUNCE_STAMP && this._lxmf === lxmf) {
+                dest.useStamp(stamp);
+                this._announce();
+            }
+        } catch (e) {
+            if (e?.code !== "cancelled") console.warn(`[retichat] This device's network stamp was not made: ${e.message}`);
+        } finally {
+            if (this._stampSearch === search) this._stampSearch = null;
+        }
     },
 
     _parsePropagationNodeAnnounce(appData) {
@@ -11541,6 +11608,10 @@ const RnsClient = {
         if (this._endpoint) this._stopReasons?.set(this._endpoint, this._stopWhy ?? "disconnect()");
         this._stopWhy = null;
         if (this._annTimer) { clearInterval(this._annTimer); this._annTimer = null; }
+        // The network stamp's search is this connection's: the next one's
+        // first announce starts it again (_stampOwnDestination).
+        this._stampSearch?.abort();
+        this._stampSearch = null;
         // A stopped tab (taken over by another, or reconnecting) re-drives
         // nothing: no page events, and no persistent link re-opens. The
         // links below close as INITIATOR_CLOSED, which never re-opens, and
