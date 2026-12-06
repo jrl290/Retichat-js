@@ -753,9 +753,10 @@ whatever the cost, and only cancelling the message stops the work.
 - **The setting.** A setting gives the highest cost the web client makes a
   stamp for without asking. It starts at 20. The setting shows the average
   time a stamp of that cost takes on this device: about 2^cost tries, at the
-  rate this device makes them, measured on it. The setting is for message
-  stamps only: the stamps the RFed node asks (§8.3, §8.5) are made whatever
-  the setting, and nobody is asked.
+  rate this device makes them, measured on it. From cost 20 the tries run on
+  as many workers as the browser reports cores, and the rate is theirs
+  together. The setting is for message stamps only: the stamps the RFed node
+  asks (§8.3, §8.5) are made whatever the setting, and nobody is asked.
 - **Above the setting.** The user is asked before such a stamp is made: the
   web client says that the recipient asks a stamp above the setting, and how
   long one takes on this device on average. If they agree, that message's

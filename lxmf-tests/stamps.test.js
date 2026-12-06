@@ -17,7 +17,8 @@ import { STAMP_COST_SECONDS, memoryStore } from '../lib/lxmf/client.js';
 import { Field } from '../lib/lxmf/fields.js';
 import { MAX_OPPORTUNISTIC_CONTENT } from '../lib/lxmf/message.js';
 import { StampMaker } from '../lib/lxmf/stamp_maker.js';
-import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, findStamp, stampValue, ticketStamp, workblock } from '../lib/lxmf/stamps.js';
+import { MESSAGE_STAMP_ROUNDS, PROPAGATION_STAMP_ROUNDS, findStamp, findStampFrom, stampValue, ticketStamp, workblock } from '../lib/lxmf/stamps.js';
+import { midstate } from '../lib/lxmf/sha256.js';
 import { Medium, addClient, addNode, introduce } from './helpers.js';
 
 const hex = bytes.toHex;
@@ -368,10 +369,13 @@ class FakeWorker extends EventTarget {
     this.fails = fails;
     this.terminated = false;
     this.jobs = [];
+    this._ended = new AbortController();
+    this.posted = new Promise((resolve) => (this._posted = resolve)); // its first job
   }
 
   postMessage(data) {
     this.jobs.push(data);
+    this._posted(data);
     if (data.measure) {
       queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('message'), { data: { id: data.id, measured: { triesPerSecond: 900000, workblockSeconds: 0.09 } } })));
       return;
@@ -381,14 +385,22 @@ class FakeWorker extends EventTarget {
       return;
     }
     if (!this.answers) return;
+    const tell = (reply) => {
+      if (!this.terminated) this.dispatchEvent(Object.assign(new Event('message'), { data: { id: data.id, ...reply } }));
+    };
     (async () => {
-      const stamp = await findStamp(await workblock(data.material, data.rounds), data.cost);
-      if (!this.terminated) this.dispatchEvent(Object.assign(new Event('message'), { data: { id: data.id, stamp } }));
-    })();
+      let state = data.state;
+      if (!state) {
+        state = midstate(await workblock(data.material, data.rounds));
+        if (data.share) tell({ state });
+      }
+      tell({ stamp: await findStampFrom(state, data.cost, { signal: this._ended.signal }) });
+    })().catch(() => {}); // ended: its search stops at its next yield
   }
 
   terminate() {
     this.terminated = true;
+    this._ended.abort();
   }
 }
 
@@ -434,6 +446,54 @@ test('StampMaker: the work goes to the worker; a cancel ends the worker and the 
   two.cancel('not wanted');
   await Promise.allSettled([one.done, two.done, three.done]);
   assert.deepEqual(order, ['2 cancelled', 1, 3]);
+});
+
+test('StampMaker: a long search is spread over the workers: the first makes the workblock and sends its state, the others search with it; the first stamp found is given, the other workers end, and the one that found it takes the next job', async () => {
+  const made = [];
+  const maker = new StampMaker({ worker: () => { const w = new FakeWorker(); made.push(w); return w; }, workers: 3, spreadFrom: 6 });
+  const material = new Uint8Array(32).fill(5);
+  const stamp = await maker.make(material, 8, 8).done;
+  assert.ok((await stampValue(await workblock(material, 8), stamp)) >= 8);
+  assert.equal(made.length, 3, 'the first worker and two more');
+  const first = made[0].jobs[0];
+  assert.equal(first.share, true);
+  assert.equal(first.material, material);
+  const state = midstate(await workblock(material, 8));
+  for (const helper of made.slice(1)) assert.deepEqual(helper.jobs, [{ id: first.id, state, cost: 8 }], 'the state, not the material');
+  const left = made.filter((w) => !w.terminated);
+  assert.equal(left.length, 1, 'the other two ended');
+  // Below spreadFrom, the search stays on the one worker left.
+  assert.equal((await maker.make(material, 4, 8).done).length, 32);
+  assert.equal(made.length, 3, 'no new worker');
+  assert.equal(left[0].jobs.at(-1).cost, 4);
+  assert.equal(left[0].jobs.at(-1).share, undefined);
+  // Cancelled while spread: every worker at it ends.
+  const searching = maker.make(material, 40, 8);
+  try {
+    await searching.started;
+    assert.equal(made.length, 5, 'two new helpers');
+    await Promise.all(made.slice(3).map((w) => w.posted));
+  } finally {
+    assert.equal(searching.cancel('not wanted'), true);
+  }
+  await assert.rejects(searching.done, { code: 'cancelled' });
+  assert.ok(made.every((w) => w.terminated), 'all ended');
+  // A helper that cannot run is left out, and the others make the stamp.
+  const lines = [];
+  let count = 0;
+  const some = new StampMaker({ worker: () => new FakeWorker({ fails: count++ === 1 }), workers: 3, spreadFrom: 6, log: (level, line) => lines.push(line) });
+  assert.ok((await stampValue(await workblock(material, 8), await some.make(material, 8, 8).done)) >= 8);
+  assert.ok(lines.some((l) => /a stamp worker failed \(it did not load\): the others go on/.test(l)));
+});
+
+test("StampMaker: the estimate for a spread search is at all the workers' rate, measured in them at once; a shorter one's at one worker's", async () => {
+  const made = [];
+  const maker = new StampMaker({ worker: () => { const w = new FakeWorker(); made.push(w); return w; }, workers: 3, spreadFrom: 6 });
+  assert.ok(Math.abs((await maker.estimateSeconds(20)) - (2 ** 20 / (3 * 900000) + 0.09)) < 1e-9);
+  assert.equal(made.filter((w) => w.jobs[0]?.measure).length, 3, 'three measured at once');
+  assert.ok(Math.abs((await maker.estimateSeconds(5)) - (2 ** 5 / 900000 + 0.09)) < 1e-9);
+  assert.equal(made.filter((w) => w.jobs[0]?.measure).length, 4, 'and one alone');
+  assert.ok(made.filter((w) => w.jobs[0]?.measure).every((w) => w.terminated), 'each ended after it');
 });
 
 test('on a thread it shares, the search works in slices of about sliceMs and lets the thread\'s other work run between them; a cancel stops it at the next (DESIGN_PRINCIPLES §6)', async () => {
