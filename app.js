@@ -578,6 +578,19 @@ const PagePolicy = {
  *  App._applyStatusDot). */
 const EXCHANGE_BLOCKED_NOTICE = "This exchange is blocked by the page's security policy; change it in Settings.";
 
+/** What the loading indicator says for each kind of work (App._applyBusy;
+ *  the session's kinds are RnsClient.busy's). */
+const BUSY_SAYS = {
+    connecting: "Connecting",
+    sync: "Syncing with the RFed node",
+    pull: "Fetching messages",
+    stamp: "Preparing your address for the network (once)",
+};
+// How long the indicator stays after the last work ends, so that the step
+// from one kind to the next (a link's hello, then the run after it) does
+// not blink it off and on.
+const BUSY_LINGER_MS = 800;
+
 // =========================================================================
 //  STORE — localStorage helpers
 // =========================================================================
@@ -2958,6 +2971,10 @@ const RnsClient = {
     // (waitFor "init") and dispatched by _dispatchQueued() when it flips.
     _initialized: false,
     _onStatus: [], _onMsg: [],
+    // What the session is busy with besides connecting, by kind ("sync",
+    // "pull", "stamp"), with how many of each are running (busy): the
+    // loading indicator shows while any is (App._applyBusy).
+    _busy: new Map(), _onBusy: [],
     // The Resources an outgoing message waits on: its progress (0.10 + 0.90
     // x fraction) and the send ceiling's deferral while one moves
     // (lib/send_progress.js). The §1 watch for bulk transfers is each
@@ -3092,6 +3109,7 @@ const RnsClient = {
     get cfg() { return this._cfg || DEFAULT_CONFIG; },
 
     onStatus(fn) { this._onStatus.push(fn); },
+    onBusy(fn) { this._onBusy.push(fn); },
     onMessage(fn) { this._onMsg.push(fn); },
     onSendProgress(fn) { this._onSendProgress.push(fn); },
     onAttachmentState(fn) { this._onAttachmentState.push(fn); },
@@ -3408,6 +3426,26 @@ const RnsClient = {
         Harness.event("status", { status: s, connType: this._connType });
         if (s === "online") Harness.markReady();
         this._onStatus.forEach(fn => fn(s));
+    },
+
+    /** Work of the kind `reason` started (`on`) or ended. The listeners
+     *  hear when a kind starts or stops, not each piece of it. */
+    busy(reason, on) {
+        const was = this._busy.has(reason);
+        const count = (this._busy.get(reason) ?? 0) + (on ? 1 : -1);
+        if (count > 0) this._busy.set(reason, count);
+        else this._busy.delete(reason);
+        if (this._busy.has(reason) !== was) this._onBusy.forEach(fn => fn());
+    },
+
+    /** `work()`, counted as work of the kind `reason` until it settles. */
+    async busyWith(reason, work) {
+        this.busy(reason, true);
+        try {
+            return await work();
+        } finally {
+            this.busy(reason, false);
+        }
     },
 
     /**
@@ -4304,7 +4342,7 @@ const RnsClient = {
         if (!this._lxmf || !this._cfg?.propagationNodeHash || this._exchangeIsDown()) return;
         const lxmf = this._lxmf;
         try {
-            const { listed, downloaded, purged } = await lxmf.fetch();
+            const { listed, downloaded, purged } = await this.busyWith("pull", () => lxmf.fetch());
             console.log(`[retichat] 📬 Propagation node: ${listed} listed, ${downloaded} downloaded, ${purged} purged`);
             Harness.event("propagated-fetch", { listed, downloaded, purged });
         } catch (e) {
@@ -8676,6 +8714,8 @@ const RnsClient = {
             });
         });
         this._rfedLinkPromises.set(key, promise);
+        // The loading indicator, until the node accepts its hello or it fails.
+        this.busyWith("sync", () => promise).catch(() => {});
         // The attempt's link, for a switch of the node in use while it is
         // still coming up (_rfedRetarget).
         promise.link = link;
@@ -8811,6 +8851,7 @@ const RnsClient = {
         })();
         this._rfedHelloRun = run;
         run.finally(() => { if (this._rfedHelloRun === run) this._rfedHelloRun = null; });
+        this.busyWith("sync", () => run).catch(() => {});
     },
 
     /**
@@ -10634,7 +10675,7 @@ const RnsClient = {
         pull.outcome = outcome;
         this._distroPullInFlight = pull;
         try {
-            return await pull;
+            return await this.busyWith("pull", () => pull);
         } finally {
             // Only its own entry: after a reconnect a newer pull may hold it.
             if (this._distroPullInFlight === pull) this._distroPullInFlight = null;
@@ -11127,6 +11168,7 @@ const RnsClient = {
         if (current?.inFlight) return current.morePending !== false;
         this._rfedPullState.set(key, {inFlight: true, morePending: current?.morePending, gen: current?.gen});
         this._onMsg.forEach(fn => fn({kind: "channel-pull-start"}, channelName));
+        this.busy("pull", true);
         try {
             const channelBytes = Buffer.from(key, "hex");
             const answer = await this._rfedRequest(Rfed.PATH.CHANNEL_PULL, Rfed.channelPull(channelBytes));
@@ -11146,6 +11188,7 @@ const RnsClient = {
             this._rfedPullState.set(key, {inFlight: false, morePending: current?.morePending, gen: current?.gen});
             throw e;
         } finally {
+            this.busy("pull", false);
             this._onMsg.forEach(fn => fn({kind: "channel-pull-complete"}, channelName));
         }
     },
@@ -11666,7 +11709,7 @@ const SESSION_STORES = {
 
 /** The session's events, by the name they reach the tabs under: the
  *  RnsClient listener list each is said to, in the worker and in a tab. */
-const SESSION_EVENTS = { msg: "_onMsg", status: "_onStatus", tick: "_onTick", sendProgress: "_onSendProgress", attachmentState: "_onAttachmentState" };
+const SESSION_EVENTS = { msg: "_onMsg", status: "_onStatus", busy: "_onBusy", tick: "_onTick", sendProgress: "_onSendProgress", attachmentState: "_onAttachmentState" };
 
 // An argument a tab can be sent: an Error as its message.
 const forTabs = (value) => (value instanceof Error ? { message: value.message } : value);
@@ -11787,6 +11830,7 @@ const SessionWorker = {
             tabState: this.tabState ?? null,
             tabHeld: ActiveTab.held,
             status: RnsClient._status,
+            busy: [...RnsClient._busy.keys()],
             connType: RnsClient._connType,
             exchangeBlocked: RnsClient.exchangeBlocked,
             exchangeStopped: RnsClient.exchangeStopped,
@@ -11975,6 +12019,7 @@ const SessionViewBridge = {
             else ActiveTab._hide();
         }
         RnsClient._status = state.status ?? "offline";
+        RnsClient._busy = new Map((state.busy ?? []).map((reason) => [reason, 1]));
         RnsClient._connType = state.connType ?? "none";
         RnsClient.exchangeBlocked = state.exchangeBlocked ?? null;
         RnsClient.exchangeStopped = state.exchangeStopped ?? null;
@@ -12428,6 +12473,7 @@ const App = {
         // worker, SessionWorker does it there: LXMF_BEHAVIOUR.md §11.1).
         if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
+        this._starting = true;
         this.render();
         this._wire();
         this._listenResize();
@@ -12435,8 +12481,19 @@ const App = {
         // In a tab that is a window onto the worker, connect() asks the worker
         // to start its session, if it has not (SessionViewBridge): the worker
         // registers with the exchange, under the session's lock.
-        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
-        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
+        try {
+            if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+            else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
+        } finally {
+            this._started();
+        }
+    },
+
+    /** Start-up has reached the connection (whose status then keeps the
+     *  loading indicator on), or this tab is not the one to connect. */
+    _started() {
+        this._starting = false;
+        this._applyBusy();
     },
 
     _listenResize() {
@@ -12582,6 +12639,7 @@ const App = {
 
         // Re-apply status dot after DOM rebuild (RNS status hasn't changed so listener won't fire)
         this._applyStatusDot();
+        this._applyBusy();
 
         // The bubbles just replaced let go of their attachments' object URLs.
         AttachmentUrls.sweep();
@@ -12627,6 +12685,35 @@ const App = {
                     onClick: () => { RnsClient.rfedNotice = null; RnsClient.dismissRfedNotice(); this._applyStatusDot(); } }, "Dismiss"));
             }
         }
+    },
+
+    /** The loading indicator (#busy, a bar along the top of the page): on
+     *  while the app starts (_starting) or connects, and while the session
+     *  syncs with its RFed node, pulls, or makes its network stamp
+     *  (RnsClient.busy). Its label says which, for a screen reader and on
+     *  hover. It is the page's own, outside #app, so a render() keeps it. */
+    _applyBusy() {
+        let bar = document.getElementById("busy");
+        if (!bar) {
+            bar = h("div", { id: "busy", className: "busy", role: "progressbar" });
+            bar.setAttribute("aria-hidden", "true");
+            document.body.prepend(bar);
+        }
+        const doing = [];
+        if (this._starting || RnsClient._status === "connecting") doing.push(BUSY_SAYS.connecting);
+        for (const reason of RnsClient._busy.keys()) doing.push(BUSY_SAYS[reason] ?? reason);
+        clearTimeout(this._busyOff);
+        if (doing.length) {
+            bar.classList.add("on");
+            bar.removeAttribute("aria-hidden");
+            bar.setAttribute("aria-label", doing.join(", "));
+            bar.title = doing.join(", ");
+            return;
+        }
+        this._busyOff = setTimeout(() => {
+            bar.classList.remove("on");
+            bar.setAttribute("aria-hidden", "true");
+        }, BUSY_LINGER_MS);
     },
 
     // ===== SELECTIVE UPDATES =====
@@ -14554,10 +14641,15 @@ const App = {
     async _enterApp() {
         if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
+        this._starting = true;
         this.render();
         this._wire();
-        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
-        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
+        try {
+            if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+            else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
+        } finally {
+            this._started();
+        }
     },
 
     // ===== MODALS =====
@@ -16109,6 +16201,10 @@ const App = {
             this._applyStatusDot();
             this._syncGroupActions();
         });
+        // The loading indicator follows the status (connecting) and the
+        // session's work.
+        RnsClient.onStatus(() => this._applyBusy());
+        RnsClient.onBusy(() => this._applyBusy());
 
         // Incoming messages & proofs. Everything here is a targeted DOM patch:
         // a full render() would reset the open chat (scroll, draft, in-flight

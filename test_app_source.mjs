@@ -78,9 +78,20 @@ export function compile(signature, env) {
 
 export const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
 
-/** Compile `signatures` onto `self` over `env`. */
+/** RnsClient's count of its work for the loading indicator (busy,
+ *  busyWith), which the methods that sync and pull call on `this`. */
+const BUSY_METHODS = ["busy(reason, on)", "async busyWith(reason, work)"];
+
+/** Compile `signatures` onto `self` over `env`. When one of them counts its
+ *  work (this.busy, this.busyWith) and `self` has no count of its own, the
+ *  shipped one is compiled onto it too, with no listeners. */
 export function install(self, env, signatures) {
     for (const signature of signatures) self[methodName(signature)] = compile(signature, env)(self);
+    if (!("busy" in self) && signatures.some((signature) => /this\.busy(With)?\(/.test(methodBody(signature)))) {
+        self._busy ??= new Map();
+        self._onBusy ??= [];
+        for (const signature of BUSY_METHODS) self[methodName(signature)] = compile(signature, {})(self);
+    }
     return self;
 }
 
