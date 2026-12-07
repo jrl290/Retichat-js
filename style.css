@@ -314,39 +314,13 @@ html, body {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.35; }
 }
-
-/* The loading indicator (App._applyBusy): a bar along the top of the page
-   while the app starts or connects, syncs with its RFed node, pulls, or
-   makes its network stamp. It takes no clicks and covers nothing. */
-.busy {
-    position: fixed;
-    top: 0; left: 0; right: 0;
-    height: 3px;
-    z-index: 200;
-    overflow: hidden;
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 0.3s;
-}
-.busy.on { opacity: 1; }
-.busy::before {
-    content: "";
-    position: absolute;
-    top: 0; bottom: 0; left: 0;
-    width: 30%;
-    background: var(--primary);
-    transform: translateX(-100%);
-}
-.busy.on::before { animation: busy-slide 1.4s ease-in-out infinite; }
-/* From just off the left edge to just off the right: the bar is 30% wide,
-   so 100% / 30% of its own width. */
-@keyframes busy-slide {
-    from { transform: translateX(-100%); }
-    to   { transform: translateX(334%); }
-}
-@media (prefers-reduced-motion: reduce) {
-    .busy::before { width: 100%; transform: none; }
-    .busy.on::before { animation: pulse-dot 1.6s ease-in-out infinite; }
+/* Green while the session works in the background: syncs with its RFed
+   node, pulls, or makes its network stamp (App._applyBusy). Slower and
+   shallower than the pulse of a dot that is connecting. */
+.status-dot.online.busy { animation: pulse-dot-soft 2.4s ease-in-out infinite; }
+@keyframes pulse-dot-soft {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
 }
 
 /* Icon buttons */

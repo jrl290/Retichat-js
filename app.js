@@ -578,17 +578,10 @@ const PagePolicy = {
  *  App._applyStatusDot). */
 const EXCHANGE_BLOCKED_NOTICE = "This exchange is blocked by the page's security policy; change it in Settings.";
 
-/** What the loading indicator says for each kind of work (App._applyBusy;
- *  the session's kinds are RnsClient.busy's). */
-const BUSY_SAYS = {
-    connecting: "Connecting",
-    sync: "Syncing with the RFed node",
-    pull: "Fetching messages",
-    stamp: "Preparing your address for the network (once)",
-};
-// How long the indicator stays after the last work ends, so that the step
-// from one kind to the next (a link's hello, then the run after it) does
-// not blink it off and on.
+// How long the status dot keeps pulsing after the session's last background
+// work ends (App._applyBusy), so that the step from one kind to the next (a
+// link's hello, then the run after it) does not stop the pulse and start it
+// again.
 const BUSY_LINGER_MS = 800;
 
 /** Whether this device's announces carry its network stamp, which nodes of
@@ -2983,7 +2976,7 @@ const RnsClient = {
     _onStatus: [], _onMsg: [],
     // What the session is busy with besides connecting, by kind ("sync",
     // "pull", "stamp"), with how many of each are running (busy): the
-    // loading indicator shows while any is (App._applyBusy).
+    // status dot pulses while any is (App._applyBusy).
     _busy: new Map(), _onBusy: [],
     // The Resources an outgoing message waits on: its progress (0.10 + 0.90
     // x fraction) and the send ceiling's deferral while one moves
@@ -8779,7 +8772,8 @@ const RnsClient = {
             });
         });
         this._rfedLinkPromises.set(key, promise);
-        // The loading indicator, until the node accepts its hello or it fails.
+        // Background work (the status dot's pulse) until the node accepts
+        // its hello or it fails.
         this.busyWith("sync", () => promise).catch(() => {});
         // The attempt's link, for a switch of the node in use while it is
         // still coming up (_rfedRetarget).
@@ -12542,7 +12536,6 @@ const App = {
         // worker, SessionWorker does it there: LXMF_BEHAVIOUR.md §11.1).
         if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
-        this._starting = true;
         this.render();
         this._wire();
         this._listenResize();
@@ -12550,19 +12543,8 @@ const App = {
         // In a tab that is a window onto the worker, connect() asks the worker
         // to start its session, if it has not (SessionViewBridge): the worker
         // registers with the exchange, under the session's lock.
-        try {
-            if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
-            else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
-        } finally {
-            this._started();
-        }
-    },
-
-    /** Start-up has reached the connection (whose status then keeps the
-     *  loading indicator on), or this tab is not the one to connect. */
-    _started() {
-        this._starting = false;
-        this._applyBusy();
+        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
     },
 
     _listenResize() {
@@ -12732,7 +12714,8 @@ const App = {
         const stopped = status === "stopped" ? RnsClient.exchangeStopped : null;
         const dot = document.getElementById("status-dot");
         if (dot && status) {
-            dot.className = `status-dot ${status}`;
+            // "busy": the session is at work in the background (_applyBusy).
+            dot.className = `status-dot ${status}${this._busyPulse ? " busy" : ""}`;
             dot.title = status === "blocked" ? EXCHANGE_BLOCKED_NOTICE : stopped ?? `RNS: ${status}`;
         }
         const banner = document.getElementById("exchange-blocked");
@@ -12756,33 +12739,17 @@ const App = {
         }
     },
 
-    /** The loading indicator (#busy, a bar along the top of the page): on
-     *  while the app starts (_starting) or connects, and while the session
-     *  syncs with its RFed node, pulls, or makes its network stamp
-     *  (RnsClient.busy). Its label says which, for a screen reader and on
-     *  hover. It is the page's own, outside #app, so a render() keeps it. */
+    /** The status dot's slow pulse while the session works in the
+     *  background: while it syncs with its RFed node, pulls, or makes its
+     *  network stamp (RnsClient.busy), and for BUSY_LINGER_MS after the last
+     *  of it ends. Only a green dot pulses for it (style.css
+     *  .status-dot.online.busy); a yellow one already pulses while it
+     *  connects. _applyStatusDot keeps the class when it redraws the dot. */
     _applyBusy() {
-        let bar = document.getElementById("busy");
-        if (!bar) {
-            bar = h("div", { id: "busy", className: "busy", role: "progressbar" });
-            bar.setAttribute("aria-hidden", "true");
-            document.body.prepend(bar);
-        }
-        const doing = [];
-        if (this._starting || RnsClient._status === "connecting") doing.push(BUSY_SAYS.connecting);
-        for (const reason of RnsClient._busy.keys()) doing.push(BUSY_SAYS[reason] ?? reason);
         clearTimeout(this._busyOff);
-        if (doing.length) {
-            bar.classList.add("on");
-            bar.removeAttribute("aria-hidden");
-            bar.setAttribute("aria-label", doing.join(", "));
-            bar.title = doing.join(", ");
-            return;
-        }
-        this._busyOff = setTimeout(() => {
-            bar.classList.remove("on");
-            bar.setAttribute("aria-hidden", "true");
-        }, BUSY_LINGER_MS);
+        if (RnsClient._busy.size) this._busyPulse = true;
+        else if (this._busyPulse) this._busyOff = setTimeout(() => { this._busyPulse = false; this._applyBusy(); }, BUSY_LINGER_MS);
+        document.getElementById("status-dot")?.classList.toggle("busy", Boolean(this._busyPulse));
     },
 
     // ===== SELECTIVE UPDATES =====
@@ -14710,15 +14677,10 @@ const App = {
     async _enterApp() {
         if (SESSION_HERE) sessionStartsWork();
         this.state.view = "main";
-        this._starting = true;
         this.render();
         this._wire();
-        try {
-            if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
-            else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
-        } finally {
-            this._started();
-        }
+        if (SESSION_HERE) await ActiveTab.start(() => RnsClient.connect());
+        else RnsClient.connect().catch((e) => console.error("RNS connect failed", e));
     },
 
     // ===== MODALS =====
@@ -16270,9 +16232,7 @@ const App = {
             this._applyStatusDot();
             this._syncGroupActions();
         });
-        // The loading indicator follows the status (connecting) and the
-        // session's work.
-        RnsClient.onStatus(() => this._applyBusy());
+        // The status dot pulses while the session works in the background.
         RnsClient.onBusy(() => this._applyBusy());
 
         // Incoming messages & proofs. Everything here is a targeted DOM patch:

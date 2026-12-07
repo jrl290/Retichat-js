@@ -78,7 +78,7 @@ export function compile(signature, env) {
 
 export const methodName = (signature) => signature.replace(/^async /, "").split("(")[0];
 
-/** RnsClient's count of its work for the loading indicator (busy,
+/** RnsClient's count of its work for the status dot's pulse (busy,
  *  busyWith), which the methods that sync and pull call on `this`. */
 const BUSY_METHODS = ["busy(reason, on)", "async busyWith(reason, work)"];
 

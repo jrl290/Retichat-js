@@ -1,19 +1,18 @@
 /**
- * The loading indicator: one bar along the top of the page while the app
- * starts or connects, and while the session syncs with its RFed node, pulls,
- * or makes its network stamp (App._applyBusy). The session counts its work
- * by kind (RnsClient.busy, busyWith) and tells its listeners when a kind
- * starts or stops; a tab that is a window onto the session's shared worker
- * hears that as the session's "busy" event, with the kinds in its state.
+ * The status dot's pulse for work in the background: a green dot pulses
+ * slowly while the session syncs with its RFed node, pulls, or makes its
+ * network stamp (App._applyBusy). The session counts its work by kind
+ * (RnsClient.busy, busyWith) and tells its listeners when a kind starts or
+ * stops; a tab that is a window onto the session's shared worker hears that
+ * as the session's "busy" event, with the kinds in its state.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { constValue, fn, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+import { constValue, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
-
-const BUSY_SAYS = constValue("BUSY_SAYS");
 
 function counter() {
     const self = { _busy: new Map(), _onBusy: [] };
@@ -58,7 +57,7 @@ test("a fetch from the propagation node counts as a pull while it runs", async (
 });
 
 test("the RFed link until the node takes its hello, the run after the hello, and the Distro and channel pulls count too", () => {
-    assert.match(methodBody("_ensureRfedLink()"), /this\._rfedLinkPromises\.set\(key, promise\);\n.*\n\s*this\.busyWith\("sync", \(\) => promise\)\.catch\(\(\) => \{\}\);/);
+    assert.match(methodBody("_ensureRfedLink()"), /this\._rfedLinkPromises\.set\(key, promise\);\n(.*\n)*?\s*this\.busyWith\("sync", \(\) => promise\)\.catch\(\(\) => \{\}\);/);
     assert.match(methodBody("_takeHello(link, hello, comingUp)"), /this\._rfedHelloRun = run;\n.*\n\s*this\.busyWith\("sync", \(\) => run\)\.catch\(\(\) => \{\}\);/);
     assert.match(methodBody("async _pullDistroMessages()"), /return await this\.busyWith\("pull", \(\) => pull\);/);
     const pullChannel = methodBody("async pullChannel(channelName)");
@@ -70,82 +69,66 @@ test("a tab onto the shared worker hears the session's work: its kinds in the st
     assert.equal(constValue("SESSION_EVENTS").busy, "_onBusy");
     assert.match(methodBody("state()"), /busy: \[\.\.\.RnsClient\._busy\.keys\(\)\],/);
     assert.match(methodBody("apply(state)"), /RnsClient\._busy = new Map\(\(state\.busy \?\? \[\]\)\.map\(\(reason\) => \[reason, 1\]\)\);/);
-    const wire = methodBody("_wire()");
-    assert.match(wire, /RnsClient\.onStatus\(\(\) => this\._applyBusy\(\)\);/);
-    assert.match(wire, /RnsClient\.onBusy\(\(\) => this\._applyBusy\(\)\);/);
+    assert.match(methodBody("_wire()"), /RnsClient\.onBusy\(\(\) => this\._applyBusy\(\)\);/);
+    // A tab that opens while the work runs, which hears no busy event for
+    // it, pulses from its first render.
     assert.match(methodBody("render()"), /this\._applyStatusDot\(\);\n\s*this\._applyBusy\(\);/);
 });
 
-test("start-up keeps the bar on until it reaches the connection, by either way in", () => {
-    for (const signature of ["async start()", "async _enterApp()"]) {
-        const body = methodBody(signature);
-        assert.match(body, /this\._starting = true;\n\s*this\.render\(\);/, signature);
-        assert.match(body, /\} finally \{\n\s*this\._started\(\);\n\s*\}/, signature);
-    }
-});
-
-/** A page with what _applyBusy touches: elements by id, classes, attributes, the body. */
+/** A page with the status dot, as _applyStatusDot and _applyBusy see it. */
 function page() {
-    const byId = new Map();
-    const prepended = [];
     class El {
-        constructor(tag) { this.tagName = tag.toUpperCase(); this.attrs = {}; this.title = ""; this._classes = new Set(); }
+        constructor() { this.title = ""; this._classes = new Set(); }
         set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
         get className() { return [...this._classes].join(" "); }
         get classList() {
-            return { add: (c) => this._classes.add(c), remove: (c) => this._classes.delete(c), contains: (c) => this._classes.has(c) };
+            return {
+                toggle: (c, on) => { if (on) this._classes.add(c); else this._classes.delete(c); },
+                contains: (c) => this._classes.has(c),
+            };
         }
-        setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") byId.set(String(v), this); }
-        removeAttribute(k) { delete this.attrs[k]; }
-        appendChild(c) { return c; }
     }
-    const document = {
-        createElement: (tag) => new El(tag),
-        createTextNode: (text) => ({ textContent: text }),
-        getElementById: (id) => byId.get(id) ?? null,
-        body: { prepend: (el) => prepended.push(el) },
-    };
-    return { document, prepended, h: fn("h", "tag, a={}, ...kids", { document }) };
+    const dot = new El();
+    return { dot, document: { getElementById: (id) => (id === "status-dot" ? dot : null) } };
 }
 
-test("the bar is on while the app starts or connects or the session works, says which, and goes a moment after the last", async () => {
+test("the dot pulses while the session works, keeps the pulse when it is drawn again, and stops a moment after the last work", async () => {
     const p = page();
-    const RnsClient = { _status: "offline", _busy: new Map() };
+    const RnsClient = { _status: "online", _busy: new Map() };
     const self = {};
-    install(self, { document: p.document, h: p.h, RnsClient, BUSY_SAYS, BUSY_LINGER_MS: 20 }, ["_applyBusy()"]);
+    install(self, { document: p.document, RnsClient, EXCHANGE_BLOCKED_NOTICE: constValue("EXCHANGE_BLOCKED_NOTICE"), BUSY_LINGER_MS: 20 },
+        ["_applyStatusDot()", "_applyBusy()"]);
 
-    self._starting = true;
+    self._applyStatusDot();
     self._applyBusy();
-    const bar = p.document.getElementById("busy");
-    assert.ok(bar, "made on first use");
-    assert.equal(bar.attrs.role, "progressbar");
-    assert.ok(bar.classList.contains("on"));
-    assert.equal(bar.attrs["aria-label"], "Connecting");
+    assert.equal(p.dot.className, "status-dot online", "no pulse while nothing runs");
 
-    self._starting = false;
-    RnsClient._status = "connecting";
-    self._applyBusy();
-    assert.ok(bar.classList.contains("on"), "connecting keeps it on");
-
-    RnsClient._status = "online";
-    RnsClient._busy = new Map([["sync", 1], ["pull", 1]]);
-    self._applyBusy();
-    assert.equal(bar.attrs["aria-label"], "Syncing with the RFed node, Fetching messages");
-    assert.equal(bar.title, bar.attrs["aria-label"]);
-
-    RnsClient._busy = new Map();
-    self._applyBusy();
-    assert.ok(bar.classList.contains("on"), "still on for a moment after the last work");
     RnsClient._busy = new Map([["stamp", 1]]);
     self._applyBusy();
+    assert.equal(p.dot.className, "status-dot online busy");
+    self._applyStatusDot();
+    assert.equal(p.dot.className, "status-dot online busy", "drawn again (a status change, a render): still pulsing");
+
+    RnsClient._busy = new Map();
+    self._applyBusy();
+    assert.ok(p.dot.classList.contains("busy"), "still pulsing for a moment after the last work");
+    RnsClient._busy = new Map([["pull", 1]]);
+    self._applyBusy();
     await sleep(40);
-    assert.ok(bar.classList.contains("on"), "work that started within the moment kept it on");
-    assert.equal(bar.attrs["aria-label"], BUSY_SAYS.stamp);
+    assert.ok(p.dot.classList.contains("busy"), "work that started within the moment kept it pulsing");
 
     RnsClient._busy = new Map();
     self._applyBusy();
     await sleep(40);
-    assert.ok(!bar.classList.contains("on"));
-    assert.equal(bar.attrs["aria-hidden"], "true");
-    assert.equal(p.prepended.length, 1, "one bar, made once, on the page outside #app");
+    assert.equal(p.dot.className, "status-dot online");
+    self._applyStatusDot();
+    assert.equal(p.dot.className, "status-dot online", "drawn again, it stays still");
+});
+
+test("only a green dot pulses for the work, slower and shallower than a dot that is connecting", () => {
+    const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+    assert.match(css, /\.status-dot\.online\.busy \{ animation: pulse-dot-soft 2\.4s ease-in-out infinite; \}/);
+    assert.match(css, /@keyframes pulse-dot-soft \{\n\s*0%, 100% \{ opacity: 1; \}\n\s*50% \{ opacity: 0\.45; \}\n\}/);
+    assert.match(css, /\.status-dot\.connecting \{ background: var\(--warning\); animation: pulse-dot 1\.2s ease-in-out infinite; \}/);
+    assert.match(css, /@keyframes pulse-dot \{\n\s*0%, 100% \{ opacity: 1; \}\n\s*50% \{ opacity: 0\.35; \}\n\}/);
 });
