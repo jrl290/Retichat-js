@@ -93,7 +93,9 @@ Stock LXMF 1.1.1 and RNS 1.5.2 in the workspace's `.venv` were used only
 as packages: `lxmd --help`, `lxmd --exampleconfig` and `rnsd --help` for how
 to run them, and their public API, as their documentation gives it, written
 from memory in `lxmf-tests/e2e/peer.py`. Neither their source nor their
-documentation was opened. The RFed spec (`~/Offline/Reticulum/RFed/spec/`),
+documentation was opened. Stock RNS 1.6.2 and LXMF 1.3.2, in an environment
+of their own, were used the same way on 2026-12-16, as the programs of the
+end-to-end run. The RFed spec (`~/Offline/Reticulum/RFed/spec/`),
 which this work may read, was not needed and was not opened.
 
 The end-to-end run uses Reticulum-post's `php/src` and

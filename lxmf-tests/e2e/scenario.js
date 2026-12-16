@@ -2,12 +2,13 @@
 // Copyright (c) 2026 jrl290
 //
 // The LXMF end-to-end scenario: the web client's LXMF code, through a PHP
-// node and a stock rnsd 1.5.2 with PostInterface, against a stock LXMF
-// 1.1.1 peer (peer.py) and a stock lxmd propagation node. The same module
-// runs under Node (run.js) and in a real browser page (page.html). `peer` is
-// the peer's control: `command(obj)` and `next(event, { where, seconds })`.
+// node and a stock rnsd with PostInterface, against a stock LXMF peer
+// (peer.py) and a stock lxmd propagation node, all of the versions run.js
+// finds in its Python environment. The same module runs under Node (run.js)
+// and in a real browser page (page.html). `peer` is the peer's control:
+// `command(obj)` and `next(event, { where, seconds })`.
 
-import { Endpoint, Identity, bytes } from '../../lib/reticulum/index.js';
+import { Endpoint, Identity, bytes, takeStampOff } from '../../lib/reticulum/index.js';
 import { sha256 } from '../../lib/reticulum/crypto.js';
 import { PostInterface } from '../../lib/post/post_interface.js';
 import { LxmfClient, deliveryAppData, memoryStore, withStamp } from '../../lib/lxmf/index.js';
@@ -15,6 +16,9 @@ import { MESSAGE_STAMP_ROUNDS, stampValue, ticketStamp, workblock } from '../../
 import { Field } from '../../lib/lxmf/fields.js';
 
 const STEP_SECONDS = 60; // a bound that turns a step that never ends into a failure, never a pass
+// The same, for a stock program's first announce: RNS 1.6.2 sends it once it
+// has found the destination's stamp, a search with no upper limit to its time.
+const FIRST_ANNOUNCE_SECONDS = 600;
 const hex = bytes.toHex;
 const utf8 = bytes.utf8;
 const text = (b) => new TextDecoder().decode(b);
@@ -103,29 +107,34 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
 
   const ready = await peer.next('ready', { seconds: 60 });
   const peerAddress = ready.destination;
-  const nodeAnnounce = await peer.next('node_announce', { seconds: 90 });
+  say(`stock RNS ${ready.rns}, LXMF ${ready.lxmf}`);
+  const nodeAnnounce = await peer.next('node_announce', { seconds: FIRST_ANNOUNCE_SECONDS });
   const nodeAddress = nodeAnnounce.destination;
   await peer.command({ cmd: 'announce' });
   await peer.next('announced');
 
-  // The web client: a signed registration, its lxmf.delivery with ratchets, its announce.
+  // The web client: a signed registration, its lxmf.delivery with ratchets,
+  // its announce. That carries its stamp, without which RNS 1.6.2 drops it;
+  // 1.5.2 hands the stamp on as the end of the app data.
   const identity = await Identity.create();
   const endpoint = new Endpoint({ log });
   const iface = new PostInterface({ url, identity, log });
   endpoint.attach(iface);
   const lxmf = new LxmfClient({ endpoint, identity, store: memoryStore(), displayName: 'Browser' });
   await lxmf.start();
+  await lxmf.delivery.makeStamp();
   lxmf.announceWith(iface);
   const up = next(iface, 'up');
   iface.start();
   await within(up, 'the registration and the first exchange');
   const heard = await peer.next('delivery_announce', { where: (e) => e.destination === lxmf.addressHex });
-  expect(heard.app_data === hex(deliveryAppData('Browser')), "the stock peer heard the web client's announce: [name, nil, []]", heard.app_data);
+  const { appData: heardAppData } = takeStampOff(bytes.fromHex(heard.app_data), lxmf.delivery.stampMaterial);
+  expect(hex(heardAppData) === hex(deliveryAppData('Browser')), "the stock peer heard the web client's announce: [name, nil, []]", heard.app_data);
 
   // Learning the peer's key and the node's costs, by path requests.
   const peerKnown = next(endpoint, 'announce', (a) => hex(a.destinationHash) === peerAddress);
   await endpoint.requestPath(bytes.fromHex(peerAddress));
-  await within(peerKnown, "the answer to a path request for the peer's address");
+  await within(peerKnown, "the answer to a path request for the peer's address", FIRST_ANNOUNCE_SECONDS);
   await lxmf.setPropagationNode(bytes.fromHex(nodeAddress));
   const nodeCosts = next(lxmf, 'node');
   await endpoint.requestPath(bytes.fromHex(nodeAddress));

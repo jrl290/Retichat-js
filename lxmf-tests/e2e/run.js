@@ -9,17 +9,23 @@
 //
 // It starts, each in its own folder under one work folder:
 //   - a PHP node: a copy of Reticulum-post's php/src under `php -S`, on SQLite;
-//   - a stock rnsd 1.5.2 with Reticulum-post's PostInterface (poll mode)
-//     joining it to the node, and a TCP server interface;
-//   - a stock LXMF 1.1.1 peer (peer.py) and a stock lxmd propagation node,
-//     each on its own RNS config folder, through rnsd.
+//   - a stock rnsd with Reticulum-post's PostInterface (poll mode) joining it
+//     to the node, and a TCP server interface;
+//   - a stock LXMF peer (peer.py) and a stock lxmd propagation node, each on
+//     its own RNS config folder, through rnsd.
 // Then it runs scenario.js against them, and stops everything.
 //
 // Environment: RETICULUM_POST (a Reticulum-post checkout, for php/src and
 // PostInterface.py; by default ../Reticulum-post), E2E_DIR (the work
 // folder; a new temporary one by default), RETICULUM_VENV (the Python
-// environment with rns 1.5.2 and lxmf 1.1.1; by default ../.venv),
-// PHP_BINARY (default `php`). No RNS instance ever uses ~/.reticulum.
+// environment whose rns and lxmf the run uses; by default ../.venv; nothing
+// is written to it), PHP_BINARY (default `php`). No RNS instance ever uses
+// ~/.reticulum.
+//
+// Every check passes with rns 1.5.2 and lxmf 1.1.1. With rns 1.6.2 and lxmf
+// 1.3.2 the run stops at opp-largest, 295 bytes of content that the stock
+// peer is told to send opportunistically: lxmf 1.3.2 does that up to 287
+// bytes, and sends this one over a link.
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -55,7 +61,7 @@ function freePort() {
 
 function start(name, command, args, { cwd = work, env = {}, pipeStdout = false } = {}) {
   const out = createWriteStream(path.join(work, `${name}.log`));
-  const child = spawn(command, args, { stdio: [pipeStdout ? 'pipe' : 'ignore', 'pipe', 'pipe'], cwd, env: { ...process.env, PYTHONUNBUFFERED: '1', ...env } });
+  const child = spawn(command, args, { stdio: [pipeStdout ? 'pipe' : 'ignore', 'pipe', 'pipe'], cwd, env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1', ...env } });
   if (!pipeStdout) child.stdout.pipe(out);
   child.stderr.pipe(out);
   child.on('exit', (code, signal) => out.write(`\n[exited: code ${code}, signal ${signal}]\n`));
@@ -236,7 +242,7 @@ async function main() {
   checkPostInterfaceLoaded(rnsdDir, path.join(post, 'python', 'RNS', 'Interfaces', 'PostInterface.py'));
 
   // The stock LXMF peer, then lxmd, whose start announce the peer hears.
-  const peerChild = start('peer', path.join(venv, 'bin', 'python'), ['-I', path.join(here, 'peer.py'), path.join(work, 'peer'), String(tcpPort)], { pipeStdout: true });
+  const peerChild = start('peer', path.join(venv, 'bin', 'python'), ['-I', '-B', path.join(here, 'peer.py'), path.join(work, 'peer'), String(tcpPort)], { pipeStdout: true });
   const peer = new PeerControl(peerChild, path.join(work, 'peer-events.log'));
   await peer.next('ready', { seconds: 60 }).then((e) => {
     peer.events.unshift(e); // the scenario reads it too
@@ -260,7 +266,7 @@ async function main() {
     const page = servePage(pagePort, peer, nodeUrl);
     const pageUrl = `http://127.0.0.1:${pagePort}/lxmf-tests/e2e/page.html`;
     console.log(`open this page in a browser: ${pageUrl}`);
-    outcome = await Promise.race([page.result, new Promise((r) => setTimeout(() => r({ error: 'the page sent no result within 20 minutes' }), 20 * 60 * 1000))]);
+    outcome = await Promise.race([page.result, new Promise((r) => setTimeout(() => r({ error: 'the page sent no result within 40 minutes' }), 40 * 60 * 1000))]);
     page.server.close();
   } else {
     const { runScenarioOnce } = await import('./scenario.js');

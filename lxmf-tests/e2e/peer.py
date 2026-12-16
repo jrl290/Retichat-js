@@ -2,10 +2,10 @@
 # Copyright (c) 2026 jrl290
 #
 # The stock LXMF peer of the LXMF end-to-end run (lxmf-tests/e2e/run.js). It
-# uses only LXMF 1.1.1's and RNS 1.5.2's public API, as an application would:
-# one delivery address, which sends and receives in every way, and syncs
-# from the propagation node. Commands come as JSON lines on stdin; what
-# happens goes out as JSON lines on stdout.
+# uses only LXMF's and RNS's public API, as an application would: one
+# delivery address, which sends and receives in every way, and syncs from the
+# propagation node. Commands come as JSON lines on stdin; what happens goes
+# out as JSON lines on stdout.
 #
 #   python -I peer.py <work folder> <rnsd's TCP port>
 
@@ -92,7 +92,7 @@ def main():
     RNS.Transport.register_announce_handler(Announces("lxmf.propagation", "node_announce"))
     RNS.Transport.register_announce_handler(Announces("lxmf.delivery", "delivery_announce"))
 
-    say("ready", destination=me.hash.hex(), identity=identity.hash.hex())
+    say("ready", rns=RNS.__version__, lxmf=LXMF.__version__, destination=me.hash.hex(), identity=identity.hash.hex())
 
     def recipient(hex_hash):
         h = bytes.fromhex(hex_hash)

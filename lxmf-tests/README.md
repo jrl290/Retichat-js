@@ -89,8 +89,14 @@ From the repository root:
 | Command | What it runs |
 |---|---|
 | `node --test --test-force-exit lxmf-tests/*.test.js` | the vectors, byte for byte, and the rules they do not pin |
-| `node lxmf-tests/e2e/run.js` | the end-to-end run: a local PHP node (`php -S`, SQLite), stock `rnsd` 1.5.2 with `PostInterface`, a stock LXMF 1.1.1 peer and a stock `lxmd` propagation node, each in its own folder; `RETICULUM_POST` (a Reticulum-post checkout, for `php/src` and `PostInterface.py`), `RETICULUM_VENV`, `PHP_BINARY` and `E2E_DIR` set where they are |
+| `node lxmf-tests/e2e/run.js` | the end-to-end run: a local PHP node (`php -S`, SQLite), stock `rnsd` with `PostInterface`, a stock LXMF peer and a stock `lxmd` propagation node, each in its own folder; `RETICULUM_POST` (a Reticulum-post checkout, for `php/src` and `PostInterface.py`), `RETICULUM_VENV`, `PHP_BINARY` and `E2E_DIR` set where they are |
 | `node lxmf-tests/e2e/run.js --browser` | the same, with the scenario in a browser page whose address it prints |
+
+The end-to-end run uses the RNS and LXMF of `RETICULUM_VENV`, and says which
+those are. Every check passes with RNS 1.5.2 and LXMF 1.1.1. With RNS 1.6.2
+and LXMF 1.3.2 one does not, and the run stops there: LXMF 1.3.2 sends at
+most 287 bytes of content opportunistically, where 1.1.1 sends 295, so the
+largest opportunistic message asked of the stock peer comes over a link.
 
 An end-to-end case that fails outside the web client's code is reported as a
 finding, with the gateway's refusals and drops of packets too long for the
