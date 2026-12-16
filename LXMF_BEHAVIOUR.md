@@ -573,6 +573,28 @@ propagated copy follows as §6.3 says. Stock LXMF sends directly unless the
 application asks for opportunistic delivery, and when the content is over
 295 bytes it sends directly even then.
 
+**Our rule** (a route first). What is sent to a recipient that no node on the
+way has a route to is dropped, and nothing says so. The browser's node has no
+route when the recipient's key came from a link, a QR code or a group's
+invite, and nodes forget routes: a node of 1.6.2, and the browser's own node,
+drop one that nothing used 105 minutes after the announce that made it. So the
+client looks first when an announce of the recipient last arrived here
+(R§6.3). When that was less than 60 minutes ago, or a link to the recipient is
+up, the direct attempt goes as above. Otherwise the client asks for the path
+(R§6.4), and the direct attempt goes when the recipient's announce arrives.
+
+- The waits of §6.3 run from when the send starts, as ever. So for a recipient
+  nobody answers for, the propagated copy goes after the same 5 seconds, or 1.
+- An announce that comes within 15 seconds of the request still starts the
+  direct attempt of a message that is not delivered yet, its propagated copy
+  gone or not. A recipient across a LoRa hop can take that long to answer, and
+  one that gets both copies keeps one.
+- When none has come by then, the direct attempt has failed: no route to the
+  recipient is known. With no propagation node set, that fails the message.
+- Messages that wait for the same recipient share one request. A later one
+  asks again, once the 15 seconds are over.
+- A message to a Distro Address goes only through the node, and asks nothing.
+
 ## 7. Receiving
 
 ### 7.1 An opportunistic message
