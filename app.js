@@ -237,6 +237,8 @@ const DEFAULT_CONFIG = {
     rfedNodePubKey: "",
 
     interfaceName: "Retichat Web",
+    // How often the page looks whether an announce is due (LXMF_BEHAVIOUR.md
+    // §4.1; RnsClient._tick). An idle page announces once in 65 to 70 minutes.
     announceIntervalMs: 300000,
 };
 // RFed-over-PostInterface can require multiple one-second exchange cycles.
@@ -652,7 +654,8 @@ const NAME_HASH = Object.freeze({
  * tickets senders gave in "outbound_tickets" ({source: [expires, ticket
  * hex]}); the delivery address's ratchets in "ratchets_<address>", RNS's
  * ratchet file as base64 (OwnRatchets); its propagation node in
- * "lxmf_node".
+ * "lxmf_node"; the record of its last announce (LXMF_BEHAVIOUR.md §4.1) in
+ * "announce_record", beside the network stamp's "announce_stamp".
  */
 function lxmfStore(ownDest) {
     return {
@@ -675,6 +678,7 @@ function lxmfStore(ownDest) {
                     return blob ? toHex(asLibraryRatchetStore(blob)) : null;
                 }
                 case "lxmf.node": return sGet("lxmf_node");
+                case "lxmf.announce_record": return sGet("announce_record");
                 default: return sGet(`lxmf_${key}`);
             }
         },
@@ -693,6 +697,7 @@ function lxmfStore(ownDest) {
                     return;
                 }
                 case "lxmf.node": sSet("lxmf_node", value); return;
+                case "lxmf.announce_record": sSet("announce_record", value); return;
                 default: sSet(`lxmf_${key}`, value);
             }
         },
@@ -4188,24 +4193,31 @@ const RnsClient = {
 
     /**
      * The announce interval came round (connect() arms it, disconnect()
-     * clears it): announce, then tell the onTick listeners. It is the page's
-     * one interval; a listener rides on it rather than arming a timer of
-     * its own. The UI checks the date markers' day here (_checkDayTurn), so
-     * a tab left open and idle across midnight relabels within one interval
-     * (announceIntervalMs, 300 s by default). The phones relabel on the
-     * OS's date-change events (iOS ConversationView.swift
-     * NSCalendarDayChanged, Android DayMarkerUi.kt ACTION_DATE_CHANGED);
-     * the browser has none. The listeners run whether or not the announce
-     * went out.
+     * clears it): look whether an announce is due, then tell the onTick
+     * listeners. It is the page's one interval; a listener rides on it
+     * rather than arming a timer of its own. The UI checks the date
+     * markers' day here (_checkDayTurn), so a tab left open and idle across
+     * midnight relabels within one interval (announceIntervalMs, 300 s by
+     * default). The phones relabel on the OS's date-change events (iOS
+     * ConversationView.swift NSCalendarDayChanged, Android DayMarkerUi.kt
+     * ACTION_DATE_CHANGED); the browser has none. The listeners run whether
+     * or not an announce went out.
      */
     _tick() {
         this._announce();
         this._onTick.forEach(fn => fn());
     },
 
-    _announce() {
+    /**
+     * Announces this device's lxmf.delivery when an announce is due and the
+     * limit lets it go (LXMF_BEHAVIOUR.md §4.1): lib/lxmf decides, by its
+     * record of the last one (lxmfStore, "announce_record"). Asked when the
+     * exchange registers, when the network stamp is made, and at each
+     * announce interval. With `force` (the harness) it announces, due or
+     * not; that one counts in the record too.
+     */
+    _announce(force = false) {
         if (!this._lxmf) return;
-        // Check if any interface is ready
         // The exchange: ready once registered, unless its last exchange
         // failed (a down interface refuses what it is given).
         const iface = this._iface;
@@ -4218,7 +4230,8 @@ const RnsClient = {
         // [announce_name | nil, nil, []]: the Announce Display Name only
         // when the user has set one (DISPLAY_NAMES.md §2.2; LXMF_BEHAVIOUR.md §4.1).
         this._lxmf.displayName = OwnNames.announce;
-        this._lxmf.announce().catch((e) => console.warn("[rns] announce error", e.message));
+        const announced = force ? this._lxmf.announce() : this._lxmf.announceIfDue(iface);
+        announced.catch((e) => console.warn("[rns] announce error", e.message));
     },
 
     /** The network stamp kept for `dest` (storage "announce_stamp"), when it
@@ -4241,9 +4254,9 @@ const RnsClient = {
      * identity, else one searched for now in the background, on the
      * session's thread in slices that let everything else run, and kept.
      * Each try is a fresh chance, so a search that a disconnect() stops
-     * starts over at the next announce at no cost on average. While
-     * SEND_ANNOUNCE_STAMP is on, the destination uses the stamp, and a stamp
-     * just made is announced at once.
+     * starts over at the next _announce() at no cost on average, whether
+     * an announce is due then or not. While SEND_ANNOUNCE_STAMP is on, the
+     * destination uses the stamp, and a stamp just made is announced at once.
      */
     async _stampOwnDestination() {
         const lxmf = this._lxmf;
@@ -5141,12 +5154,13 @@ const RnsClient = {
 
     /**
      * §2.2: a new Announce Display Name goes into the app_data of every
-     * delivery destination at once. The device's next announce carries it;
-     * the distro's announce is the one RFed replays, so it is handed over
-     * again now.
+     * delivery destination at once. The device's next announce carries it,
+     * and the new name makes one due at the next announce interval; the
+     * distro's announce is the one RFed replays, so it is handed over again
+     * now.
      */
     applyAnnounceName() {
-        // lib/lxmf reads it at each announce (LXMF_BEHAVIOUR.md §4.1).
+        // lib/lxmf reads it at each look (LXMF_BEHAVIOUR.md §4.1).
         if (this._lxmf) this._lxmf.displayName = OwnNames.announce;
         // RFed.md §5.2: a new announce is handed in whenever what it says
         // changes. With no link up, the next hello finds it changed
@@ -8363,9 +8377,12 @@ const RnsClient = {
         }
     },
 
-    /** A path request (lib/reticulum) for `hex`, an address; its failure said. */
+    /** A path request (lib/reticulum) for `hex`, an address, sent once its
+     *  stamp is found; its failure said, unless disconnect() stopped it. */
     _requestPath(hex, what = hex.slice(0, 12)) {
-        this._endpoint?.requestPath(fromHex(hex)).catch((e) => console.warn(`[retichat] Path request for ${what} failed: ${e.message}`));
+        this._endpoint?.requestPath(fromHex(hex)).catch((e) => {
+            if (e?.code !== "cancelled") console.warn(`[retichat] Path request for ${what} failed: ${e.message}`);
+        });
     },
 
     /** The public key (hex) of the RFed node `node`, from its announce
@@ -11601,9 +11618,11 @@ const RnsClient = {
         this._stopWhy = null;
         if (this._annTimer) { clearInterval(this._annTimer); this._annTimer = null; }
         // The network stamp's search is this connection's: the next one's
-        // first announce starts it again (_stampOwnDestination).
+        // first _announce() starts it again (_stampOwnDestination).
         this._stampSearch?.abort();
         this._stampSearch = null;
+        // The path requests still waiting for their stamps are not sent.
+        this._endpoint?.stop();
         // A stopped tab (taken over by another, or reconnecting) re-drives
         // nothing: no page events, and no persistent link re-opens. The
         // links below close as INITIATOR_CLOSED, which never re-opens, and
@@ -16417,8 +16436,8 @@ window.RetichatTest = {
         };
     },
 
-    /** Announce lxmf.delivery. */
-    announce() { RnsClient._announce(); return true; },
+    /** Announce lxmf.delivery now, due or not (LXMF_BEHAVIOUR.md §4.1). */
+    announce() { RnsClient._announce(true); return true; },
 
     /** Register a peer's public key so we can address it without an announce.
      *  With no key supplied, request the path the way the UI add-contact flow

@@ -111,13 +111,13 @@ test("app.js announces only lxmf.delivery, hears only rfed.link of RFed's addres
     // The announce: lib/lxmf's client's own (lxmf.delivery), and nothing else.
     let announced = 0;
     const self = {
-        _lxmf: { announce: async () => { announced++; } },
+        _lxmf: { announceIfDue: async (iface) => { assert.equal(iface, self._iface); announced++; } },
         _iface: { isRegistered: true, isDown: false },
         _stampOwnDestination() {},
     };
-    compile("_announce()", { console: { log() {}, warn() {} }, OwnNames: { announce: null } })(self)();
-    assert.equal(announced, 1, "one announce, the client's");
-    assert.deepEqual(methodBody("_announce()").match(/\.announce\(/g), [".announce("], "and no other destination is announced");
+    compile("_announce(force = false)", { console: { log() {}, warn() {} }, OwnNames: { announce: null } })(self)();
+    assert.equal(announced, 1, "one look, the client's");
+    assert.deepEqual(methodBody("_announce(force = false)").match(/[\w.]+\.announce\w*\(/g), ["this._lxmf.announce(", "this._lxmf.announceIfDue("], "and no other destination is announced");
 
     // The announces heard: the endpoint's one listener tells them apart by
     // name, and RFed's only address is rfed.link (RFed.md §2).

@@ -56,6 +56,10 @@ For announces made only when one is due (branch `rns-1.6-complete`,
 - then `announce_app_data.test.mjs` at the root, two of whose tests call the
   client's `announce()`.
 
+After that code was committed, the same session read `app.js` to call it
+there. What it changed here since is one removal: the client's `announced`
+option, which `app.js` did not need.
+
 From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
 a stamp, done just before by the same session. The private key and the stamp
 in `announce_record.test.js` are those of `announce_stamp` in its

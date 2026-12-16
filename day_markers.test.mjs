@@ -517,8 +517,8 @@ test("an idle tab left open across midnight relabels on the announce interval's 
     self._dayStamp = dayStamp(device.deviceDayContext());
 
     // The client as connect() runs it: _tick() is what the interval calls.
-    let announces = 0;
-    const rns = { _onTick: [], _announce() { announces++; } };
+    let looks = 0;
+    const rns = { _onTick: [], _announce() { looks++; } };
     install(rns, {}, ["_tick()"]);
     const registered = {};
     const recorder = (owner) => new Proxy({}, { get: (_, name) => (f) => { registered[`${owner}.${String(name)}`] = f; } });
@@ -530,11 +530,11 @@ test("an idle tab left open across midnight relabels on the announce interval's 
     assert.equal(rns._onTick.length, 1, "_wire() listens to the tick");
 
     rns._tick();
-    assert.equal(announces, 1, "the tick still announces");
+    assert.equal(looks, 1, "the tick looks whether an announce is due");
     assert.equal(markerOf(rowsOf(stores.list)[0]), "Today", "the same day: unchanged");
     device.clock.now = at(NY, 2026, 10, 1, 0, 3);
     rns._tick();
-    assert.equal(announces, 2);
+    assert.equal(looks, 2);
     assert.equal(markerOf(rowsOf(stores.list)[0]), "Yesterday", "the first tick after midnight relabels the open list");
     assert.equal(stores.list.children.length, 1, "in place: still one row");
 

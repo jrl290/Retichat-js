@@ -692,6 +692,7 @@ test("a queued message storage cannot keep is refused, so it stays in the compos
 test("disconnect resets initialization and the page's hooks, closes every link, and settles once the interface's last send has", async () => {
     const c = makeClient({ methods: ["disconnect()", "_unhookPageLifecycle()"], env: { clearInterval() {}, clearTimeout() {} } });
     const closed = [];
+    let stopped = 0;
     const links = [{ close() { closed.push("a"); } }, { close() { closed.push("b"); throw new Error("already closed"); } }];
     Object.assign(c.self, {
         _annTimer: null, _stopReasons: new WeakMap(), _nodesHeard: { clear() {} }, _backupRefused: new Set(), _rfedVisits: new Set(),
@@ -703,7 +704,7 @@ test("disconnect resets initialization and the page's hooks, closes every link, 
         _propagationInitialized: true, _initialized: true,
         _rfedReopenArmed: new Set(["link"]),
         _distroPullInFlight: Promise.resolve([]), _pageHooks: null,
-        _endpoint: { links: () => links },
+        _endpoint: { links: () => links, stop() { stopped++; } },
         _cfg: { propagationNodePubKey: "a".repeat(128), propagationNodeHash: "b".repeat(32) },
     });
     const removed = [];
@@ -728,6 +729,7 @@ test("disconnect resets initialization and the page's hooks, closes every link, 
         "not settled while the interface's last send runs");
     assert.deepEqual([c.self._endpoint, c.self._iface, c.self._lxmf], [null, null, null]);
     assert.deepEqual(closed, ["a", "b"], "every link of the endpoint closed, one that throws included");
+    assert.equal(stopped, 1, "the endpoint's path requests stopped");
     assert.deepEqual(removed, ["online", "visibilitychange"], "the page events are unhooked: a stopped tab re-drives nothing");
     assert.equal(c.self._pageHooks, null);
     assert.equal(c.self._rfedReopenArmed.size, 0, "no persistent link re-opens after disconnect");

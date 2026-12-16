@@ -540,6 +540,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
             return known;
         })()),
         links: () => [],
+        stop() {},
         openLink: (hash, options) => {
             const link = rfedLink(`link${links.length + 1}`, { shipped: true });
             Object.assign(link, { state: LinkState.PENDING, openedTo: toHex(hash), options });

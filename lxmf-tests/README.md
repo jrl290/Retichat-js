@@ -38,8 +38,7 @@ of the last announce), `filter`
 peekFields }`: 'source' keeps the source, 'group' lets a Group message in,
 false drops the message unread and unproved), `accept` (`({ message,
 validity, method, kept })`: false refuses a message before its proof),
-`displayName` (the Announce Display Name; empty by default), `announced` (an
-`AnnounceRecord`, to keep that record elsewhere than in `store`).
+`displayName` (the Announce Display Name; empty by default).
 
 | Member | What it does |
 |---|---|

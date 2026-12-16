@@ -71,7 +71,7 @@ test("with an Announce Display Name the first element is that name as bin, at it
 test("app.js hands the client the Announce Display Name, and only that name", () => {
     assert.doesNotMatch(app, /_lxmf\??\.announce\([^)]/, "no name passed to announce() itself");
     assert.match(app, /new LxmfClient\(\{[\s\S]{0,400}?displayName: OwnNames\.announce,/, "the client is made with it");
-    assert.match(app, /this\._lxmf\.displayName = OwnNames\.announce;\n\s+this\._lxmf\.announce\(\)/, "set before each announce");
+    assert.match(app, /this\._lxmf\.displayName = OwnNames\.announce;\n\s+const announced = force \? this\._lxmf\.announce\(\) : this\._lxmf\.announceIfDue\(iface\);/, "set before each look and each announce");
     const apply = app.slice(app.indexOf("\n    applyAnnounceName() {"));
     assert.match(apply.slice(0, 600), /if \(this\._lxmf\) this\._lxmf\.displayName = OwnNames\.announce;/, "a change applies at once");
     assert.doesNotMatch(app, /displayName(:| =) OwnNames\.(message|channel)/, "never the message or channel name");

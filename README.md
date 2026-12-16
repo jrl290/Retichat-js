@@ -94,6 +94,11 @@ Node A                               Node B
 }
 ```
 
+`announceIntervalMs` is how often the page looks whether an announce of its
+address is due, not how often it announces. An announce is due for a new
+interface id, name or network stamp, or 65 minutes after the last one
+(`LXMF_BEHAVIOUR.md` §4.1).
+
 ## Structure
 
 ```

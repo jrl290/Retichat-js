@@ -142,8 +142,9 @@ async function init(exchangeUrl) {
     }
   });
 
-  // The client announces each time the exchange registers; the console's
-  // timer repeats it every 15 s.
+  // The client looks whether an announce is due each time the exchange
+  // registers and every 300 s; the console's timer announces every 15 s, due
+  // or not.
   lxmf.announceWith(iface);
   iface.start();
   log('✅ <b>READY</b>', 'ok');

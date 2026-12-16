@@ -163,7 +163,7 @@ async function page({
     const self = {
         ...withoutBackup(),
         // The connection: its endpoint (lib/reticulum), which holds no links of lib/lxmf's here.
-        _endpoint: { name: "connection 1", links: () => [] },
+        _endpoint: { name: "connection 1", links: () => [], stop() {} },
         _stopReasons: new WeakMap(),
         _cfg: { rfedNodeHash: NODE, propagationNodeHash: "cd".repeat(16), propagationNodePubKey: "ef".repeat(64) },
         _rfedLinks: new Map([["link", link]]),

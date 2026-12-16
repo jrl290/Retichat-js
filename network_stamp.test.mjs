@@ -10,11 +10,14 @@
  * hash, the 90 bytes of material, and a stamp worth 25 over them, which the
  * library's own isWorth judges. The search is a stand-in too: the library's
  * own tests run real searches.
+ *
+ * Last, what a disconnect() leaves of the path requests that still wait for
+ * their stamps (§13.4).
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fromHex, toHex } from "./lib/reticulum/bytes.js";
-import { isWorth, ANNOUNCE_STAMP_COST, ReticulumError } from "./lib/reticulum/index.js";
+import { Endpoint, isWorth, ANNOUNCE_STAMP_COST, ReticulumError } from "./lib/reticulum/index.js";
 import { constValue, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
@@ -144,8 +147,33 @@ test("a disconnect stops the search: nothing is kept, the bar's count ends, noth
     assert.deepEqual(c.store.get("announce_stamp"), { destination: BOB.hash, stamp: BOB.stamp });
 });
 
-test("announces carry the stamp; each announce sees to the stamp first; a disconnect stops the search", () => {
+test("announces carry the stamp; _announce() sees to the stamp and the name first; a disconnect stops the search", () => {
     assert.equal(constValue("SEND_ANNOUNCE_STAMP"), true, "nodes of Reticulum 1.6.2 drop an announce without a stamp");
-    assert.match(methodBody("_announce()"), /this\._stampOwnDestination\(\);\n(\s*\/\/.*\n)*\s*this\._lxmf\.displayName = OwnNames\.announce;\n\s*this\._lxmf\.announce\(\)/);
+    assert.match(methodBody("_announce(force = false)"), /this\._stampOwnDestination\(\);\n(\s*\/\/.*\n)*\s*this\._lxmf\.displayName = OwnNames\.announce;\n\s*const announced = force \? this\._lxmf\.announce\(\) : this\._lxmf\.announceIfDue\(iface\);/);
     assert.match(methodBody("disconnect()"), /this\._stampSearch\?\.abort\(\);\n\s*this\._stampSearch = null;/);
+});
+
+test("a path request that waits for its stamp when disconnect() stops the endpoint is neither sent nor called failed; one the exchange refuses is called so", async () => {
+    const endpoint = new Endpoint({ log() {} });
+    const sent = [];
+    let down = false;
+    endpoint.attach({ connect() {}, send(raw) { if (down) throw new Error("down"); sent.push(raw); } });
+    const warnings = [];
+    const self = install({ _endpoint: endpoint }, { fromHex, console: { warn: (line) => warnings.push(line) } }, ["_requestPath(hex, what = hex.slice(0, 12))"]);
+    const ask = async (hex, then = () => {}) => {
+        self._requestPath(hex);
+        then();
+        await endpoint.idle();
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    await ask("11".repeat(16));
+    assert.equal(sent.length, 1);
+    down = true;
+    await ask("22".repeat(16));
+    assert.deepEqual(warnings, ["[retichat] Path request for 222222222222 failed: the interface refused the packet: down"]);
+    down = false;
+    await ask("33".repeat(16), () => endpoint.stop());
+    assert.equal(sent.length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(methodBody("disconnect()"), /this\._endpoint\?\.stop\(\);/);
 });
