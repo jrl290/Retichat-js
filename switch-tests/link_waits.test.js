@@ -20,6 +20,7 @@ import { Medium } from '../lxmf-tests/helpers.js';
 // or a promise.
 async function linked(answer) {
   const medium = new Medium();
+  medium.silent = true; // the tests say what the interface reports
   const node = medium.add('node');
   const client = medium.add('client');
   const destination = await node.endpoint.addDestination(await Identity.create(), 'rfed.node', { acceptLinks: true });

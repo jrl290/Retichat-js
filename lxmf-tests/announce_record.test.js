@@ -87,19 +87,41 @@ async function emptyRecord(store = memoryStore()) {
   return record;
 }
 
+/** `next` goes out at `now`, and the PHP node takes it. */
+async function taken(record, next, now) {
+  const { interfaceId } = next;
+  await record.went(next, now);
+  await record.carried(next, interfaceId);
+}
+
 test('an announce is due for each of the five reasons, and for no other (§4.1)', async () => {
   const record = await emptyRecord();
   const why = async (changes, at) => (await record.look(announce(changes), T0 + at)).why;
   assert.equal(await why({}, 0), 'the first of this address');
-  await record.went(announce({ stamped: false }), T0);
+  await taken(record, announce({ stamped: false }), T0);
   assert.equal(await why({ stamped: false }, 65 * MINUTE - 1), null);
   assert.equal(await why({ destination: 'alice' }, 1), 'the first of this address');
   assert.equal(await why({ stamped: false, interfaceId: 'two' }, 1), 'none on this interface id');
   assert.equal(await why({ stamped: false, appData: '93c405416c696365c090' }, 1), 'new app data');
   assert.equal(await why({}, 1), 'the first with a network stamp');
   assert.equal(await why({ stamped: false }, 65 * MINUTE), '65 minutes after the last');
-  await record.went(announce(), T0 + 1);
+  await taken(record, announce(), T0 + 1);
   assert.equal(await why({}, 2), null, 'the stamp is a reason once');
+});
+
+test('an announce still on its way is due again for every reason but its interface id (§4.1)', async () => {
+  const record = await emptyRecord();
+  const sent = announce({ stamped: false });
+  await record.went(sent, T0);
+  const why = async (changes, at) => (await record.look(announce({ stamped: false, ...changes }), T0 + at)).why;
+  assert.equal(await why({}, 1), null);
+  assert.equal(await why({ interfaceId: 'two' }, 1), null, 'the exchange that carries it may be on that one');
+  assert.equal(await why({ appData: '93c405416c696365c090' }, 1), 'new app data');
+  assert.equal(await why({ stamped: true }, 1), 'the first with a network stamp');
+  assert.equal(await why({}, 65 * MINUTE), '65 minutes after the last');
+  await record.carried(sent, 'two');
+  assert.equal(await why({ interfaceId: 'two' }, 2), null);
+  assert.equal(await why({}, 2), 'none on this interface id');
 });
 
 test('six announces with a stamp go in a row; the next waits until 65 minutes after the last, whatever makes it due (§4.1)', async () => {
@@ -110,7 +132,7 @@ test('six announces with a stamp go in a row; the next waits until 65 minutes af
       const { why, wait } = await record.look(next, from + i * 64 * MINUTE);
       assert.ok(why);
       assert.equal(wait, 0, `announce ${i + 1}`);
-      await record.went(next, from + i * 64 * MINUTE);
+      await taken(record, next, from + i * 64 * MINUTE);
     }
     return from + 5 * 64 * MINUTE;
   };
@@ -143,7 +165,7 @@ test('an announce without a stamp neither counts nor waits (§4.1)', async () =>
 test('a time later than the clock\'s is taken as now, for good (§4.1)', async () => {
   const store = memoryStore();
   let record = await emptyRecord(store);
-  for (let i = 0; i < 6; i++) await record.went(announce(), T0 + DAY + i);
+  for (let i = 0; i < 6; i++) await taken(record, announce(), T0 + DAY + i);
   // The clock is set back a day, and the page is loaded again and again.
   for (const at of [0, 20, 40, 60]) {
     record = await emptyRecord(store);
@@ -195,13 +217,69 @@ test('a new name goes out at the next look (§4.1)', async () => {
   assert.ok(hex(medium.announces[1].raw).includes(hex(bytes.utf8('Bob'))));
 });
 
+/** What `page`'s interface reports of the medium's announce `i`: 'carried' or 'lost'. */
+async function report(medium, page, what, i) {
+  const hashes = [hex(await packetHash(medium.announces[i].raw))];
+  if (what === 'carried') page.sink.carried(hashes);
+  else page.sink.lost({ hashes, abandoned: i % 2 === 1 });
+  await medium.settle();
+}
+
+test('a page closed before it hears that the PHP node took its announce makes another when it is loaded again, and both count (§4.1)', async () => {
+  const medium = listening();
+  const store = memoryStore();
+  const loadAndLook = async () => {
+    const page = await load(medium, store);
+    await page.register('one');
+    page.close();
+    const { interfaceId, inRow } = await store.get('lxmf.announce_record');
+    return [medium.announces.length, interfaceId, inRow];
+  };
+  medium.silent = true;
+  assert.deepEqual(await loadAndLook(), [1, null, 1]);
+  medium.silent = false;
+  assert.deepEqual(await loadAndLook(), [2, 'one', 2]);
+  assert.deepEqual(await loadAndLook(), [2, 'one', 2]);
+});
+
+test('a look while an announce is on its way makes no other, also when the exchange registers meanwhile; the id recorded is of the exchange that carried it (§4.1)', async () => {
+  const medium = listening();
+  medium.silent = true;
+  const page = await load(medium);
+  page.iface.interfaceId = null;
+  await page.client.announce(); // it waits for the exchange to register
+  await page.register('one');
+  await medium.advance(30 * MINUTE);
+  assert.equal(medium.announces.length, 1);
+  await report(medium, page, 'carried', 0);
+  assert.equal(page.client.announced.last.interfaceId, 'one');
+  await medium.advance(30 * MINUTE);
+  assert.equal(medium.announces.length, 1);
+});
+
+test('the report on an announce that another has followed changes nothing; the later one\'s counts (§4.1)', async () => {
+  for (const first of ['carried', 'lost']) {
+    const medium = listening();
+    medium.silent = true;
+    const store = memoryStore();
+    const page = await load(medium, store);
+    await page.register('one');
+    page.client.displayName = 'Bob';
+    await medium.advance(5 * MINUTE);
+    await report(medium, page, first, 0);
+    await medium.advance(5 * MINUTE);
+    assert.equal(medium.announces.length, 2);
+    assert.equal((await store.get('lxmf.announce_record')).interfaceId, null, 'the node may not have the new name');
+    await report(medium, page, 'carried', 1);
+    assert.equal((await store.get('lxmf.announce_record')).interfaceId, 'one');
+  }
+});
+
 test('an announce reported lost is made again at the next look, and stays in the count (§4.1)', async () => {
   const medium = listening();
+  medium.silent = true;
   const page = await load(medium);
-  const lose = async (i) => {
-    page.sink.lost({ hashes: [hex(await packetHash(medium.announces[i].raw))], abandoned: i % 2 === 1 });
-    await medium.settle();
-  };
+  const lose = (i) => report(medium, page, 'lost', i);
   await page.register('one');
   for (let i = 0; i < 6; i++) {
     await lose(i);
@@ -213,6 +291,7 @@ test('an announce reported lost is made again at the next look, and stays in the
   page.client.displayName = 'Bob';
   await medium.advance(5 * MINUTE);
   assert.equal(medium.announces.length, 8);
+  await report(medium, page, 'carried', 7);
   await lose(6);
   await medium.advance(10 * MINUTE);
   assert.equal(medium.announces.length, 8);
@@ -275,7 +354,7 @@ test('a page open for a day: a 1.6.2 node refuses none of its announces, and nev
   assert.ok(node.refused > 100);
 });
 
-test('twenty days of reloads, new interface ids, new names and lost announces: a 1.6.2 node refuses nothing (§4.1)', async () => {
+test('twenty days of reloads, new interface ids, new names, lost announces and pages closed too soon: a 1.6.2 node refuses nothing (§4.1)', async () => {
   // A small generator with a fixed seed, so that each run is the same.
   let seed = 1;
   const chance = (p) => (seed = (seed * 48271) % 2147483647) / 2147483647 < p;
@@ -294,9 +373,13 @@ test('twenty days of reloads, new interface ids, new names and lost announces: a
       const { why, wait } = await record.look(next, T0 + at);
       if (why && wait > 0) waited++;
       if (!why || wait > 0) continue;
+      const { interfaceId } = next;
       await record.went(next, T0 + at);
-      if (chance(0.1)) await record.lost(next);
-      else node.hears({ at, stamped: next.stamped });
+      const lost = chance(0.1);
+      if (!lost || chance(0.5)) node.hears({ at, stamped: next.stamped }); // a lost one may have reached it
+      if (lost) record.lost(next);
+      else if (chance(0.9)) await record.carried(next, interfaceId);
+      else record = await emptyRecord(store); // closed before it heard
     }
     assert.equal(node.refused, 0);
     assert.ok(node.took.length > 400, `${node.took.length} taken`);

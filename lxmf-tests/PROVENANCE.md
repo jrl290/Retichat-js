@@ -57,8 +57,15 @@ For announces made only when one is due (branch `rns-1.6-complete`,
   client's `announce()`.
 
 After that code was committed, the same session read `app.js` to call it
-there. What it changed here since is one removal: the client's `announced`
-option, which `app.js` did not need.
+there, and removed the client's `announced` option, which `app.js` did not
+need.
+
+For recording the interface id only once the PHP node has the announce (the
+same branch and day), from the same branch at
+`66e0654e42c28b1acef693f5ed97100e82fa6455`: that commit's change to
+`LXMF_BEHAVIOUR.md`, read as a diff; and from Reticulum-post, what its
+`js/PROVENANCE.md` lists for telling the application that the node took its
+announce.
 
 From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
 a stamp, done just before by the same session. The private key and the stamp

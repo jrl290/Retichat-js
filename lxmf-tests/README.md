@@ -44,7 +44,7 @@ validity, method, kept })`: false refuses a message before its proof),
 |---|---|
 | `start()` | Adds `lxmf.delivery` (ratchets; links taken; message Resources up to 1,000,000 bytes, §7.2) and loads what is kept. |
 | `announceIfDue(postInterface)` | Announces `[name or nil, nil, []]` on the endpoint's PostInterface when an announce is due and the limit lets it go (§4.1). Gives the bytes sent, or null. The application calls it when the network stamp is made. |
-| `announceWith(postInterface)` | Calls `announceIfDue` on each registration and every 300 s while up. |
+| `announceWith(postInterface)` | Calls `announceIfDue` on each registration and every 300 s while up. The interface has to report the packets its node took (`sink.carried`, as the PostInterface does): a page that never hears it announces again each time it is loaded. |
 | `announce()` | Announces, due or not. It counts in the record as any other. |
 | `compose({ to, content, title, fields, notify, timestamp })` | A Message; with `notify` (the default) field 0c carries a new delivery-notification ticket (§9). |
 | `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. |

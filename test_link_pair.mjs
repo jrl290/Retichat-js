@@ -43,6 +43,7 @@ export { T0 };
 
 export async function rfedPair({ clock = new VirtualClock(T0), drop = null, delay = null, latency = 0, identity = null } = {}) {
     const medium = new Medium(clock, latency);
+    medium.silent = true; // lose() is all its interfaces report
     const client = medium.add("client");
     const node = medium.add("node");
     // The application's work the medium's settle() waits for, as it waits

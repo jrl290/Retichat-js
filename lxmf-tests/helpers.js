@@ -25,8 +25,8 @@ export function keptLog() {
 /**
  * A shared medium: what one endpoint sends reaches every other, `latency`
  * seconds later. Each endpoint's interface has what the client asks of a
- * PostInterface: its `interfaceId`, `isUp`, and its events, which the test
- * emits.
+ * PostInterface: its `interfaceId`, `isUp`, its events, which the test
+ * emits, and its report that its node took a packet, unless `silent`.
  */
 export class Medium {
   constructor(clock = new VirtualClock(T0), latency = 0) {
@@ -36,6 +36,7 @@ export class Medium {
     this.endpoints = [];
     this.clients = [];
     this.drop = null; // (from, raw) => true to lose a packet
+    this.silent = false; // true: no interface says what its node took
   }
 
   add(name) {
@@ -48,8 +49,9 @@ export class Medium {
       connect: (sink) => {
         side.sink = sink;
       },
-      send: (raw) => {
+      send: (raw, hash) => {
         side.sent.push(raw.slice());
+        if (!this.silent) queueMicrotask(() => side.sink.carried([hash]));
         if (this.drop && this.drop(side, raw)) return;
         for (const other of this.sides) {
           if (other === side) continue;
