@@ -4986,14 +4986,7 @@ const RnsClient = {
         const forget = () => {
             if (this._stampingSends.get(messageId)?.outgoing === outgoing) this._stampingSends.delete(messageId);
         };
-        outgoing.ready.then((message) => {
-            forget();
-            const m = record();
-            if (!m) return;
-            const going = waitingForStamp(m) ? { status: "sending", waitFor: null } : {};
-            MsgStore.update(contactHash, messageId, { ...going, stamping: false, lxmfStamp: message.stamp ? toHex(message.stamp) : "" });
-            if (stamping || going.status) this._onMsg.forEach(fn => fn(null, contactHash));
-        }, (error) => {
+        const refused = (error) => {
             forget();
             const m = record();
             if (!m) return;
@@ -5005,7 +4998,22 @@ const RnsClient = {
             MsgStore.update(contactHash, messageId, { ...failed, stamping: false, sendError: why });
             this._sendTransfers.settle(messageId);
             this._onMsg.forEach(fn => fn(null, contactHash));
+        };
+        outgoing.ready.then((message) => {
+            forget();
+            const m = record();
+            if (!m) return;
+            const going = waitingForStamp(m) ? { status: "sending", waitFor: null } : {};
+            MsgStore.update(contactHash, messageId, { ...going, stamping: false, lxmfStamp: message.stamp ? toHex(message.stamp) : "" });
+            if (stamping || going.status) this._onMsg.forEach(fn => fn(null, contactHash));
+        }, refused);
+        // A recipient never heard before asks for its stamp in the announce
+        // that brings the route to it, once the send has begun: its copies
+        // carry that stamp too, and one that is not made fails the message.
+        outgoing.on("stamped", ({ for: kind }) => {
+            if (kind === "recipient" && record()) MsgStore.update(contactHash, messageId, { lxmfStamp: toHex(outgoing.message.stamp) });
         });
+        outgoing.once("failed", (error) => { if (error?.code === "stamp-cost") refused(error); });
     },
 
     /**

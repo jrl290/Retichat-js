@@ -599,6 +599,9 @@ up, the direct attempt goes as above. Otherwise the client asks for the path
 - Messages that wait for the same recipient share one request. A later one
   asks again, once the 15 seconds are over.
 - A message to a Distro Address goes only through the node, and asks nothing.
+- The announce that brings the route may ask for a stamp the message does not
+  have (§8.4). The direct attempt goes once that stamp is made. Above the
+  highest cost set, the message fails, and no propagated copy goes.
 
 ## 7. Receiving
 
@@ -814,8 +817,12 @@ whatever the cost, and only cancelling the message stops the work.
   forgotten 45 days after the announce that told it. A cost of 1 to 254 asks
   for a stamp. Nil, or no announce known, asks none. (Stock LXMF announces
   only 1 to 254, and the web client takes anything else, from another
-  client, as no cost.) A message takes the cost known when it is sent; a
-  later announce does not change it.
+  client, as no cost.) A message takes the cost known when it is sent. One
+  that waits for a route (§6.4) with no stamp on it takes the cost of the
+  announce that brings the route, because a recipient never heard before says
+  what it asks only there. A recipient proves a message before it looks at
+  its stamp, so a message without the stamp would show as delivered and be
+  dropped. No other later announce changes it.
 - **A ticket first.** The web client may hold an unexpired ticket from the
   recipient (§8.2). Then it stamps the message with the ticket: the first 16
   bytes of the SHA-256 of the ticket then the message hash. That takes no

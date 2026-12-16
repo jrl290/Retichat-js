@@ -10,10 +10,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { bytes } from '../lib/reticulum/index.js';
+import { bytes, msgpack } from '../lib/reticulum/index.js';
 import { Context, DestinationType, PacketType, decodePacket } from '../lib/reticulum/packet.js';
 import { distroAppData } from '../lib/lxmf/announce_data.js';
 import { Field } from '../lib/lxmf/fields.js';
+import { MESSAGE_STAMP_ROUNDS, stampValue, workblock } from '../lib/lxmf/stamps.js';
 import { Medium, addClient, addNode, hearDelivery } from './helpers.js';
 
 const text = (n) => 'a'.repeat(n);
@@ -44,6 +45,17 @@ async function keyOnly({ withNode = false } = {}) {
     others: () => sent().filter((p) => !isPathRequest(p)).map((p) => p.packetType),
     send: async (content = 'hello', options = {}) => a.client.send(await a.client.compose({ to: b.client.address, content, notify: false }), options),
   };
+}
+
+/** The app_data of a delivery announce that asks for a stamp worth `cost` (§4.1). */
+const asksFor = (cost) => msgpack.encode([null, cost, []]);
+
+/** Lets the medium go on until `done()`: work on a stamp takes real time. */
+async function until(done, medium) {
+  for (let i = 0; i < 2000 && !done(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await medium.settle();
+  }
 }
 
 /** What became of a send that failed: its error's code. */
@@ -137,6 +149,36 @@ test('a message that takes a stamp gets it first (§8.4), and then waits for a r
   await b.client.announce();
   await medium.settle();
   assert.deepEqual([outgoing.state, got], ['delivered', ['hello']]);
+});
+
+test('a recipient never heard asks for a stamp in the announce that brings its route: the message gets it before it goes, and it counts in the method (§8.4)', async () => {
+  for (const [method, size, how] of [['auto', 5, 'opportunistic'], ['auto', 270, 'direct'], ['opportunistic', 5, 'opportunistic'], ['opportunistic', 270, 'direct'], ['direct', 5, 'direct']]) {
+    const { medium, b, others, send } = await keyOnly();
+    const read = [];
+    b.client.on('message', ({ message }) => read.push(message));
+    const outgoing = await send(text(size), { method });
+    const stamps = [];
+    outgoing.on('stamped', (made) => stamps.push([made.cost, made.for]));
+    assert.equal((await outgoing.ready).stamp, null, 'what he asks is not known yet');
+    await medium.advance(3);
+    assert.deepEqual([outgoing.state, others()], ['queued', []]);
+    await b.client.delivery.announce(asksFor(8));
+    await until(() => outgoing.done, medium);
+    assert.deepEqual([outgoing.state, outgoing.went, stamps], ['delivered', [how], [[8, 'recipient']]], `${method}, ${size} bytes`);
+    assert.ok((await stampValue(await workblock(read[0].hash, MESSAGE_STAMP_ROUNDS), read[0].stamp)) >= 8, 'worth what he asks');
+    assert.equal(read[0].hashHex, outgoing.message.hashHex);
+  }
+});
+
+test('a stamp asked for with the route and above the highest set is not made: the message fails, and no copy of it goes (§8.4)', async () => {
+  const { medium, a, b, node, others, send } = await keyOnly({ withNode: true });
+  a.client.maxStampCost = 7;
+  const outgoing = await send('too dear');
+  await medium.advance(3);
+  await b.client.delivery.announce(asksFor(8));
+  await medium.advance(10);
+  assert.deepEqual([outgoing.state, codeOf(outgoing), outgoing.stampCostAsked], ['failed', 'stamp-cost', 8]);
+  assert.deepEqual([outgoing.went, others(), node.uploads.length], [[], [], 0]);
 });
 
 test('the waits of §6.3 run from when the send starts: the propagated copy goes after the same 5 s, or 1 s, and not before', async () => {

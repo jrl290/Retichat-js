@@ -29,6 +29,10 @@
  *   4. stampShown: the cost, the average once measured, when the work
  *      started (null while the stamp waits its turn), and null for a
  *      message that waits for none.
+ *   5. A contact added with its key and never heard asks for its stamp only
+ *      in the announce that brings the route to it: the DM gets it then, and
+ *      keeps it for its propagated copy; above the max stamp setting the DM
+ *      fails, saying so, and no copy goes.
  *
  * While a stamp is being made the medium cannot settle (lib/lxmf counts the
  * work as its own), so what follows a stamp is looked for as it comes.
@@ -109,15 +113,17 @@ function stamping(u, lxmf, endpoint, { propagationNodeHash = null } = {}) {
 /**
  * A device (test_group_net.mjs's client, its stores and methods) whose DMs go through a lib/lxmf client on a medium
  * of their own, with a peer and a propagation node asking stamps of `nodeCost` (cost less flexibility 0); the peer
- * asks `peerCost` (null: none). Everything announced and settled before any stamp is asked.
+ * asks `peerCost` (null: none). Everything announced and settled before any stamp is asked; with `heard` false the
+ * device has only the peer's key, as from a QR code.
  */
-async function dmDevice({ nodeCost = DEAR, peerCost = null } = {}) {
+async function dmDevice({ nodeCost = DEAR, peerCost = null, heard = true } = {}) {
     const u = await groupClient({ name: "You" });
     const medium = new Medium();
     const me = await addClient(medium, "me", { identity: u.me });
     const peer = await addClient(medium, "peer");
     const node = await addNode(medium, { stampCost: nodeCost, flexibility: 0 });
-    await introduce(me, peer);
+    if (heard) await introduce(me, peer);
+    else await me.endpoint.remember({ publicKey: peer.identity.publicKey, name: "lxmf.delivery" });
     await me.client.setPropagationNode(node.dest.hash);
     await me.endpoint.remember({ publicKey: node.identity.publicKey, name: "lxmf.propagation" });
     await node.announce();
@@ -296,4 +302,34 @@ test("stampShown: the stamp's cost, the average once measured, when its work sta
     await until(() => d.me.client.stamps.pending === 0, "every stamp's work stopped");
     assert.equal(d.u.self.stampShown(second.id), null);
     assert.equal(d.u.self.cancelStamp(never.id), false, "nothing to cancel for a message that waits for none");
+});
+
+test("a contact added with its key and never heard: its DM gets the stamp that the announce bringing its route asks for, and its propagated copy carries the same one", async () => {
+    const d = await dmDevice({ nodeCost: 1, heard: false });
+    const record = d.u.MsgStore.add(d.P, { dir: "out", content: "the first message", status: "queued", destHash: d.P });
+    await d.u.self._dispatchMessage(d.contact(), record);
+    assert.deepEqual([recordOf(d, record.id).status, recordOf(d, record.id).lxmfStamp], ["sending", ""], "what it asks is not known yet");
+    d.medium.drop = (from, raw) => from.name === "peer" && (raw[0] & 0x03) === 3; // its proofs are lost: the copy is wanted too
+    const got = [];
+    d.peer.client.on("message", ({ message }) => got.push(message));
+    await asks(d.peer.client, 8);
+    await until(() => got.length > 0, "the direct message taken");
+    const stamp = toHex(got[0].stamp);
+    assert.equal(recordOf(d, record.id).lxmfStamp, stamp);
+    await d.u.self._propagateMessage(d.contact(), recordOf(d, record.id));
+    await until(() => recordOf(d, record.id).status === "propagated", "the copy taken by the node");
+    const copy = d.u.self._propagationCopies.get(record.id)?.message ?? got[0];
+    assert.equal(toHex(copy.stamp), stamp, "the same stamp");
+});
+
+test("a contact never heard that asks a stamp above the max stamp setting: its DM fails, saying so, and no copy goes", async () => {
+    const d = await dmDevice({ nodeCost: 1, heard: false });
+    d.me.client.maxStampCost = 20; // as app.js gives it from the setting
+    const record = d.u.MsgStore.add(d.P, { dir: "out", content: "too dear", status: "queued", destHash: d.P });
+    await d.u.self._dispatchMessage(d.contact(), record);
+    await asks(d.peer.client, DEAR);
+    await until(() => recordOf(d, record.id).status === "failed", "the message failed");
+    assert.match(recordOf(d, record.id).sendError, /ask for a stamp of cost 40, above your max stamp of/);
+    await d.medium.settle();
+    assert.equal(d.node.uploads.length, 0, "nothing was uploaded");
 });
