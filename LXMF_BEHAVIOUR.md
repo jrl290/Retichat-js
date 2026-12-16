@@ -288,12 +288,36 @@ start the count again. It holds the destination hash, the interface id, the
 app data, when the last announce went out and whether it had a stamp, and for
 the limit the time of the last announce with a stamp and how many are in the
 row. A time in the record that is later than the clock's (the clock was set
-back) is taken as now. When the interface reports an announce lost (R§5.7),
-the PHP node may not have it: the record forgets its interface id, so the
-next look finds it due, and the count stays as it is.
+back) is taken as now, and written back as now, so that the 65 minutes run
+from there.
 
-A Distro Address's announces go to the RFed node over its link, and reach the
-network through the gateway (Reticulum-post `spec/POST.md` §15).
+An announce counts for the limit from the moment the interface has it, since
+it may reach a node even when the page never hears that it did. Its interface
+id goes into the record only when the interface reports that the PHP node has
+taken it (R§5.7). Until then the record has none. So when the page closes in
+between, or the interface reports the announce lost, the next look finds it
+due, and the count stays as it is. A look while the announce is still on its
+way does not take the missing id as a reason.
+
+**A Distro Address's announces** go to the RFed node over its link, and reach
+the network through the gateway (Reticulum-post `spec/POST.md` §15). The RFed
+node keeps the last one handed in, whichever of the user's devices made it,
+and sends that one on.
+
+**Our rule:** they carry a network stamp too (R§13.2), made from the Distro's
+own address and public key. Nodes of RNS 1.6.2 drop an announce without one,
+and one handed in without it would take the place of another device's that has
+it. The stamp is made once, worth 25, and kept for as long as the Distro is on
+this device. An announce of the Distro is handed in only once its stamp is
+made. Nothing else waits for that search: the other steps of a hello go on,
+and when the stamp is made, the announce is handed in if it is still due. A
+backup node that is brought in step before then gets no announce that time,
+and gets it the next time.
+
+What the client remembers it handed in (RFed.md §5.2) is the app data with the
+extension in it. An earlier version of the web client handed in announces
+without a stamp. What it remembered differs from what would go out now, so a
+new announce is due at the next hello.
 
 *Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
 reads from it, and for the name written as a str what the web client reads),
@@ -943,6 +967,8 @@ the web client takes each for).*
 | the stamp cost each recipient asks (§8.4) | across reloads, 45 days after the announce that told it |
 | the highest cost stamped without asking (§8.4) | across reloads, until the user changes it |
 | a message still being sent, with the user's yes to a stamp above the setting (§8.4) | until its send ends, across reloads (§11.1) |
+| the record of the last announce (§4.1) | across reloads, with the identity |
+| the network stamp of the Distro Address (§4.1) | across reloads, as long as the Distro is on this device |
 | the identity, its ratchets, and others' ratchets | as R§11 says; a key that fails to load is never erased or replaced (§11.2) |
 
 ## 11. The session in the browser
