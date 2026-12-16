@@ -310,7 +310,7 @@ test("a path request that waits for its stamp when disconnect() stops the endpoi
     let down = false;
     endpoint.attach({ connect() {}, send(raw) { if (down) throw new Error("down"); sent.push(raw); } });
     const warnings = [];
-    const self = install({ _endpoint: endpoint }, { fromHex, console: { warn: (line) => warnings.push(line) } }, ["_requestPath(hex, what = hex.slice(0, 12))"]);
+    const self = install({ _endpoint: endpoint, _pathAskedAt: new Map() }, { fromHex, console: { warn: (line) => warnings.push(line) } }, ["_requestPath(hex, what = hex.slice(0, 12))"]);
     const ask = async (hex, then = () => {}) => {
         self._requestPath(hex);
         then();

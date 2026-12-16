@@ -295,7 +295,7 @@ function stoppable(p) {
         _stopWhy: null, _annTimer: null, _unhookPageLifecycle() {},
         _rfedNode: null, _rfedLxmfTerms: null, _rfedHelloAgainInFlight: null, _pendingTickets: new Map(),
         _distroUploads: { cut() {} }, _pendingTimeouts: new Map(),
-        _rfedLinkPromises: new Map(), _rfedServiceWaiters: new Map(),
+        _rfedLinkPromises: new Map(), _rfedServiceWaiters: new Map(), _pathAskedAt: new Map(),
         _rfedServicePathsRequested: true, _propagationPathRequested: true, _rfedSendChain: Promise.resolve(),
         _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(), _groupFallbacks: new Map(),
         _propagationInitialized: true, _initialized: true, _iface: null, _lxmf: null, _connType: "exchange",

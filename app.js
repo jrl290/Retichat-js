@@ -455,6 +455,10 @@ const RFED_PERSISTENT_KEYS = ["link"];
 // restarting) re-drives an intent before it expires.
 const RFED_PENDING_TIMEOUT_MS = 45 * 60 * 1000;
 
+/** How long the answer to a path request may take before something that still
+ *  waits for that announce asks again (_requestPathAgain). */
+const PATH_ANSWER_MS = 5000;
+
 /** Reference request timeout for a link, in ms. `rtt` is measured at
  *  establishment; before that is known, fall back to the grace term alone. */
 /** A link's measured round trip, in ms (lib/reticulum keeps it in seconds). */
@@ -2779,6 +2783,7 @@ const RnsClient = {
     _rfedPending: new Map(),
     _rfedServicePathsRequested: false,
     _propagationPathRequested: false,
+    _pathAskedAt: new Map(), // address hex -> when its path was last asked for
     _propagationInitialized: false,
     // Persistent links (RFED_PERSISTENT_KEYS): the keys whose one-shot
     // re-open is armed, and the count of rfed.link establishments (each
@@ -4415,7 +4420,7 @@ const RnsClient = {
      */
     _initPropagation(trigger = "announce") {
         if (!this._endpoint || !this._lxmf || !ActiveTab.held) return;
-        if (!this._cfg?.propagationNodePubKey || !this._cfg?.propagationNodeHash) return;
+        if (!this._needPropagationNode()) return;
         if (this._exchangeIsDown()) {
             console.log(`[retichat] The propagation node is known, but the exchange is down — its return sends and fetches (${trigger})`);
             return;
@@ -4472,7 +4477,7 @@ const RnsClient = {
      * One fetch at a time; nothing while the exchange is down.
      */
     async _fetchPropagatedMessages() {
-        if (!this._lxmf || !this._cfg?.propagationNodeHash || this._exchangeIsDown()) return;
+        if (!this._lxmf || this._exchangeIsDown() || !this._needPropagationNode()) return;
         const lxmf = this._lxmf;
         try {
             const { listed, downloaded, purged } = await this.busyWith("pull", () => lxmf.fetch());
@@ -5051,6 +5056,7 @@ const RnsClient = {
             if (settled(stored())) return;
             MsgStore.update(contact.destHash, outMsg.id, { status: "queued", waitFor: "propagation" });
             console.log(`[retichat] ⏳ Propagation node not reached (${why}) — ${contact.destHash.slice(0,8)} msg=${outMsg.id.slice(0,8)} parked until it can be`);
+            this._needPropagationNode();
             this._onMsg.forEach(fn => fn(null, contact.destHash));
         };
         if (settled(stored())) return;
@@ -8442,9 +8448,33 @@ const RnsClient = {
     /** A path request (lib/reticulum) for `hex`, an address, sent once its
      *  stamp is found; its failure said, unless disconnect() stopped it. */
     _requestPath(hex, what = hex.slice(0, 12)) {
+        this._pathAskedAt.set(hex, Date.now());
         this._endpoint?.requestPath(fromHex(hex)).catch((e) => {
             if (e?.code !== "cancelled") console.warn(`[retichat] Path request for ${what} failed: ${e.message}`);
         });
+    },
+
+    /** Whether the propagation node's key is known. When not, its announce,
+     *  which brings the key (_onPropagationAnnounce), is asked for. */
+    _needPropagationNode() {
+        if (!this._cfg?.propagationNodeHash) return false;
+        if (this._cfg.propagationNodePubKey) return true;
+        this._requestPathAgain(this._cfg.propagationNodeHash, "the propagation node");
+        return false;
+    },
+
+    /**
+     * _requestPath for a node whose announce something here waits for. The
+     * connection asked for it when it came up, and that request or its answer
+     * can be lost on the way, after which nothing else brings the announce: a
+     * gateway passes none on to the exchange unasked. What needs the node
+     * asks, so no timer does, and not while an answer may still be on its
+     * way. With the exchange down its return asks (_onPageResume).
+     */
+    _requestPathAgain(hex, what) {
+        if (this._exchangeIsDown() || Date.now() - (this._pathAskedAt.get(hex) ?? 0) < PATH_ANSWER_MS) return;
+        this._requestPath(hex, what);
+        console.log(`[retichat] Path request sent again for ${what} ${hex.slice(0,12)}...: not heard yet, and needed`);
     },
 
     /** The public key (hex) of the RFed node `node`, from its announce
@@ -8645,6 +8675,7 @@ const RnsClient = {
     _waitForRfedService(aspects) {
         const key = aspects.join(".");
         if (this._rfedServiceReady.has(key)) return Promise.resolve();
+        if (this._cfg?.rfedNodeHash) this._requestPathAgain(Rfed.linkAddress(this._rfedNodeInUse()), "rfed.link");
         return new Promise((resolve, reject) => {
             const waiters = this._rfedServiceWaiters.get(key) || [];
             waiters.push({resolve, reject});
@@ -11762,6 +11793,7 @@ const RnsClient = {
         this._rfedServiceReady.clear();
         this._rfedServicePathsRequested = false;
         this._propagationPathRequested = false;
+        this._pathAskedAt.clear();
         for (const waiters of this._rfedServiceWaiters.values()) {
             waiters.forEach(waiter => waiter.reject(new Error("Disconnected before RFed service became reachable")));
         }

@@ -391,6 +391,7 @@ function lxmfStandIn(node = "unreachable") {
 }
 
 const PROPAGATION_METHODS = [
+    "_needPropagationNode()",
     "async _propagateMessage(contact, outMsg)", "async _flushPropagation()", "_signerFor(srcHash)",
     "_armSendCeiling(contactHash, msgId)", "_failSending(contactHash, msgId, why = null)",
     "_propagationFailed(contactHash, msgId, why)",
@@ -487,6 +488,23 @@ test("a copy the propagation node cannot take yet is parked, then propagated onc
     await c.self._flushPropagation();
     await settles(Promise.all(c.copies), "every copy started");
     assert.equal(c.uploads().length, before + 1, "propagated once");
+});
+
+test("a copy parked because the node was never heard asks for its announce", async () => {
+    const alice = contactFor(peer);
+    const c = makePropagationClient({ node: "unreachable", contacts: [alice] });
+    const asked = [];
+    c.self._requestPathAgain = (hex) => asked.push(hex);
+    const park = async (content) => {
+        const m = sendingRecord(c, alice, content);
+        await c.self._propagateMessage(alice, m);
+        await c.parked(alice, m);
+    };
+    await park("the node is known");
+    assert.deepEqual(asked, []);
+    c.self._cfg.propagationNodePubKey = "";
+    await park("the node was never heard");
+    assert.deepEqual(asked, [c.self._cfg.propagationNodeHash]);
 });
 
 test("the flush never touches a record still inside its direct window", async () => {
@@ -697,7 +715,7 @@ test("disconnect resets initialization and the page's hooks, closes every link, 
     Object.assign(c.self, {
         _annTimer: null, _stopReasons: new WeakMap(), _nodesHeard: { clear() {} }, _backupRefused: new Set(), _rfedVisits: new Set(),
         _pendingTickets: new Map(), _rfedLinks: new Map(), _rfedLinkPromises: new Map(),
-        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedOpenedChannelHashes: new Set(),
+        _pathAskedAt: new Map(), _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedOpenedChannelHashes: new Set(),
         _rfedPullState: new Map(), _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(),
         _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(), _groupFallbacks: new Map(),
         _distroUploads: new DistroUploads(), _setStatus() {},

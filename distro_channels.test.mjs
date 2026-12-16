@@ -553,6 +553,7 @@ async function device(distro, { label = "device", ownName = null, holdUnsubscrib
         ownHash: lxmfHash(me),
         _cfg: { rfedNodeHash: RFED },
         _endpoint: endpoint,
+        _pathAskedAt: new Map(),
         _rfedLinks: new Map(), _rfedReopenArmed: new Set(["link"]), _rfedHello: null, _rfedNode: null, _rfedLxmfTerms: { ...TERMS },
         _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(), _rfedOpenedChannelHashes: new Set(),
         _rfedPullState: new Map(), _rfedLinkGeneration: 1,
@@ -1690,7 +1691,7 @@ test("C over the link MDU goes as a request Resource: its answer's §1 watch sta
 function disconnectOf(d) {
     Object.assign(d.self, {
         _annTimer: null, _unhookPageLifecycle() {}, _rfedLinkPromises: new Map(),
-        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _groupLinks: new Map(), _groupLinkPromises: new Map(),
+        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _pathAskedAt: new Map(), _groupLinks: new Map(), _groupLinkPromises: new Map(),
         _groupPeerReady: new Set(), _groupPeerWaiters: new Map(), _groupPathsRequested: new Set(), _groupFallbacks: new Map(),
         _iface: null, _exchangeRefusalWatch: null, _setStatus() {},
     });

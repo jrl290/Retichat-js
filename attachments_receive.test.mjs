@@ -262,8 +262,8 @@ async function propagationNode(r) {
     const node = await addNode(r.medium);
     await r.lxmf.setPropagationNode(node.dest.hash);
     await r.endpoint.remember({ publicKey: node.identity.publicKey, name: "lxmf.propagation" });
-    const self = { _lxmf: r.lxmf, _cfg: { propagationNodeHash: toHex(node.dest.hash) }, _exchangeIsDown: () => false };
-    install(self, { ...IMPORTS, Harness: r.Harness, console: quiet }, ["async _fetchPropagatedMessages()"]);
+    const self = { _lxmf: r.lxmf, _cfg: { propagationNodeHash: toHex(node.dest.hash), propagationNodePubKey: toHex(node.identity.publicKey) }, _exchangeIsDown: () => false };
+    install(self, { ...IMPORTS, Harness: r.Harness, console: quiet }, ["async _fetchPropagatedMessages()", "_needPropagationNode()"]);
     return {
         node,
         /** `packed` held at the node for the recipient, as an upload leaves

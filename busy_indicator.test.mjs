@@ -47,8 +47,8 @@ test("work that fails still ends its count, and work that succeeds gives its res
 test("a fetch from the propagation node counts as a pull while it runs", async () => {
     let finish;
     const lxmf = { fetch: () => new Promise((resolve) => { finish = resolve; }) };
-    const self = { _lxmf: lxmf, _cfg: { propagationNodeHash: "aa" }, _exchangeIsDown: () => false };
-    install(self, { Harness: { event() {} }, console: { log() {}, warn() {} } }, ["async _fetchPropagatedMessages()"]);
+    const self = { _lxmf: lxmf, _cfg: { propagationNodeHash: "aa", propagationNodePubKey: "bb" }, _exchangeIsDown: () => false };
+    install(self, { Harness: { event() {} }, console: { log() {}, warn() {} } }, ["async _fetchPropagatedMessages()", "_needPropagationNode()"]);
     const fetching = self._fetchPropagatedMessages();
     assert.deepEqual([...self._busy.keys()], ["pull"]);
     finish({ listed: 0, downloaded: 0, purged: 0 });

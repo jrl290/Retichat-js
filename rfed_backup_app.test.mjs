@@ -118,7 +118,7 @@ function gate() {
 
 const CONSTS = Object.fromEntries([
     "RFED_LINK_IDLE", "RFED_LINK_ESTABLISHING", "RFED_LINK_ESTABLISHED", "RFED_LINK_FAILED",
-    "RFED_PERSISTENT_KEYS", "RFED_PENDING_TIMEOUT_MS", "RFED_HELLO_RENEW_MS", "RFED_HELLO_PULL_PAGES",
+    "RFED_PERSISTENT_KEYS", "RFED_PENDING_TIMEOUT_MS", "PATH_ANSWER_MS", "RFED_HELLO_RENEW_MS", "RFED_HELLO_PULL_PAGES",
     "RFED_DISTRO_ANNOUNCE_AGAIN_MS",
 ].map((name) => [name, constValue(name)]));
 
@@ -130,7 +130,7 @@ const METHODS = [
     "_onRfedLinkClosed(key, link)", "_redriveRfedLink(key, trigger)", "_rfedPersistentBound(key)",
     "_rfedDeferUntilAnnounce(key, label, run)", "_rfedRunPending(key)", "_waitForRfedService(aspects)",
     "_markRfedServiceReady(aspects, event)", "_catchRfedNodeAnnounce(event)", "_onRfedLinkAnnounce(event)",
-    "_getRfedDest()", "_rfedDestOf(node)", "_rfedKeyOf(node)", "_requestPath(hex, what = hex.slice(0, 12))",
+    "_getRfedDest()", "_rfedDestOf(node)", "_rfedKeyOf(node)", "_requestPath(hex, what = hex.slice(0, 12))", "_requestPathAgain(hex, what)",
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "async _rfedAsk(path, packedValue)",
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)", "_rfedCarrier()", "_exchangeIsDown()",
     "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", ...DISTRO_APP_DATA_METHODS, "_servePushes(link)",
@@ -387,7 +387,7 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
         _rfedUsing: null, _backupNamed: null, _backupAsking: false, _homeAnswered: false, _rfedProbe: null, _backupBackRun: null,
         _backupInStepRuns: null, _backupInStepWaits: null,
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
-        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
+        _pathAskedAt: new Map(), _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
         _rfedSubscriptionPromises: new Map(), _rfedHello: null, _rfedHelloRun: null, _rfedHelloParked: null,
         _rfedHelloAgainInFlight: null, _rfedForgetting: null, _rfedNode: null, _rfedLxmfTerms: null,
         _distroUploads: { cut() {} },

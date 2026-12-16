@@ -45,7 +45,7 @@ import { DELIVERY_LIMIT_BYTES } from "./lib/lxmf/index.js";
 import { Context, Identity, LinkState, PacketType } from "./lib/reticulum/index.js";
 import { linkIdOf } from "./lib/reticulum/link.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
-import { toHex } from "./lib/reticulum/bytes.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { packets, rfedPair, until } from "./test_link_pair.mjs";
 import { compile, constValue, fn, install, methodBody, withoutBackup, until as untilRun, events, failOnSilentThrows } from "./test_app_source.mjs";
 
@@ -175,6 +175,45 @@ test("re-driving is event-driven, never scheduled", () => {
     }
 });
 
+// The connection asks for the node's addresses once, when it comes up. On
+// 2026-12-16 both answers were lost at the gateway, the page heard no announce
+// of its node for as long as it stayed open, and two messages waited in it.
+test("what needs a node not heard yet asks for its announce again, 5 s after the last time", () => {
+    const [node, propagation] = ["ab".repeat(16), "cd".repeat(16)];
+    const again = constValue("PATH_ANSWER_MS");
+    let now = 1_000_000, down = false, asked = [];
+    const self = {
+        _endpoint: { requestPath: async (hash) => { asked.push(toHex(hash)); } }, _lxmf: { fetch: async () => ({}) },
+        _cfg: { rfedNodeHash: node, propagationNodeHash: propagation, propagationNodePubKey: "" },
+        _pathAskedAt: new Map(), _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(),
+        _rfedNodeInUse: () => node, _exchangeIsDown: () => down,
+        _flushPropagation: async () => {},
+    };
+    install(self, {
+        Rfed, fromHex, PATH_ANSWER_MS: again, ActiveTab: { held: true }, Date: { now: () => now }, console: { log() {}, warn() {} },
+        Harness: { event() {} },
+    }, ["_waitForRfedService(aspects)", '_initPropagation(trigger = "announce")', "async _fetchPropagatedMessages()",
+        "_needPropagationNode()", "_requestPathAgain(hex, what)", "_requestPath(hex, what = hex.slice(0, 12))"]);
+    const asks = (after) => {
+        [now, asked] = [now + after, []];
+        for (const _ of [1, 2]) self._waitForRfedService(["link"]);
+        self._fetchPropagatedMessages();
+        self._initPropagation("visible");
+        return asked;
+    };
+
+    const both = [Rfed.linkAddress(node), propagation];
+    assert.deepEqual(asks(0), both, "once for each, however many wait");
+    assert.deepEqual(asks(again - 1), [], "the answer may still come");
+    down = true;
+    assert.deepEqual(asks(1), [], "the exchange's return asks");
+    down = false;
+    assert.deepEqual(asks(0), both);
+    self._rfedServiceReady.add("link");
+    self._cfg.propagationNodePubKey = "ef".repeat(64);
+    assert.deepEqual(asks(again), [], "both heard");
+});
+
 test("the announce handler re-drives pending work", () => {
     const handler = methodBody("_markRfedServiceReady(aspects, event)");
     assert.match(handler, /_rfedRunPending\(key\)/,
@@ -233,6 +272,7 @@ const APP_CONSTS = {
     RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"),
     RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
     RFED_PENDING_TIMEOUT_MS: constValue("RFED_PENDING_TIMEOUT_MS"),
+    PATH_ANSWER_MS: constValue("PATH_ANSWER_MS"),
     RFED_LINK_MAX_REQUEST_SIZE: constValue("RFED_LINK_MAX_REQUEST_SIZE",
         { DELIVERY_LIMIT_BYTES, LXMF_PROPAGATION_FORM_OVERHEAD, RFED_PUSH_REQUEST_ENVELOPE }),
     RFED_HELLO_RENEW_MS: constValue("RFED_HELLO_RENEW_MS"),
@@ -247,7 +287,8 @@ const PERSISTENT_METHODS = [
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)",
     "_rfedDeferUntilAnnounce(key, label, run)", "_rfedRunPending(key)", "_onPageResume(trigger)",
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()",
-    "_waitForRfedService(aspects)", "async _rfedAsk(path, packedValue)", "_rfedCarrier()",
+    "_waitForRfedService(aspects)", "_requestPath(hex, what = hex.slice(0, 12))", "_requestPathAgain(hex, what)",
+    "async _rfedAsk(path, packedValue)", "_rfedCarrier()",
     "async pullChannel(channelName)", "async openChannel(channelName)", "_exchangeIsDown()", "_servePushes(link)",
     // The rfed.link announce, and home gone quiet (c85dd45).
     "_markRfedServiceReady(aspects, event)", "_rfedRelinkIfQuiet(link, path)", "_rfedAnsweredOn(link, path)",
@@ -349,7 +390,7 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
     const clock = { now: 1_800_000_000_000 };
     const noTimers = () => assert.fail("no timer may be started on the persistent-link paths (DESIGN_PRINCIPLES §3)");
     const env = {
-        ...APP_CONSTS, IdMgr, ActiveTab, DistroManager, ChannelStore, Rfed, rttMs, LinkState, msgpack, Buffer,
+        ...APP_CONSTS, IdMgr, ActiveTab, DistroManager, ChannelStore, Rfed, rttMs, LinkState, msgpack, Buffer, fromHex,
         Harness: { event() {} }, Date: { now: () => clock.now }, console: console_, setTimeout: noTimers, setInterval: noTimers,
     };
     const calls = [];
@@ -367,6 +408,7 @@ async function makePersistent({ channels = ["general"], opened = channels, distr
         _rfedPending: new Map(),
         _rfedServiceReady: new Set(["link"]),
         _rfedServiceWaiters: new Map(),
+        _pathAskedAt: new Map(),
         _rfedReopenArmed: new Set(),
         // Home gone quiet (_rfedRelinkIfQuiet): the link being closed to link home again, the next link to mark, the marked.
         _rfedRelinkAfterClose: null,

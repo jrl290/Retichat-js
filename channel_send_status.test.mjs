@@ -194,7 +194,7 @@ async function client({ subscribe = async () => null, drop = null, delay = null,
     const linksAsked = [];
     const self = {
         ...withoutBackup(),
-        _endpoint: pair.client, ownHash: own,
+        _endpoint: pair.client, _pathAskedAt: new Map(), ownHash: own,
         _onMsg: [], _rfedSendChain: Promise.resolve(), _pendingTimeouts: new Map(), _lossWatch: new Map(), _liveSends: new Set(),
         _channelPublishes: publishes, channelOnScreen: () => null,
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedServiceReady: new Set(["link"]),
@@ -507,7 +507,7 @@ test("disconnect(): the shipped stop closes rfed.link, which fails the post; rfe
     const c = await client();
     Object.assign(c.self, {
         _annTimer: null, _unhookPageLifecycle() {}, _rfedReopenArmed: new Set(), _pendingTickets: new Map(),
-        _rfedLinkPromises: new Map(), _rfedServiceReady: new Set(["link"]), _rfedServiceWaiters: new Map(),
+        _rfedLinkPromises: new Map(), _rfedServiceReady: new Set(["link"]), _rfedServiceWaiters: new Map(), _pathAskedAt: new Map(),
         _rfedOpenedChannelHashes: new Set(), _rfedPullState: new Map(),
         _rfedSubscriptionPromises: new Map(), _rfedUnsubscribes: new Map(),
         _groupPeerReady: new Set(), _groupPeerWaiters: new Map(),

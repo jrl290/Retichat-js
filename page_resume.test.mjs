@@ -38,7 +38,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { LinkState } from "./lib/reticulum/index.js";
-import { until, events, failOnSilentThrows } from "./test_app_source.mjs";
+import { install, until, events, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -183,13 +183,15 @@ test("the propagation node at a resume: what was parked for it is sent and what 
             _exchangeIsDown: () => exchangeDown,
             _flushPropagation: async () => { calls.push("send what was parked"); },
             _fetchPropagatedMessages: () => calls.push("fetch"),
+            _requestPathAgain: (hex, what) => calls.push(`ask for ${what}`),
         };
-        compile('_initPropagation(trigger = "announce")', { ActiveTab: { held }, console: quiet })(self)("visible");
+        install(self, { ActiveTab: { held }, console: quiet }, ['_initPropagation(trigger = "announce")', "_needPropagationNode()"]);
+        self._initPropagation("visible");
         return calls;
     };
     assert.deepEqual(run(), ["send what was parked", "fetch"]);
     assert.deepEqual(run({ exchangeDown: true }), [], "the exchange's return does it");
-    assert.deepEqual(run({ pubKey: "" }), [], "the node's announce brings its key, and does it then");
+    assert.deepEqual(run({ pubKey: "" }), ["ask for the propagation node"], "the announce that answers brings its key, and does it then");
     assert.deepEqual(run({ held: false }), [], "only the tab holding the identity");
 });
 

@@ -25,6 +25,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import * as Rfed from "./lib/rfed.js";
+import { fromHex } from "./lib/reticulum/bytes.js";
 import { Identity, LinkState } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { rfedPair, until } from "./test_link_pair.mjs";
@@ -54,11 +55,11 @@ async function client() {
         });
     }
     const env = {
-        IdMgr: { id: await Identity.create() }, ActiveTab: { held: true }, Rfed, rttMs, LinkState, msgpack, Date, console: quiet,
+        IdMgr: { id: await Identity.create() }, ActiveTab: { held: true }, Rfed, rttMs, LinkState, msgpack, fromHex, Date, console: quiet,
         RFED_PERSISTENT_KEYS: constValue("RFED_PERSISTENT_KEYS"), RFED_LINK_MAX_REQUEST_SIZE: 1_000_129,
         RFED_HELLO_RENEW_MS: constValue("RFED_HELLO_RENEW_MS"), RFED_LINK_IDLE: constValue("RFED_LINK_IDLE"),
         RFED_LINK_ESTABLISHING: constValue("RFED_LINK_ESTABLISHING"), RFED_LINK_ESTABLISHED: constValue("RFED_LINK_ESTABLISHED"),
-        RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"),
+        RFED_LINK_FAILED: constValue("RFED_LINK_FAILED"), PATH_ANSWER_MS: constValue("PATH_ANSWER_MS"),
     };
     const self = {
         ...withoutBackup(),
@@ -66,7 +67,7 @@ async function client() {
         _iface: { isDown: false },
         _cfg: { rfedNodeHash: node },
         _rfedLinks: new Map(), _rfedLinkPromises: new Map(), _rfedLinkState: new Map(), _rfedPending: new Map(),
-        _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
+        _pathAskedAt: new Map(), _rfedServiceReady: new Set(), _rfedServiceWaiters: new Map(), _rfedReopenArmed: new Set(), _rfedLinkGeneration: 0,
         _rfedSubscriptionPromises: new Map(), _rfedHello: null, _distroUploads: { cut() {} },
         _getRfedDest: () => { destinations.push("link"); return pair.destination; },
         _catchRfedNodeAnnounce() {}, _rfedRunPending() {}, _heardOn() {},
@@ -75,6 +76,7 @@ async function client() {
     };
     install(self, env, [
         "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "_waitForRfedService(aspects)",
+        "_requestPath(hex, what = hex.slice(0, 12))", "_requestPathAgain(hex, what)",
         "_markRfedServiceReady(aspects, event)", "_redriveRfedLink(key, trigger)", "_rfedPersistentBound(key)", "_exchangeIsDown()",
         "_ensureRfedLink()", "async _sayHello(link)", "_onRfedLinkEstablished(key, link, hello)", "_servePushes(link)",
     ]);
