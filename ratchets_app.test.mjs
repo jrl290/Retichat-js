@@ -35,10 +35,10 @@ import { encode } from "./lib/reticulum/msgpack.js";
 import { equal, fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { encodePacket, PacketType, DestinationType } from "./lib/reticulum/packet.js";
 import { addressHexOf, addressOf } from "./lib/hashes.js";
-import { distroAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
+import { readDeliveryAppData } from "./lib/lxmf/index.js";
 import { asLibraryRatchetStore, asStockRatchetFile } from "./lib/ratchet_store.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, build, compile, fn, install, methodBody, failOnSilentThrows } from "./test_app_source.mjs";
+import { ALICE, DISTRO_APP_DATA_METHODS, app, build, compile, fn, install, keptStampOf, methodBody, stampEnv, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -253,25 +253,26 @@ test("forgetting the identity, or replacing it with another, removes its stored 
 });
 
 test("the distro announce carries no ratchet: `/distro/announce [announce, false]`, nothing between the random hash and the signature, and it reads as an announce without one", async () => {
-    const distro = await Identity.create();
+    const distro = await Identity.fromPrivateKey(fromHex(ALICE.privateKey));
     const distroHash = addressOf(distro.publicKey, "lxmf.delivery");
     const asked = [];
     const page = storage();
+    page.sSet("distro_announce_stamp", keptStampOf(ALICE));
     const self = {
         _endpoint: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
         _rfedAsk: async (path, packed) => { asked.push([path, Rfed.decode(packed)]); return { ok: true }; },
     };
     install(self, {
         DistroManager: { has: true, identity: distro, hash: distro.hashHex, lxmfDeliveryHash: toHex(distroHash) },
-        Rfed, Buffer, distroAppData, OwnNames: { announce: null }, sSet: page.sSet, Date, console: quiet,
-    }, ['async _publishDistroAnnounce(why = "")', "_distroAppData()", "_rfedNodeInUse()"]);
+        ...stampEnv(), Rfed, Buffer, OwnNames: { announce: null }, sGet: page.sGet, sSet: page.sSet, Date, console: quiet,
+    }, ['async _publishDistroAnnounce(why = "")', ...DISTRO_APP_DATA_METHODS, "_rfedNodeInUse()"]);
     assert.equal(await self._publishDistroAnnounce("a test"), true);
     assert.equal(asked.length, 1);
     const [path, [announceData, ratchet]] = asked[0];
     assert.equal(path, "/distro/announce");
     assert.equal(ratchet, false, "no ratchet: the node sends it on with the context flag unset (RFed.md §5.2)");
     const appData = encode([null, null, [0xD0]]);
-    assert.equal(announceData.length, 64 + 10 + 10 + 64 + appData.length);
+    assert.equal(announceData.length, 64 + 10 + 10 + 64 + appData.length + 18, "the last 18 bytes: its network stamp (LXMF_BEHAVIOUR.md §4.1)");
 
     // As the node sends it on: an announce packet, context flag unset. A
     // page's endpoint takes it as the Distro's announce, with no ratchet.

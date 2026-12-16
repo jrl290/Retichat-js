@@ -33,10 +33,9 @@ import { Identity, LinkState } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { addressHexOf, destinationHash, identityHash, nameHash } from "./lib/hashes.js";
-import { distroAppData } from "./lib/lxmf/index.js";
 import * as Rfed from "./lib/rfed.js";
 import { BackupState, NodesHeard, OneRunAtATime, KEY, backupFieldRefusal, homeIsDown, nodeHash } from "./lib/rfed_backup.js";
-import { compile, constValue, fn, install, memoryStorage, methodBody, WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
+import { ALICE, DISTRO_APP_DATA_METHODS, compile, constValue, fn, install, keptStampOf, memoryStorage, methodBody, stampEnv, WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -134,7 +133,7 @@ const METHODS = [
     "_getRfedDest()", "_rfedDestOf(node)", "_rfedKeyOf(node)", "_requestPath(hex, what = hex.slice(0, 12))",
     "async _rfedRequest(path, packedValue)", "async _rfedLinkFor(path)", "_rfedLinkAvailable()", "async _rfedAsk(path, packedValue)",
     "_rfedRefusalClosesLink(read, what)", "_closeRefusedRfedLink(key, what)", "_rfedCarrier()", "_exchangeIsDown()",
-    "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", "_distroAppData()", "_servePushes(link)",
+    "_askRfedAnnounce(why)", "_onPageResume(trigger)", "_rfedOwn()", ...DISTRO_APP_DATA_METHODS, "_servePushes(link)",
     "async _forgetAtNode(why, pull = true)", "async _pullListedHere(hello)",
     // the backup
     "_rfedNodeInUse()", "_backupNode()", "async _askHomeForBackup(why)", "_takeNamedBackup(entry)", "_backupInUseAtStart()", "backupState()", "_tellBackupState()",
@@ -165,11 +164,13 @@ const METHODS = [
  * `node.refuse[path]` refuses it with a reason. The endpoint knows a node's
  * rfed.link once its announce is heard (`hear`).
  *
+ * The Distro is Alice, whose network stamp is kept unless `stamped` is false.
+ *
  * `wire` is what happened, in order: "<node> link" (a link made to it),
  * "<node> /path [value]" (each request it took), "<node> closed" (a link to
  * it closed by the device), "run at <node>" (the run after a hello).
  */
-async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro = true, held = true } = {}) {
+async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], distro = true, stamped = true, held = true } = {}) {
     const wire = [];
     const storage = memoryStorage();
     const clock = { now: 1_800_000_000_000 };
@@ -195,8 +196,9 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
 
     // The device: its identity, its Distro, its channels (hashes of 16 bytes).
     const me = counted(await Identity.create());
-    const distroIdentity = counted(await Identity.create());
+    const distroIdentity = counted(await Identity.fromPrivateKey(fromHex(ALICE.privateKey)));
     const D = Rfed.distroAddress(distroIdentity.hash);
+    if (stamped) storage.sSet("distro_announce_stamp", keptStampOf(ALICE));
     const channelHash = (name) => name.repeat(16);
     const channelRows = channels.map((name) => ({ channelName: `#${name}`, channelHash: channelHash(name), isSubscribed: true }));
     const ChannelStore = {
@@ -406,7 +408,7 @@ async function network({ names = ["home", "b", "c"], channels = ["aa", "ab"], di
     const handled = [];
     const posts = [];
     const env = {
-        ...CONSTS, Rfed, LinkState, msgpack, Buffer, rttMs, fromHex, toHex, identityHash, destinationHash, distroAppData,
+        ...CONSTS, ...stampEnv(), Rfed, LinkState, msgpack, Buffer, rttMs, identityHash, destinationHash,
         IdMgr: { has: true, id: me }, ActiveTab: { held }, DistroManager, ChannelStore, OwnNames: { announce: null },
         sGet: storage.sGet, sSet: storage.sSet, Harness, console: console_, Date: { now: () => clock.now },
         OneRunAtATime, homeIsDown, RFED_LINK_MAX_REQUEST_SIZE: 1_000_129,
@@ -571,6 +573,34 @@ test("in step: a link of its own to the backup, a silent hello, the same differe
     await n.self._backupInStep("a hello at home");
     assert.deepEqual(n.at("b").slice(9), ["link", "/hello [false, nil]", "/distro/announce", "closed"],
         "the hello, and the Distro's announce a day after the last one there (RFed.md §5.2); nothing else differs");
+});
+
+test("in step before the Distro's network stamp is made: no announce there, and the round counts as done; it goes, with its stamp, the next time the backup is brought in step", async () => {
+    // The backup holds no registration of the Distro, or one with an announce an earlier version handed in, without a stamp.
+    for (const earlier of [null, "93c0c091ccd0"]) {
+        const n = await network({ names: ["home", "b"], channels: ["aa"], stamped: false });
+        n.self._backup.setAutomatic(false);
+        n.self._backup.setChosen(n.node("b").hash);
+        if (earlier) {
+            n.self._backup.setDistroAnnounced(n.node("b").hash, n.D, earlier);
+            n.node("b").registration = { channels: new Map(), distros: new Map([[n.D, true]]), relays: [] };
+        }
+        n.hear("b", 1);
+        await upAtHome(n);
+        const first = ["link", "/hello [false, nil]", ...(earlier ? [] : ["/distro/register"]), "/channel/subscribe aa", "closed"];
+        assert.deepEqual(n.at("b"), first);
+        assert.equal(n.storage.sGet(KEY.BROUGHT).at, n.clock.now, "in step");
+        assert.equal(n.storage.sGet(KEY.DISTRO_ANNOUNCED)?.appData ?? null, earlier, "no announce kept as handed in");
+
+        // The stamp made, nothing else changed: no link for it alone.
+        n.storage.sSet("distro_announce_stamp", keptStampOf(ALICE));
+        await n.self._backupInStep("a hello at home");
+        assert.deepEqual(n.at("b"), first);
+        n.channelRows.push({ channelName: "#ba", channelHash: "ba".repeat(16), isSubscribed: true });
+        await n.self._backupInStep("this device's channels changed");
+        assert.deepEqual(n.at("b").slice(first.length), ["link", "/hello [false, nil]", "/distro/announce", "/channel/subscribe ba", "closed"]);
+        assert.equal(n.storage.sGet(KEY.DISTRO_ANNOUNCED).appData, `93c0c091ccd0c100${ALICE.stamp}0000`);
+    }
 });
 
 test("in step, one run at a time: a change during a run asks one more after it, and the asks meanwhile are that one", async () => {

@@ -67,6 +67,15 @@ same branch and day), from the same branch at
 `js/PROVENANCE.md` lists for telling the application that the node took its
 announce.
 
+For the network stamp of the Distro's announces (the same branch and day),
+which is `app.js`'s and changed no file of `lib/lxmf/`: the same diff; the
+parts of `app.js` that make and keep a stamp, follow a hello, bring a backup
+node in step and hand in the Distro's announce; `lib/distro.js`,
+`lib/rfed.js` and `lib/rfed_backup.js`; and the tests at the repository's
+root that run them. Alice in `test_app_source.mjs` is `identity_alice` of
+Reticulum-post's `js/vectors/reticulum_vectors.json`, and her stamp was made
+with `lib/reticulum`'s own search.
+
 From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
 a stamp, done just before by the same session. The private key and the stamp
 in `announce_record.test.js` are those of `announce_stamp` in its
@@ -100,8 +109,9 @@ it on every run.
 No LXMF implementation was opened, in any language, local or online: not
 `LXMF-master`, LXMF's source in `.venv`, `LXMF-rust`, Retichat-js
 `lib/rns/lxmf/` or any other part of `lib/rns/`, the test files at
-Retichat-js's root, anything under `RFed/rust/` or `RFed/python/`, the phone
-apps' code, or Sideband, NomadNet, MeshChat or any other LXMF program.
+Retichat-js's root except as given above, anything under `RFed/rust/` or
+`RFed/python/`, the phone apps' code, or Sideband, NomadNet, MeshChat or any
+other LXMF program.
 
 ## Libraries
 

@@ -113,7 +113,7 @@ test("app.js announces only lxmf.delivery, hears only rfed.link of RFed's addres
     const self = {
         _lxmf: { announceIfDue: async (iface) => { assert.equal(iface, self._iface); announced++; } },
         _iface: { isRegistered: true, isDown: false },
-        _stampOwnDestination() {},
+        _stampOwnDestination() {}, _stampDistro() {},
     };
     compile("_announce(force = false)", { console: { log() {}, warn() {} }, OwnNames: { announce: null } })(self)();
     assert.equal(announced, 1, "one look, the client's");

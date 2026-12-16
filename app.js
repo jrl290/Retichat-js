@@ -36,7 +36,7 @@ if (!(await browserReady)) await new Promise(() => {});
 // The browser's Reticulum library (Reticulum-post js/, copied in; see
 // lib/reticulum/SOURCE.txt), its PostInterface to the PHP node, and the
 // web client's LXMF code, all written from their descriptions.
-import { Endpoint, Identity, Link, LinkState, LINK_MDU, ReticulumError, systemRandom, searchAnnounceStamp, isWorth, ANNOUNCE_STAMP_COST } from "./lib/reticulum/index.js";
+import { Endpoint, Identity, Link, LinkState, LINK_MDU, ReticulumError, systemRandom, searchAnnounceStamp, announceStampMaterial, stampExtension, isWorth, ANNOUNCE_STAMP_COST } from "./lib/reticulum/index.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
 import { concat, equal, fromHex, toHex, utf8 } from "./lib/reticulum/bytes.js";
 import { PostInterface } from "./lib/post/post_interface.js";
@@ -592,6 +592,11 @@ const BUSY_LINGER_MS = 800;
  *  and kept with the identity (RnsClient._stampOwnDestination). Announces go
  *  without one until it is made, and it is announced as soon as it is. */
 const SEND_ANNOUNCE_STAMP = true;
+
+/** The network stamps kept here (sGet), each `{ destination, stamp }` in hex:
+ *  this device's own, and its Distro Address's (RnsClient._keptStamp). */
+const OWN_STAMP = "announce_stamp";
+const DISTRO_STAMP = "distro_announce_stamp";
 
 // =========================================================================
 //  STORE — localStorage helpers
@@ -2846,9 +2851,14 @@ const RnsClient = {
     // (LXMF_BEHAVIOUR.md §8.3, §8.4), by message id: how many of their sends
     // wait for one (_showStamping). Their bubbles show it (App._shownStatus).
     _stampingNow: new Map(),
-    // The search for this device's network stamp, while it runs: its
-    // AbortController (_stampOwnDestination; disconnect() aborts it).
+    // The search for a network stamp, while one runs (_searchStamp): its
+    // AbortController, with the key its stamp is to be kept under.
+    // disconnect() aborts it.
     _stampSearch: null,
+    // An announce of the distro that waits for its network stamp
+    // (_publishDistroAnnounce): { link, why }, the rfed.link it was due on
+    // and why it was due.
+    _distroAnnounceWaits: null,
     // §8.5: the stamps each message waits for, by message id:
     // { conversationHash, waits: Map(key -> { cost, kind, started, estimate,
     // cancel }) }, key the send (or a channel post's stamp) it is made for.
@@ -4225,8 +4235,10 @@ const RnsClient = {
             console.log("[rns] Skipping announce — no interface ready");
             return;
         }
-        // Its network stamp: kept, used while sending it is on, else made.
+        // Its network stamp: kept, used while sending it is on, else made;
+        // then the distro's.
         this._stampOwnDestination();
+        this._stampDistro();
         // [announce_name | nil, nil, []]: the Announce Display Name only
         // when the user has set one (DISPLAY_NAMES.md §2.2; LXMF_BEHAVIOUR.md §4.1).
         this._lxmf.displayName = OwnNames.announce;
@@ -4234,11 +4246,11 @@ const RnsClient = {
         announced.catch((e) => console.warn("[rns] announce error", e.message));
     },
 
-    /** The network stamp kept for `dest` (storage "announce_stamp"), when it
-     *  is worth 25 over that destination's material; else null (none kept,
-     *  or one kept for another identity). */
-    _keptAnnounceStamp(dest) {
-        const kept = sGet("announce_stamp");
+    /** The network stamp kept under `key` for `dest` (its `hash` and
+     *  `stampMaterial`), when it is worth 25 over that material; else null
+     *  (none kept, or one kept for another identity). */
+    _keptStamp(key, dest) {
+        const kept = sGet(key);
         if (!kept || kept.destination !== toHex(dest.hash)) return null;
         try {
             const stamp = fromHex(kept.stamp);
@@ -4249,42 +4261,92 @@ const RnsClient = {
     },
 
     /**
-     * This device's network stamp, for its lxmf.delivery destination
-     * (Reticulum-post RETICULUM_BEHAVIOUR.md §13.2): the one kept with the
-     * identity, else one searched for now in the background, on the
-     * session's thread in slices that let everything else run, and kept.
-     * Each try is a fresh chance, so a search that a disconnect() stops
-     * starts over at the next _announce() at no cost on average, whether
-     * an announce is due then or not. While SEND_ANNOUNCE_STAMP is on, the
-     * destination uses the stamp, and a stamp just made is announced at once.
+     * Searches for the network stamp of `dest` (Reticulum-post
+     * RETICULUM_BEHAVIOUR.md §13.2) in the background, on the session's
+     * thread in slices that let everything else run, and keeps it under
+     * `key`. One search at a time (_stampSearch). Each try is a fresh
+     * chance, so a search that a disconnect() stops starts over at the next
+     * _announce() at no cost on average, whether an announce is due then or
+     * not. `whose` is for the log. Resolves to the stamp, or null when it
+     * was not made.
      */
-    async _stampOwnDestination() {
-        const lxmf = this._lxmf;
-        const dest = lxmf?.delivery;
-        if (!dest || this._stampSearch) return;
-        const kept = this._keptAnnounceStamp(dest);
-        if (kept) {
-            if (SEND_ANNOUNCE_STAMP && !dest.stamp) dest.useStamp(kept);
-            return;
-        }
-        const search = new AbortController();
+    async _searchStamp(key, dest, whose) {
+        const search = Object.assign(new AbortController(), { key });
         this._stampSearch = search;
         const endpoint = this._endpoint;
         const started = Date.now();
         try {
             const { stamp, tries } = await this.busyWith("stamp", () =>
                 searchAnnounceStamp(dest.stampMaterial, { signal: search.signal, random: endpoint.random }));
-            sSet("announce_stamp", { destination: toHex(dest.hash), stamp: toHex(stamp) });
-            console.log(`[retichat] This device's network stamp is made and kept: ${tries} tries in ${((Date.now() - started) / 1000).toFixed(1)} s`);
-            if (SEND_ANNOUNCE_STAMP && this._lxmf === lxmf) {
-                dest.useStamp(stamp);
-                this._announce();
-            }
+            sSet(key, { destination: toHex(dest.hash), stamp: toHex(stamp) });
+            console.log(`[retichat] ${whose} network stamp is made and kept: ${tries} tries in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+            return stamp;
         } catch (e) {
-            if (e?.code !== "cancelled") console.warn(`[retichat] This device's network stamp was not made: ${e.message}`);
+            if (e?.code !== "cancelled") console.warn(`[retichat] ${whose} network stamp was not made: ${e.message}`);
+            return null;
         } finally {
             if (this._stampSearch === search) this._stampSearch = null;
         }
+    },
+
+    /**
+     * This device's network stamp, for its lxmf.delivery destination: the
+     * one kept with the identity, else one searched for now. While
+     * SEND_ANNOUNCE_STAMP is on, the destination uses the stamp, and a stamp
+     * just made is announced at once.
+     */
+    async _stampOwnDestination() {
+        const lxmf = this._lxmf;
+        const dest = lxmf?.delivery;
+        if (!dest) return;
+        const kept = this._keptStamp(OWN_STAMP, dest);
+        if (kept && SEND_ANNOUNCE_STAMP && !dest.stamp) dest.useStamp(kept);
+        if (kept || this._stampSearch) return;
+        const stamp = await this._searchStamp(OWN_STAMP, dest, "This device's");
+        if (stamp && SEND_ANNOUNCE_STAMP && this._lxmf === lxmf) {
+            dest.useStamp(stamp);
+            this._announce();
+        }
+    },
+
+    /** The Distro Address as its network stamp is made over it: its hash and
+     *  its material (§13.2). Null with no distro on this device. */
+    _distroToStamp() {
+        if (!DistroManager.has) return null;
+        const hash = fromHex(DistroManager.lxmfDeliveryHash);
+        return { hash, stampMaterial: announceStampMaterial(hash, DistroManager.identity.publicKey, Rfed.lxmfDeliveryNameHash()) };
+    },
+
+    /**
+     * The distro's network stamp (LXMF_BEHAVIOUR.md §4.1): the one kept for
+     * this Distro Address, else one searched for now, once this device's own
+     * is made. An announce that waited for it is handed in then, when the
+     * link it was due on is still up. On any other link, that link's own
+     * hello sees to it (_distroAtHello).
+     */
+    async _stampDistro() {
+        const own = this._lxmf?.delivery;
+        const distro = this._distroToStamp();
+        if (!own || !distro || this._stampSearch) return;
+        if (!this._keptStamp(OWN_STAMP, own) || this._keptStamp(DISTRO_STAMP, distro)) return;
+        if (!await this._searchStamp(DISTRO_STAMP, distro, "The distro's")) return;
+        const waits = this._distroAnnounceWaits;
+        if (waits?.link && waits.link === this._rfedCarrier()) await this._publishDistroAnnounce(waits.why);
+    },
+
+    /** The distro was made, adopted, replaced or forgotten: the network
+     *  stamp kept for one no longer on this device goes, and a search for
+     *  it ends. The stamp of the one held now is searched for. */
+    _onDistroChangedForStamp() {
+        if (DistroManager.loadError) return; // the key that does not open is still kept here
+        const kept = sGet(DISTRO_STAMP);
+        if (kept && kept.destination !== DistroManager.lxmfDeliveryHash) sSet(DISTRO_STAMP, null);
+        if (this._stampSearch?.key === DISTRO_STAMP) {
+            this._stampSearch.abort();
+            this._stampSearch = null;
+        }
+        this._distroAnnounceWaits = null;
+        this._stampDistro();
     },
 
     _parsePropagationNodeAnnounce(appData) {
@@ -9971,7 +10033,10 @@ const RnsClient = {
      * §5.2's rules there (BackupState.distroAnnounceDue); the relays: a
      * browser has none, so one the node lists is removed; then the
      * channels, each with its wake flag (false: a browser is never woken).
-     * Resolves to whether the node took every one.
+     * Resolves to whether the node took every one it was sent. An announce
+     * that is due before its network stamp is made is not sent, and that is
+     * no failure: it is due again the next time this node is brought in step
+     * (LXMF_BEHAVIOUR.md §4.1).
      */
     async _bringBackupInStep(link, hello, own, backup) {
         const after = Rfed.afterHello(own, hello);
@@ -10003,9 +10068,11 @@ const RnsClient = {
             } else if (after.announceDistros.includes(mine)) {
                 due = "the node holds none";
             } else {
-                due = this._backup.distroAnnounceDue(backup, mine, appData.toString("hex"), RFED_DISTRO_ANNOUNCE_AGAIN_MS);
+                due = this._backup.distroAnnounceDue(backup, mine, appData?.toString("hex"), RFED_DISTRO_ANNOUNCE_AGAIN_MS);
             }
-            if (due) {
+            if (due && !appData) {
+                console.log(`[retichat] 🛟 Backup ${at}: the Distro's announce is due (${due}) but its network stamp is not made yet: it goes the next time this node is brought in step`);
+            } else if (due) {
                 const announce = await Rfed.distroAnnounceData(DistroManager.identity, { appData });
                 if (await ask(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false), `the Distro's announce (${due})`)) {
                     this._backup.setDistroAnnounced(backup, mine, appData.toString("hex"));
@@ -10599,9 +10666,13 @@ const RnsClient = {
      *  [SF_RFED_DISTRO]]` (DISPLAY_NAMES.md §2.2), between clients (RFed.md
      *  §5.2): the Announce Display Name as bin, or nil when unset; no stamp
      *  cost; the SF_RFED_DISTRO flag, by which every reader recognises a
-     *  distro address. */
+     *  distro address. After it, the extension that carries the distro's
+     *  network stamp (LXMF_BEHAVIOUR.md §4.1). Null until the stamp is made:
+     *  an announce without one is never handed in. */
     _distroAppData() {
-        return Buffer.from(distroAppData(OwnNames.announce || null));
+        const distro = this._distroToStamp();
+        const stamp = distro && this._keptStamp(DISTRO_STAMP, distro);
+        return stamp ? Buffer.concat([distroAppData(OwnNames.announce || null), stampExtension(stamp)]) : null;
     },
 
     /** Why the distro `distro`'s announce is due at this node although the
@@ -10613,7 +10684,7 @@ const RnsClient = {
         if (!last || last.node !== this._rfedNodeInUse() || last.distro !== distro || !Number.isFinite(last.at)) {
             return "this device has handed none in at this node";
         }
-        if (last.appData !== this._distroAppData().toString("hex")) return "what it says has changed";
+        if (last.appData !== this._distroAppData()?.toString("hex")) return "what it says has changed";
         if (Date.now() - last.at >= RFED_DISTRO_ANNOUNCE_AGAIN_MS) return "a day or more since this device last handed one in";
         return null;
     },
@@ -10629,13 +10700,20 @@ const RnsClient = {
      * so it makes and signs the announce here (lib/rfed.js
      * distroAnnounceData), with no ratchet. `why` is the rule that made it
      * due, for the log. Accepted, the time and what it says are kept for
-     * _distroAnnounceDue. Resolves to whether the node took it.
+     * _distroAnnounceDue. Until its network stamp is made it waits
+     * (_distroAnnounceWaits), and _stampDistro calls this again. Resolves to
+     * whether the node took it.
      */
     async _publishDistroAnnounce(why = "") {
         if (!DistroManager.has) return false;
         const endpoint = this._endpoint;
         try {
             const appData = this._distroAppData();
+            this._distroAnnounceWaits = appData ? null : { link: this._rfedCarrier(), why };
+            if (!appData) {
+                console.log(`[distro] The distro's announce is due (${why}) and waits for its network stamp`);
+                return false;
+            }
             const announce = await Rfed.distroAnnounceData(DistroManager.identity, { appData });
             const read = await this._rfedAsk(Rfed.PATH.DISTRO_ANNOUNCE, Rfed.distroAnnounce(announce, false));
             if (this._endpoint !== endpoint) {
@@ -11617,10 +11695,11 @@ const RnsClient = {
         if (this._endpoint) this._stopReasons?.set(this._endpoint, this._stopWhy ?? "disconnect()");
         this._stopWhy = null;
         if (this._annTimer) { clearInterval(this._annTimer); this._annTimer = null; }
-        // The network stamp's search is this connection's: the next one's
-        // first _announce() starts it again (_stampOwnDestination).
+        // A network stamp's search is this connection's: the next one's
+        // first _announce() starts it again (_searchStamp).
         this._stampSearch?.abort();
         this._stampSearch = null;
+        this._distroAnnounceWaits = null;
         // The path requests still waiting for their stamps are not sent.
         this._endpoint?.stop();
         // A stopped tab (taken over by another, or reconnecting) re-drives
@@ -11753,6 +11832,9 @@ DistroManager.onChange(() => RnsClient._dropMembershipOwedToOtherDistros());
 // replaced goes, and so do the known siblings of a distro no group here uses.
 // Its owed group syncs stay owed (§10.5, kept by the line above).
 DistroManager.onChange(() => RnsClient._onDistroChangedForGroups());
+// LXMF_BEHAVIOUR.md §4.1: the distro's network stamp is kept as long as the
+// distro is on this device.
+DistroManager.onChange(() => RnsClient._onDistroChangedForStamp());
 // The backup is brought in step after any change to this device's own
 // registrations (app-links APPS-NEW-PROTOCOL-PLAN.md §7): a channel joined
 // or left, the Distro made, adopted or forgotten; a browser has no relays.
@@ -12038,7 +12120,7 @@ const SessionViewBridge = {
         Object.defineProperty(ActiveTab, "held", { configurable: true, get: () => view.state?.tabHeld === true });
         // What the stores' change hooks run (above RnsClient's end) is the
         // session's work, which the worker does; here, nothing.
-        for (const name of ["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_backupInStep"]) RnsClient[name] = () => {};
+        for (const name of ["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_onDistroChangedForStamp", "_backupInStep"]) RnsClient[name] = () => {};
         // The setting: kept here at once, for its field, and in the session.
         const setMax = RnsClient.setMaxStampCost;
         RnsClient.setMaxStampCost = (value) => {

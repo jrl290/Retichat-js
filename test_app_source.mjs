@@ -23,8 +23,8 @@ import { receivedRecord } from "./lib/retichat_message.js";
 import { distroTransferKeyFromFields } from "./lib/message_fields.js";
 import { sentTimeMs } from "./lib/day_markers.js";
 import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
-import { readMessage, PayloadRefused, validityOf, Validity, Field } from "./lib/lxmf/index.js";
-import { Identity } from "./lib/reticulum/index.js";
+import { readMessage, PayloadRefused, validityOf, Validity, Field, distroAppData } from "./lib/lxmf/index.js";
+import { Identity, announceStampMaterial, stampExtension, isWorth, ANNOUNCE_STAMP_COST } from "./lib/reticulum/index.js";
 import { addressHexOf, sha256 } from "./lib/hashes.js";
 
 export const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
@@ -179,6 +179,43 @@ export function memoryStorage() {
         sGet: (k) => (data.has(k) ? JSON.parse(data.get(k)) : null),
         sSet: (k, v) => { const kept = data.set(k, JSON.stringify(v)); writes.notify(); return kept; },
         watch: writes.watch,
+    };
+}
+
+/**
+ * Two identities of Reticulum-post's js/vectors, with a network stamp of
+ * their lxmf.delivery, worth 25 over `material`, so that a test needs no
+ * search for one. Bob, its device: the stamp is announce_stamp's in
+ * stamp_vectors.json. Alice, its Distro: lib/reticulum made the stamp.
+ */
+export const BOB = {
+    privateKey: "c8d3753ff875808a925eeeaa3102449191da02ef1968fb34a4272a8196b39c508f8c61ebb4678bc5a7dafce180ab1294c881c4890de2fa2f6879ecba2228ba18",
+    hash: "cf8a829939a16f3238324b100cf556e9",
+    material: "cf8a829939a16f3238324b100cf556e9486b43c4f826cae45002a1c7f810831b81723b7494f652073f327e399c95b4150fe5145158afc16ae13d36c2c2e5ff802efedbedab239a46c129dfd0ce3065266ec60bc318e2c0f0d908",
+    stamp: "430c458d7e9a0000000000271e09",
+};
+export const ALICE = {
+    privateKey: "e0fe106f8deac5608bf97017e04e9b24641b1f7bb3515495d871f1745a2a1640452e0b9d41d7429de23e86ff682a49396e706100deca4e423c2b76a87a654509",
+    hash: "7f2de20408b715707b7955dc545bd48b",
+    material: "7f2de20408b715707b7955dc545bd48b889cd6800ffb94aae42359addc52c3bfb8e27f6d9f7aeefb9ed639cf834299558fdcef8c1fc2631726cb4f60b2618aaa676ce36bfb2ef2363416bc123e01b5386ec60bc318e2c0f0d908",
+    stamp: "022a96df82b7d1245ff3a1da3329",
+};
+
+/** The stamp of one of them as app.js keeps it (_keptStamp). */
+export const keptStampOf = ({ hash, stamp }) => ({ destination: hash, stamp });
+
+/**
+ * What the Distro's announce says, its network stamp with it
+ * (LXMF_BEHAVIOUR.md §4.1). A test that runs _publishDistroAnnounce, or
+ * brings a backup in step, installs these beside it, over stampEnv().
+ */
+export const DISTRO_APP_DATA_METHODS = ["_distroAppData()", "_distroToStamp()", "_keptStamp(key, dest)"];
+
+/** What DISTRO_APP_DATA_METHODS and the search for a stamp import, and the keys the stamps are kept under. */
+export function stampEnv() {
+    return {
+        distroAppData, announceStampMaterial, stampExtension, isWorth, ANNOUNCE_STAMP_COST, fromHex, toHex,
+        OWN_STAMP: constValue("OWN_STAMP"), DISTRO_STAMP: constValue("DISTRO_STAMP"),
     };
 }
 

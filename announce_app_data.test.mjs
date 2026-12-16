@@ -23,10 +23,10 @@ import { Buffer } from "node:buffer";
 import { Identity } from "./lib/reticulum/index.js";
 import { decode, encode } from "./lib/reticulum/msgpack.js";
 import { concat, fromHex, toHex } from "./lib/reticulum/bytes.js";
-import { LxmfClient, DISTRO_MARK, deliveryAppData, distroAppData as libDistroAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
+import { LxmfClient, DISTRO_MARK, deliveryAppData, readDeliveryAppData } from "./lib/lxmf/index.js";
 import { FIELD_CUSTOM_TYPE, FIELD_CUSTOM_DATA, DISTRO_TRANSFER_TYPE, distroTransferKeyFromFields } from "./lib/message_fields.js";
 import * as Rfed from "./lib/rfed.js";
-import { install, memoryStorage, failOnSilentThrows } from "./test_app_source.mjs";
+import { ALICE, DISTRO_APP_DATA_METHODS, install, keptStampOf, memoryStorage, stampEnv, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -108,27 +108,29 @@ test("an unnamed distro announce carries no display name", () => {
 
 /**
  * The real _publishDistroAnnounce and _distroAppData over a real Distro
- * identity, the request going through the real _rfedAsk: the app_data
- * inside the announce it hands the node, `/distro/announce [announce,
- * false]` (RFed.md §5.2), checked to be what the Distro's signature covers.
+ * identity (Alice), the request going through the real _rfedAsk: the
+ * app_data inside the announce it hands the node, `/distro/announce
+ * [announce, false]` (RFed.md §5.2), checked to be what the Distro's
+ * signature covers, and given without the network stamp at its end.
  */
 async function distroAppData(announceName) {
-    const distro = await Identity.create();
+    const distro = await Identity.fromPrivateKey(fromHex(ALICE.privateKey));
     const address = Rfed.distroAddress(distro.hash);
     const asked = [];
     const storage = memoryStorage();
+    storage.sSet("distro_announce_stamp", keptStampOf(ALICE));
     const env = {
         DistroManager: { has: true, identity: distro, hash: distro.hashHex, lxmfDeliveryHash: address },
-        Rfed, Buffer, distroAppData: libDistroAppData, Date, sSet: storage.sSet, sGet: storage.sGet,
+        ...stampEnv(), Rfed, Buffer, Date, sSet: storage.sSet, sGet: storage.sGet,
         OwnNames: { announce: announceName }, console: { log() {}, warn() {}, error() {} },
     };
     const self = {
-        _endpoint: {}, _cfg: { rfedNodeHash: "ab".repeat(16) },
+        _endpoint: {}, _cfg: { rfedNodeHash: "ab".repeat(16) }, _rfedCarrier: () => null,
         _rfedRequest: async (path, packed) => { asked.push([path, Rfed.decode(packed)]); return [true]; },
         _closeRefusedRfedLink: () => assert.fail("an accepted announce closes nothing"),
     };
     install(self, env, [
-        'async _publishDistroAnnounce(why = "")', "_distroAppData()",
+        'async _publishDistroAnnounce(why = "")', ...DISTRO_APP_DATA_METHODS,
         "async _rfedAsk(path, packedValue)", "_rfedRefusalClosesLink(read, what)", "_rfedNodeInUse()",
     ]);
     assert.equal(await self._publishDistroAnnounce("a test"), true);
@@ -146,7 +148,8 @@ async function distroAppData(announceName) {
     assert.ok(await distro.verify(concat(fromHex(address), head, appData), signature),
         "the app_data is what the Distro signed");
     assert.equal(storage.sGet("rfedDistroAnnounced").appData, appData.toString("hex"), "what it said is kept for §5.2's rules");
-    return appData;
+    assert.equal(appData.subarray(-18).toString("hex"), `c100${ALICE.stamp}0000`, "its network stamp (LXMF_BEHAVIOUR.md §4.1)");
+    return appData.subarray(0, -18);
 }
 
 test("_publishDistroAnnounce signs [announce_name | nil, nil, [SF_RFED_DISTRO]]", async () => {

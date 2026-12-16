@@ -1357,7 +1357,7 @@ test("what reaches the user's own action (_oweDistro) begins with the user and n
     assert.match(member("SessionViewBridge._wrapStores"), /if \(localStorage\.writes !== before\) \{\s*try \{\s*view\.run\(`\$\{storeName\}\.\$\{method\}`, args\);/,
         "sent from a tab only once the call wrote its copy");
     assert.deepEqual(at(/\b(?:this|view)\.run\(/g), ["SessionWorker.start", "SessionViewBridge._wrapStores"], "and nothing else runs one");
-    assert.match(member("SessionViewBridge.install"), /for \(const name of \["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_backupInStep"\]\) RnsClient\[name\] = \(\) => \{\};/);
+    assert.match(member("SessionViewBridge.install"), /for \(const name of \["_dropMembershipOwedToOtherDistros", "_onDistroChangedForGroups", "_onDistroChangedForStamp", "_backupInStep"\]\) RnsClient\[name\] = \(\) => \{\};/);
     assert.match(member("SessionViewBridge._reloadStores"), /Object\.assign\(DistroOutboxStore, new DistroOutbox\(nameStorage\)\);/, "a tab's copy, read again");
 
     // Send again: the click of the button an unconfirmed send's bubble shows (App._buildUnconfirmed), and the one call

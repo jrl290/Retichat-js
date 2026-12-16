@@ -36,13 +36,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 
-import { Identity, LinkState } from "./lib/reticulum/index.js";
+import { Identity, LinkState, ReticulumError, announceStampMaterial, isWorth, readStampExtension } from "./lib/reticulum/index.js";
+import { readAnnounce } from "./lib/reticulum/announce.js";
 import * as msgpack from "./lib/reticulum/msgpack.js";
-import { toHex } from "./lib/reticulum/bytes.js";
+import { fromHex, toHex } from "./lib/reticulum/bytes.js";
 import { distroAppData } from "./lib/lxmf/index.js";
 import { channelHash } from "./lib/rfed_channel.js";
 import * as Rfed from "./lib/rfed.js";
-import { app, constValue, install, methodBody, memoryStorage, withoutBackup, until, events, failOnSilentThrows } from "./test_app_source.mjs";
+import { ALICE, BOB, DISTRO_APP_DATA_METHODS, app, constValue, install, keptStampOf, methodBody, memoryStorage, stampEnv, withoutBackup, until, events, failOnSilentThrows } from "./test_app_source.mjs";
 
 failOnSilentThrows();
 
@@ -95,8 +96,11 @@ function gate() {
 /**
  * A page connected to its node, its rfed.link up with the node's hello
  * accepted. It holds the stored `channels` (by name) and, with `distro`, a
- * Distro, whose announce it handed in at this node an hour ago saying what
- * it says now (`announced`; null: none handed in there). `p.pages.distro`
+ * Distro (Alice), whose announce it handed in at this node an hour ago
+ * saying what it says now (`announced`; null: none handed in there). With
+ * `stamped` false, the Distro's network stamp is not made, that announce was
+ * an earlier version's, which carried none, and a search _stampDistro()
+ * starts ends when the test calls `stampFound()`. `p.pages.distro`
  * answers /distro/pull in turn and `p.pages.channels[name]` /channel/pull
  * (an Error is thrown by the request, as _rfedRequest rejects; once they
  * run out, an empty page); `answers[path]` any other request (default
@@ -113,7 +117,7 @@ function gate() {
  * out among them: what a test waits on (until()).
  */
 async function page({
-    distro = true, channels = ["a", "b"], announced = { ageMs: HOUR }, announceName = null,
+    distro = true, stamped = true, channels = ["a", "b"], announced = { ageMs: HOUR }, announceName = null,
     answers = {}, onRequest = null,
 } = {}) {
     const wire = [];
@@ -127,8 +131,15 @@ async function page({
     const console = { log: say("log"), warn: say("warn"), error: say("error") };
     const storage = memoryStorage();
     const me = await Identity.create();
-    const distroIdentity = distro ? await Identity.create() : null;
+    const distroIdentity = distro ? await Identity.fromPrivateKey(fromHex(ALICE.privateKey)) : null;
     const D = distro ? Rfed.distroAddress(distroIdentity.hash) : null;
+    storage.sSet("announce_stamp", keptStampOf(BOB));
+    if (distro && stamped) storage.sSet("distro_announce_stamp", keptStampOf(ALICE));
+    const searches = [];
+    const searchAnnounceStamp = (material, { signal }) => new Promise((resolve, reject) => {
+        searches.push({ material: toHex(material), found: () => resolve({ stamp: fromHex(ALICE.stamp), tries: 1 }) });
+        signal.addEventListener("abort", () => reject(new ReticulumError("cancelled", "the stamp search was cancelled")));
+    });
     const DistroManager = distro
         ? { has: true, identity: distroIdentity, hash: distroIdentity.hashHex, lxmfDeliveryHash: D }
         : { has: false, identity: null, hash: null, lxmfDeliveryHash: null };
@@ -164,6 +175,8 @@ async function page({
         ...withoutBackup(),
         // The connection: its endpoint (lib/reticulum), which holds no links of lib/lxmf's here.
         _endpoint: { name: "connection 1", links: () => [], stop() {} },
+        _lxmf: { delivery: { hash: fromHex(BOB.hash), stampMaterial: fromHex(BOB.material) } },
+        _stampSearch: null, _distroAnnounceWaits: null,
         _stopReasons: new WeakMap(),
         _cfg: { rfedNodeHash: NODE, propagationNodeHash: "cd".repeat(16), propagationNodePubKey: "ef".repeat(64) },
         _rfedLinks: new Map([["link", link]]),
@@ -216,7 +229,8 @@ async function page({
         },
     };
     const env = {
-        Rfed, LinkState, Buffer, Date, ChannelStore, DistroManager, OwnNames, distroAppData,
+        ...stampEnv(), searchAnnounceStamp,
+        Rfed, LinkState, Buffer, Date, ChannelStore, DistroManager, OwnNames,
         IdMgr: { has: true, id: me }, ActiveTab: { held: true },
         sGet: storage.sGet, sSet: storage.sSet, channelHash,
         RFED_LINK_FAILED, RFED_HELLO_PULL_PAGES, RFED_DISTRO_ANNOUNCE_AGAIN_MS,
@@ -228,7 +242,9 @@ async function page({
         "async _runAfterHello(link, hello, comingUp)",
         "_rfedOwn()",
         "async _distroAtHello(hello, after)",
-        "_distroAppData()",
+        ...DISTRO_APP_DATA_METHODS,
+        "async _searchStamp(key, dest, whose)",
+        "async _stampDistro()",
         "_distroAnnounceDue(distro)",
         "async _registerDistro()",
         'async _publishDistroAnnounce(why = "")',
@@ -251,7 +267,7 @@ async function page({
     if (distro && announced) {
         storage.sSet("rfedDistroAnnounced", {
             node: NODE, distro: D, at: Date.now() - announced.ageMs,
-            appData: announced.appData ?? self._distroAppData().toString("hex"), ...(announced.over ?? {}),
+            appData: announced.appData ?? hex(self._distroAppData() ?? distroAppData(announceName)), ...(announced.over ?? {}),
         });
     }
     const distroPulls = { ...events(), count: 0 };
@@ -268,7 +284,7 @@ async function page({
     const runFailures = () => logged.error.filter((l) => l.startsWith("[retichat] The run after RFed's hello failed"));
     return {
         self, link, wire, requests, asked, distroPulls, handled, posts, closes, logged, storage, store, pages, me, distroIdentity, D, OwnNames,
-        ChannelStore, console, accept, message, runFailures,
+        ChannelStore, console, accept, message, runFailures, searches, stampFound: () => searches.at(-1).found(),
     };
 }
 
@@ -379,8 +395,10 @@ test("the Distro's announce at a hello, by §5.2's rules: when the node holds no
     assert.equal(why(none), "the node holds none");
 
     const changed = await page({ announceName: "Alice" });
-    changed.storage.sSet("rfedDistroAnnounced", { ...changed.storage.sGet("rfedDistroAnnounced"),
-        appData: toHex(distroAppData(null)) });     // handed in before the name was set
+    changed.OwnNames.announce = null;               // handed in before the name was set
+    const unnamed = changed.self._distroAppData().toString("hex");
+    changed.OwnNames.announce = "Alice";
+    changed.storage.sSet("rfedDistroAnnounced", { ...changed.storage.sGet("rfedDistroAnnounced"), appData: unnamed });
     await changed.accept(listed(changed, true), false);
     assert.equal(announces(changed), 1);
     assert.equal(why(changed), "what it says has changed");
@@ -420,6 +438,95 @@ test("the Distro's announce at a hello, by §5.2's rules: when the node holds no
     assert.equal(refused.storage.sGet("rfedDistroAnnounced"), null);
     await refused.accept(listed(refused, true), false);
     assert.equal(announces(refused), 2);
+});
+
+/** The announces of the Distro handed in, read as the network reads one
+ *  (lib/reticulum): each with the network stamp at its end. */
+async function handedIn(p) {
+    const announces = p.requests.filter((r) => r.path === "/distro/announce").map((r) => Uint8Array.from(r.value[0]));
+    return Promise.all(announces.map(async (data) => {
+        const announce = await readAnnounce({ destination: fromHex(p.D), data, contextFlag: false });
+        assert.equal(announce.ok, true, announce.reason);
+        return { data, announce, stamp: readStampExtension(data).stamp };
+    }));
+}
+
+test("the Distro's announce carries its network stamp, which its signature covers; what is kept of it has the stamp in it", async () => {
+    const p = await page({ announced: null });
+    await p.accept(hello({ channels: [["a", false], ["b", false]], distros: [[p.D, true]] }), false);
+    const [{ data, announce, stamp }] = await handedIn(p);
+    assert.ok(isWorth(announceStampMaterial(fromHex(p.D), p.distroIdentity.publicKey, Rfed.lxmfDeliveryNameHash()), stamp, 25));
+    assert.equal(announce.linkCost, 0);
+    assert.equal(hex(announce.appData), hex(distroAppData(null)), "before it, what the Distro says");
+    assert.equal((await readAnnounce({ destination: fromHex(p.D), data: data.subarray(0, -18), contextFlag: false })).reason, "bad signature");
+    assert.equal(p.storage.sGet("rfedDistroAnnounced").appData, `${hex(distroAppData(null))}c100${ALICE.stamp}0000`);
+});
+
+test("an earlier version handed in an announce without a network stamp: the next hello hands in one that has it, and the hello after that none", async () => {
+    const listed = (p) => hello({ channels: [["a", false], ["b", false]], distros: [[p.D, true]] });
+    const p = await page({ announced: { ageMs: HOUR, appData: hex(distroAppData(null)) } });
+    await p.accept(listed(p), false);
+    assert.deepEqual(p.wire, [AT_NODE, "/distro/announce"]);
+    assert.equal(toHex((await handedIn(p))[0].stamp), ALICE.stamp);
+    await p.accept(listed(p), false);
+    assert.equal(p.requests.length, 1);
+
+    // Its stamp not made yet at that hello: handed in once it is.
+    const q = await page({ stamped: false });
+    assert.equal(q.storage.sGet("rfedDistroAnnounced").appData, hex(distroAppData(null)));
+    q.self._stampDistro();
+    await q.accept(listed(q), false);
+    assert.deepEqual(q.requests, []);
+    q.stampFound();
+    await until(q.storage.watch, () => q.storage.sGet("rfedDistroAnnounced").appData.endsWith(`c100${ALICE.stamp}0000`), "the announce handed in, and kept");
+    assert.equal(toHex((await handedIn(q))[0].stamp), ALICE.stamp);
+    await q.accept(listed(q), false);
+    assert.equal(q.requests.length, 1);
+});
+
+test("no step of the run after a hello waits for the Distro's network stamp: without it no announce is handed in, and it goes when the stamp is made, if the link is still up", async () => {
+    const start = async () => {
+        const p = await page({ stamped: false, announced: null, channels: ["a"] });
+        p.self._stampDistro();                      // as _announce() does
+        assert.deepEqual(p.searches.map((s) => s.material), [ALICE.material]);
+        p.pages.distro.push([true, [p.message("one")], false]);
+        await p.accept(hello({ waiting: [[p.D, 1]], lxmf: 1 }));
+        assert.deepEqual(p.wire, [AT_NODE, "/distro/register", "/distro/pull", "outbox: hello", "lxmf: /get", "/channel/subscribe #a"], "the whole run, and no announce");
+        assert.equal(p.self._rfedHelloRun, null);
+        assert.equal(p.storage.sGet("rfedDistroAnnounced"), null);
+        p.wire.length = 0;
+        return p;
+    };
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+    const p = await start();
+    p.stampFound();
+    await until(p.storage.watch, () => p.storage.sGet("rfedDistroAnnounced"), "the announce taken");
+    assert.deepEqual(p.wire, ["/distro/announce"]);
+    assert.equal(p.self._distroAnnounceWaits, null);
+    assert.equal(toHex((await handedIn(p))[0].stamp), ALICE.stamp);
+    assert.ok(p.logged.log.some((l) => l.endsWith("registered: the node holds none")));
+
+    // The link went before: the next one's hello finds it due.
+    const q = await start();
+    q.link.state = LinkState.CLOSED;
+    q.stampFound();
+    await turn();
+    assert.deepEqual(q.storage.sGet("distro_announce_stamp"), keptStampOf(ALICE));
+    assert.deepEqual(q.wire, []);
+    q.link.state = LinkState.ACTIVE;
+    await q.accept(hello({ channels: [["a", false]], distros: [[q.D, false]] }), false);
+    assert.deepEqual(q.wire, [AT_NODE, "/distro/announce"]);
+
+    // Stopped before: the search ends with the connection.
+    const r = await start();
+    stoppable(r);
+    r.self.disconnect();
+    r.stampFound();
+    await turn();
+    assert.equal(r.storage.sGet("distro_announce_stamp"), null);
+    assert.deepEqual(r.wire, []);
+    assert.deepEqual([r.logged.warn, r.logged.error], [[], []]);
 });
 
 test("a registration under a Distro this device no longer holds is removed, and what waits under it is not pulled", async () => {
