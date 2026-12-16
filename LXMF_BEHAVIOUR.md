@@ -251,12 +251,49 @@ Two more steps follow, in this order:
   for compression. It holds no `0`, so a Distro Address gets no compressed
   Resources either.
 
-**When the web client announces. Our rule** (the web client's default,
-`announceIntervalMs` in its config): it announces each time its exchange
-registers with the PHP node, and then every 300 seconds while the exchange is
-up. A new name goes out with the next announce. A Distro Address's announces
-go to the RFed node over its link, and reach the network through the gateway
-(Reticulum-post `spec/POST.md` §15).
+**When the web client announces.** A transport node of RNS 1.6.2 passes on
+only so many announces of one destination. It takes six in a row that each
+come less than an hour after the one before. After that it refuses them until
+an hour has passed since the last one it took, and then the count starts
+again. An announce without a good network stamp (R§13.2) it drops before it
+counts. Nodes of 1.6.2 also forget a path that nothing has used for 105
+minutes.
+
+**Our rule:** the web client keeps a record of its last announce and
+announces only when one is due. One is due when any of these holds:
+
+1. there is no record, or it is of another destination;
+2. the interface id the PHP node gave the exchange is not the one the last
+   announce went out on. A node that has no row of the browser gives it a new
+   id, and knows no path to it. A page that is loaded again gets its old id
+   back, and the node still has its path;
+3. the app data is not what the last announce carried (a new name);
+4. the last announce had no network stamp, and the destination has one now;
+5. 65 minutes have passed since the last announce.
+
+**Our rule, the limit:** announces with a network stamp are counted as a
+1.6.2 node counts them, with 65 minutes in place of the hour, because those
+nodes drop a count some minutes after the hour. Once six have gone out that
+each came less than 65 minutes after the one before, the next one waits until
+65 minutes after the last, whatever makes it due. An announce without a stamp
+is not counted and does not wait.
+
+The web client looks whether an announce is due when its exchange registers,
+when its network stamp is made, and every 300 seconds while the exchange is
+up (`announceIntervalMs` in its config). So a new name goes out within five
+minutes, and an idle page announces once in 65 to 70 minutes.
+
+The record is kept in the page's storage, so loading the page again does not
+start the count again. It holds the destination hash, the interface id, the
+app data, when the last announce went out and whether it had a stamp, and for
+the limit the time of the last announce with a stamp and how many are in the
+row. A time in the record that is later than the clock's (the clock was set
+back) is taken as now. When the interface reports an announce lost (R§5.7),
+the PHP node may not have it: the record forgets its interface id, so the
+next look finds it due, and the count stays as it is.
+
+A Distro Address's announces go to the RFed node over its link, and reach the
+network through the gateway (Reticulum-post `spec/POST.md` §15).
 
 *Vectors: `delivery_announce_data`* (five app data, each with what stock LXMF
 reads from it, and for the name written as a str what the web client reads),
