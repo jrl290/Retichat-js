@@ -284,10 +284,10 @@ const DEFAULT_CONFIG = {
 //      recorded, and done again once the destination is shown to be
 //      reachable. Here that event is the service announce: _rfedPending
 //      records the wanted operation, and _markRfedServiceReady re-drives it.
-//      rfed re-announces its services only every 6 hours (since 2026-09-23;
-//      it was 15 minutes before), so an intent is re-driven by an announce
-//      only when one comes early (rfed restarting) and otherwise expires
-//      (RFED_PENDING_TIMEOUT_MS). The persistent links do not rely on it:
+//      The node announces every 65 minutes, so an intent is re-driven only
+//      by one that comes early (the node restarting) or by the answer to a
+//      path request, and otherwise expires (RFED_PENDING_TIMEOUT_MS). The
+//      persistent links do not rely on it:
 //      the exchange coming back and the page events re-drive them
 //      (_onPageResume).
 //
@@ -448,11 +448,9 @@ const RFED_PERSISTENT_KEYS = ["link"];
 
 // How long a pending operation stays eligible for re-driving, as long as
 // LXMF's own propagation client waits for a path, then it gives up rather than firing against a
-// node that has genuinely gone away. Written when services re-announced
-// every 15 min, so it spanned a few announce cycles; since 2026-09-23 they
-// re-announce every 6 h (RFed-rust destinations.rs
-// SERVICE_REFRESH_INTERVAL_SECS), so only an early announce (rfed
-// restarting) re-drives an intent before it expires.
+// node that has genuinely gone away. Shorter than the 65 minutes between the
+// node's announces: only an early one (the node restarting) or the answer to
+// a path request re-drives an intent before it expires.
 const RFED_PENDING_TIMEOUT_MS = 45 * 60 * 1000;
 
 /** How long the answer to a path request may take before something that still
@@ -3492,7 +3490,7 @@ const RnsClient = {
         // interface up-edge (app-links interface_online, lib.rs:1040): an
         // outage long enough to time out rfed.link or the propagation link
         // leaves them down, and nothing else brings them back while the tab
-        // stays visible and idle (rfed announces every 6 h). The
+        // stays visible and idle (rfed announces every 65 minutes). The
         // connection's first "up" is not one: that is initialization, which
         // the registration and the announces drive (§5).
         //
@@ -8523,7 +8521,7 @@ const RnsClient = {
         // had no way to make progress and simply sat there — observed
         // 2026-08-09 01:12, where RFed had announced at 01:11 (restart) and the
         // client, opened at 01:12:12, waited out the whole service refresh
-        // interval (then 15 minutes; 6 hours since 2026-09-23) with every
+        // interval (then 15 minutes, now 65) with every
         // distro call unusable.
         //
         // A node of RFed version 3 has one RFed address, rfed.link (RFed.md
@@ -8650,7 +8648,7 @@ const RnsClient = {
         // from the node's announce or nowhere: a browser that started up with
         // no rfedNodePubKey failed every RFed call with "RFed node identity
         // is not known yet" until one came (the startup path request is what
-        // brings it in practice; the node announces every 6 hours).
+        // brings it in practice; the node announces every 65 minutes).
         this._catchRfedNodeAnnounce(event);
         const key = aspects.join(".");
         // An explicit event for the persistent links: the next close of one
@@ -8689,9 +8687,9 @@ const RnsClient = {
      *
      * LXMF's own propagation client parks what it wanted in the same way,
      * and does it once a path exists. Same shape, different event: an
-     * announce is our proof of reachability. rfed re-announces its services every 6 hours (15
-     * minutes until 2026-09-23), so an intent outlives RFED_PENDING_TIMEOUT_MS
-     * only when an announce comes early; the persistent links are re-driven
+     * announce is our proof of reachability. The node announces every 65
+     * minutes, so before RFED_PENDING_TIMEOUT_MS only an early announce or
+     * the answer to a path request comes; the persistent links are re-driven
      * by the exchange and the page coming back as well (_onPageResume).
      *
      * One pending operation per aspect — re-driving the same intent twice is
