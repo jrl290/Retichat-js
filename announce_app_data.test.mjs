@@ -32,11 +32,12 @@ failOnSilentThrows();
 
 const app = await readFile(new URL("./app.js", import.meta.url), "utf8");
 
-/** lib/lxmf's client's announce(), over a delivery destination that keeps what it is given. */
+/** lib/lxmf's client, over a delivery destination that keeps what it is given. */
 function makeClient(displayName = null) {
     const announced = [];
-    const client = { delivery: { announce: async (appData) => { announced.push(Buffer.from(appData)); } }, displayName };
-    return { announce: () => LxmfClient.prototype.announce.call(client), client, announced };
+    const client = new LxmfClient({ endpoint: { log() {}, clock: { now: () => 0 } }, identity: null, displayName });
+    client.delivery = { stamp: null, announce: async (appData) => { announced.push(Buffer.from(appData)); return appData; } };
+    return { announce: () => client.announce(), client, announced };
 }
 
 test("the client announces [nil, nil, []] while no Announce Display Name is set", async () => {

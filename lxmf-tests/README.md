@@ -16,7 +16,7 @@ const iface = new PostInterface({ url, identity });
 endpoint.attach(iface);
 const lxmf = new LxmfClient({ endpoint, identity, store, filter, accept });
 await lxmf.start();                 // the user's lxmf.delivery, with ratchets
-lxmf.announceWith(iface);           // on each registration, then every 300 s while up
+lxmf.announceWith(iface);           // looks on each registration, then every 300 s while up
 iface.start();
 
 lxmf.on('message', ({ message, validity, method }) => { /* message.text, message.fields */ });
@@ -32,17 +32,21 @@ await lxmf.fetch();                               // /get, the web client's way 
 
 Options: `endpoint`, `identity` (with its private key), `store` (`{ get(key),
 set(key, value) }`, async, kept across reloads: the seen hashes, the
-transient ids held, the tickets, the node's costs, the ratchets), `filter`
+transient ids held, the tickets, the node's costs, the ratchets, the record
+of the last announce), `filter`
 (the privacy filter of §7.4, asked first with `{ source, sourceHex, method,
 peekFields }`: 'source' keeps the source, 'group' lets a Group message in,
 false drops the message unread and unproved), `accept` (`({ message,
 validity, method, kept })`: false refuses a message before its proof),
-`displayName` (the Announce Display Name; empty by default).
+`displayName` (the Announce Display Name; empty by default), `announced` (an
+`AnnounceRecord`, to keep that record elsewhere than in `store`).
 
 | Member | What it does |
 |---|---|
 | `start()` | Adds `lxmf.delivery` (ratchets; links taken; message Resources up to 1,000,000 bytes, §7.2) and loads what is kept. |
-| `announce()`, `announceWith(postInterface)` | `[name or nil, nil, []]` (§4.1); with the interface, on each registration and every 300 s while up. |
+| `announceIfDue(postInterface)` | Announces `[name or nil, nil, []]` on the endpoint's PostInterface when an announce is due and the limit lets it go (§4.1). Gives the bytes sent, or null. The application calls it when the network stamp is made. |
+| `announceWith(postInterface)` | Calls `announceIfDue` on each registration and every 300 s while up. |
+| `announce()` | Announces, due or not. It counts in the record as any other. |
 | `compose({ to, content, title, fields, notify, timestamp })` | A Message; with `notify` (the default) field 0c carries a new delivery-notification ticket (§9). |
 | `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. |
 | `setPropagationNode(hash)` | The node the client uploads to and fetches from; its announce sets the stamp cost (§8.3). |
@@ -71,6 +75,8 @@ direct Resource, `{ sent, total }` in parts).
 `distroAppData`, `readDeliveryAppData(appData, { address })` (gives
 `displayName`, the web client's reading, and `stockDisplayName`, stock's;
 with `address` its own old ending comes off), `readPropagationAppData` (§4);
+`AnnounceRecord(store, key)`, which keeps the record of the last announce and
+says whether the next is due and how long the limit holds it back (§4.1);
 `workblock`, `stampValue`, `findStamp`, `ticketStamp` (§8); `lxmfData`,
 `transientIdOf`, `stampCostFor`, `propagationStamp`, `packUpload`,
 `openLxmfData` (§6.3, §7.3); `checkPayload` (§2's refusals; gives the

@@ -41,6 +41,26 @@ Later merges of `lxmf-description` were read as diffs of `LXMF_BEHAVIOUR.md`
 alone, the last at `ca92d2a` (2026-11-30: §11.1's unconfirmed sends, and
 §11.2's small curve library for browsers whose WebCrypto lacks one).
 
+For announces made only when one is due (branch `rns-1.6-complete`,
+2026-12-16), from the same branch at
+`8f62070e53078c212d37d3300fa314e76430686e`:
+
+- `LXMF_BEHAVIOUR.md`: that commit's change, read as a diff, then §1, §3, §4
+  and §10 to §12 in full;
+- `lib/lxmf/client.js` as far as the sending, `lib/lxmf/index.js`, and this
+  folder's notes, its helpers, and the parts of its tests that announce;
+- the lines of the scripts at the repository's root that make an `Endpoint`,
+  ask for a path or name the stamp search, found with grep: two of them are
+  in `app.js`, the import of the library and the call of the stamp search.
+  Nothing else of `app.js` was opened before this code was written;
+- then `announce_app_data.test.mjs` at the root, two of whose tests call the
+  client's `announce()`.
+
+From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
+a stamp, done just before by the same session. The private key and the stamp
+in `announce_record.test.js` are those of `announce_stamp` in its
+`js/vectors/stamp_vectors.json`.
+
 Public standards, from memory of them: FIPS 180-4 (SHA-256, written out in
 `sha256.js`), RFC 5869 (HKDF), and the msgpack specification (its timestamp
 extension too, for §2's timestamp keys).

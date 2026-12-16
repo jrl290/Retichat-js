@@ -223,7 +223,7 @@ test('propagation_announce_data (§4.2)', () => {
 
 /** Bob's endpoint knowing Alice and Bob; Alice's knowing Bob (no ratchet). */
 async function opportunisticPacket(v) {
-  const random = [unhex(v.packet_ephemeral_private_key)];
+  const random = [new Uint8Array(16), unhex(v.packet_ephemeral_private_key)]; // the endpoint draws its transport id first (R§6.4)
   const packet = unhex(v.packet);
   random.push(packet.subarray(19 + 32, 19 + 48));
   const endpoint = new Endpoint({ clock: new VirtualClock(v.timestamp), random: (n) => { const next = random.shift(); assert.equal(next.length, n); return next; }, log: () => {} });

@@ -52,23 +52,31 @@ test('the web client announces [name or nil, nil, []] (§4.1)', async () => {
   assert.ok(heard[1].ratchet, 'its lxmf.delivery has ratchets');
 });
 
-test('it announces each time the exchange registers, then every 300 s while up (Our rule §4.1)', async () => {
+test('it looks whether an announce is due each time the exchange registers, then every 300 s while up (Our rule §4.1)', async () => {
   const { medium, a } = await pair();
-  const iface = new Emitter();
+  const iface = a.endpoint.interface;
   iface.isUp = false;
   a.client.announceWith(iface);
+  // A new name makes an announce due, so the next look shows.
+  const rename = (name) => {
+    a.client.displayName = name;
+  };
   const announces = () => contexts(a).filter(([type]) => type === 1).length;
   iface.isUp = true;
   iface.emit('registered');
   iface.emit('up');
   await medium.settle();
   assert.equal(announces(), 1);
+  rename('Alice');
   await medium.advance(299);
   assert.equal(announces(), 1);
   await medium.advance(2);
   assert.equal(announces(), 2);
+  await medium.advance(600);
+  assert.equal(announces(), 2, 'none when none is due');
   iface.isUp = false;
   iface.emit('down');
+  rename('Alice B.');
   await medium.advance(900);
   assert.equal(announces(), 2, 'none while the exchange is down');
   iface.isUp = true;

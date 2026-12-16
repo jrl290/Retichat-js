@@ -7,6 +7,7 @@
 
 import { Endpoint, Identity, VirtualClock, msgpack, bytes } from '../lib/reticulum/index.js';
 import { sha256, systemRandom } from '../lib/reticulum/crypto.js';
+import { Emitter } from '../lib/reticulum/emitter.js';
 import { destinationHashFor } from '../lib/reticulum/names.js';
 import { stampValue, workblock, PROPAGATION_STAMP_ROUNDS } from '../lib/lxmf/stamps.js';
 import { LxmfClient, memoryStore } from '../lib/lxmf/client.js';
@@ -21,7 +22,12 @@ export function keptLog() {
   return log;
 }
 
-/** A shared medium: what one endpoint sends reaches every other, `latency` seconds later. */
+/**
+ * A shared medium: what one endpoint sends reaches every other, `latency`
+ * seconds later. Each endpoint's interface has what the client asks of a
+ * PostInterface: its `interfaceId`, `isUp`, and its events, which the test
+ * emits.
+ */
 export class Medium {
   constructor(clock = new VirtualClock(T0), latency = 0) {
     this.clock = clock;
@@ -36,7 +42,9 @@ export class Medium {
     const log = keptLog();
     const endpoint = new Endpoint({ clock: this.clock, random: systemRandom, log });
     const side = { name, endpoint, log, sink: null, sent: [] };
-    endpoint.attach({
+    const iface = Object.assign(new Emitter(), {
+      interfaceId: name,
+      isUp: true,
       connect: (sink) => {
         side.sink = sink;
       },
@@ -51,6 +59,7 @@ export class Medium {
         }
       },
     });
+    endpoint.attach(iface);
     this.sides.push(side);
     this.endpoints.push(endpoint);
     return side;
