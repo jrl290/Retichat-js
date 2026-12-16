@@ -47,7 +47,7 @@ validity, method, kept })`: false refuses a message before its proof),
 | `announceWith(postInterface)` | Calls `announceIfDue` on each registration and every 300 s while up. The interface has to report the packets its node took (`sink.carried`, as the PostInterface does): a page that never hears it announces again each time it is loaded. |
 | `announce()` | Announces, due or not. It counts in the record as any other. |
 | `compose({ to, content, title, fields, notify, timestamp })` | A Message; with `notify` (the default) field 0c carries a new delivery-notification ticket (§9). |
-| `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. |
+| `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. What goes opportunistically or directly needs a route first (§6.4): with no announce of the recipient in the last 60 minutes and no link to it up, its path is asked for, and the message goes when its announce comes, or that attempt fails 'no-route' after 15 s. |
 | `setPropagationNode(hash)` | The node the client uploads to and fetches from; its announce sets the stamp cost (§8.3). |
 | `fetch()` | `/get`: the list, one message at a time, held ones skipped, one purge at the end (§7.5). |
 | `servePushes(link, { distro })` | Answers the RFed node's pushes on the RFed link, requests to `/lxmf/delivery` (§7.5): `[true]` when held, `[false, "failed"]` when unreadable or for another address, `[false, "invalid"]` for data that is not a bin of more than 16 bytes. `distro` (`{ hash, handle(data) }`) takes the Distro's pushes. `answerPush(data, { distro })` is the answer alone. |
@@ -62,7 +62,8 @@ notification, never a message), `node` (the node's announced costs), `peer`
 stockDisplayName, stampCost, distro }`, its name as the web client reads it
 and as stock LXMF does, §4.1).
 
-`OutgoingMessage`: `state` (queued, sending, sent, delivered, failed),
+`OutgoingMessage`: `state` (queued, also while it waits for a route, sending,
+sent, delivered, failed),
 `methods`, `delivered` (a promise), `deliveredBy`, `transientId`,
 `resource` (while it goes directly as a Resource), events `sent` (the node
 took the propagated copy), `delivered`, `failed`, `progress` (a step of a

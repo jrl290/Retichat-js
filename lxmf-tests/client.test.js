@@ -19,7 +19,7 @@ import { Field } from '../lib/lxmf/fields.js';
 import { checkPayload, PayloadRefused, NotMsgpack } from '../lib/lxmf/payload.js';
 import { lxmfData, stampCostFor, transientIdOf } from '../lib/lxmf/propagation.js';
 import { PUSH_PATH } from '../lib/lxmf/client.js';
-import { Medium, addClient, addNode, introduce } from './helpers.js';
+import { Medium, addClient, addNode, hearDelivery, introduce } from './helpers.js';
 
 const text = (n, c = 'a') => c.repeat(n);
 const contexts = (side) => side.sent.map((raw) => decodePacket(raw)).filter(Boolean).map((p) => [p.packetType, p.context]);
@@ -199,7 +199,7 @@ test('a delivery notification marks the message delivered and is never shown (Ou
   assert.equal(notifications.length, 1, 'a repeated notification is dropped');
   // Any notification with the ticket counts, whoever its source and whatever its signature (§9, L3).
   const carol = await addClient(medium, 'carol');
-  await carol.endpoint.remember({ publicKey: a.identity.publicKey, name: 'lxmf.delivery' }); // Alice never learns Carol's key
+  await hearDelivery(carol.endpoint, a.identity); // Alice never learns Carol's key
   const second = await a.client.compose({ to: b.client.address, content: 'notify me' });
   const secondSent = a.client.send(second, { method: 'opportunistic' });
   await medium.advance(1);

@@ -39,7 +39,7 @@ import * as DN from "./lib/display_name.js";
 import { ChannelPostNames, ChannelSenderNames } from "./lib/name_ledger.js";
 import { ChannelPublishes } from "./lib/channel_publish.js";
 import { sentTimeMs } from "./lib/day_markers.js";
-import { Medium, addClient } from "./lxmf-tests/helpers.js";
+import { Medium, addClient, hearDelivery } from "./lxmf-tests/helpers.js";
 import {
     app, appImports, build, compile, constValue, fn, install, installGroupSelf, installMethods, memoryStorage, messageHandler, methodBody,
     RECORD_METHODS, recordEnv,
@@ -389,7 +389,7 @@ test("a DM's line breaks, indentation and CR LF are stored as they came, opportu
     // delivery link to this device and sends the message on it, one link packet.
     const r2 = await recipient();
     const sender = await addClient(r2.medium, "bob", { identity: bob });
-    await sender.endpoint.remember({ publicKey: r2.me.publicKey, name: "lxmf.delivery" });
+    await hearDelivery(sender.endpoint, r2.me);
     const message = await packMessage({
         source: bob, destinationHash: fromHex(r2.myHash), sourceHash: fromHex(hex(bob)), timestamp: Date.now() / 1000, content: RX,
     });

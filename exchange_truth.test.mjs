@@ -58,6 +58,7 @@ import { applyToFields as applyDisplayName, ABSENT } from "./lib/display_name.js
 import * as Rfed from "./lib/rfed.js";
 import { build, compile, constValue, install, memoryStorage, methodBody, settles, WAIT_BOUND_MS, failOnSilentThrows } from "./test_app_source.mjs";
 import { captureLog, eventually, fakeTimers, microtasksRun, rawPacket, record, signingInterface, stage1Node, upSigned } from "./test_stage1_node.mjs";
+import { hearDelivery } from "./lxmf-tests/helpers.js";
 
 failOnSilentThrows();
 
@@ -327,7 +328,7 @@ async function makeDmClient(iface) {
     endpoint.attach(iface);
     const lxmf = new LxmfClient({ endpoint, identity: me });
     await lxmf.start();
-    await endpoint.remember({ publicKey: peer.publicKey, name: "lxmf.delivery" });
+    await hearDelivery(endpoint, peer); // a route is known, so a DM to it goes at once
     const env = {
         MsgStore, Harness, console: quietConsole, Buffer, crypto: globalThis.crypto,
         ContactStore: { touch() {}, setReachable() {}, propagationDelay: () => 5, allow() {} },

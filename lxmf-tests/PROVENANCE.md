@@ -76,6 +76,25 @@ root that run them. Alice in `test_app_source.mjs` is `identity_alice` of
 Reticulum-post's `js/vectors/reticulum_vectors.json`, and her stamp was made
 with `lib/reticulum`'s own search.
 
+For asking for a route before a message goes directly (the same branch and
+day), from the same branch at `ce07850dd77605c46fe682d109585f8fdd551445`:
+
+- `LXMF_BEHAVIOUR.md`: that commit's change, read as a diff, then §6, §8.4,
+  §8.5 and §11 in full;
+- `lib/lxmf/client.js`; of `lib/reticulum/endpoint.js`, known destinations,
+  announces, path requests and sends; `send` of `lib/post/post_interface.js`;
+- the parts of `app.js` that send a message, a reaction and a Group envelope,
+  follow them, ask for paths and take an announce;
+- of the tests at the repository's root, the parts of `exchange_truth`,
+  `message_newlines`, `attachments_receive`, `privacy_filter` and
+  `lxmf_dedupe` that send to a contact or receive from one.
+
+Once that code was written, a `git diff` in the Reticulum-post worktree also
+showed the session changes to how the PHP node keeps paths and answers path
+requests (`php/src/index.php` and two of its traits); nothing here was taken
+from them. For a check against a running PHP node, the tables of its SQLite
+database were listed.
+
 From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
 a stamp, done just before by the same session. The private key and the stamp
 in `announce_record.test.js` are those of `announce_stamp` in its

@@ -107,13 +107,19 @@ export async function addClient(medium, name, options = {}) {
   return { ...side, identity, client };
 }
 
-/** Each client learns every other's key, as an announce would teach it. */
+/**
+ * Teaches `endpoint` the key of `identity`'s lxmf.delivery, and that there is
+ * a route to it (§6.4), as its announce heard now would.
+ */
+export async function hearDelivery(endpoint, identity) {
+  const known = await endpoint.remember({ publicKey: identity.publicKey, name: 'lxmf.delivery' });
+  known.lastAnnounceAt = endpoint.clock.now();
+}
+
+/** Each client hears every other's announce. */
 export async function introduce(...clients) {
   for (const a of clients) {
-    for (const b of clients) {
-      if (a === b) continue;
-      await a.endpoint.remember({ publicKey: b.identity.publicKey, name: 'lxmf.delivery' });
-    }
+    for (const b of clients) if (a !== b) await hearDelivery(a.endpoint, b.identity);
   }
 }
 
