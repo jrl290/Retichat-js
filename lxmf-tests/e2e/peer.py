@@ -92,7 +92,14 @@ def main():
     RNS.Transport.register_announce_handler(Announces("lxmf.propagation", "node_announce"))
     RNS.Transport.register_announce_handler(Announces("lxmf.delivery", "delivery_announce"))
 
-    say("ready", rns=RNS.__version__, lxmf=LXMF.__version__, destination=me.hash.hex(), identity=identity.hash.hex())
+    say(
+        "ready",
+        rns=RNS.__version__,
+        lxmf=LXMF.__version__,
+        max_opportunistic=LXMF.LXMessage.ENCRYPTED_PACKET_MAX_CONTENT,
+        destination=me.hash.hex(),
+        identity=identity.hash.hex(),
+    )
 
     def recipient(hex_hash):
         h = bytes.fromhex(hex_hash)

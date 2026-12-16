@@ -47,7 +47,7 @@ validity, method, kept })`: false refuses a message before its proof),
 | `announceWith(postInterface)` | Calls `announceIfDue` on each registration and every 300 s while up. The interface has to report the packets its node took (`sink.carried`, as the PostInterface does): a page that never hears it announces again each time it is loaded. |
 | `announce()` | Announces, due or not. It counts in the record as any other. |
 | `compose({ to, content, title, fields, notify, timestamp })` | A Message; with `notify` (the default) field 0c carries a new delivery-notification ticket (§9). |
-| `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 295 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. What goes opportunistically or directly needs a route first (§6.4): with no announce of the recipient in the last 60 minutes and no link to it up, its path is asked for, and the message goes when its announce comes, or that attempt fails 'no-route' after 15 s. |
+| `send(message, { method, unreachable })` | An `OutgoingMessage`. `method`: 'auto' (the default: opportunistic up to 287 bytes of content, otherwise direct; a propagated copy at once on failure or after 5 s without proof, 1 s with `unreachable`, counting only time without progress while a direct Resource moves; a Distro Address only through the node), 'opportunistic', 'direct' or 'propagated'. What goes opportunistically or directly needs a route first (§6.4): with no announce of the recipient in the last 60 minutes and no link to it up, its path is asked for, and the message goes when its announce comes, or that attempt fails 'no-route' after 15 s. |
 | `setPropagationNode(hash)` | The node the client uploads to and fetches from; its announce sets the stamp cost (§8.3). |
 | `fetch()` | `/get`: the list, one message at a time, held ones skipped, one purge at the end (§7.5). |
 | `servePushes(link, { distro })` | Answers the RFed node's pushes on the RFed link, requests to `/lxmf/delivery` (§7.5): `[true]` when held, `[false, "failed"]` when unreadable or for another address, `[false, "invalid"]` for data that is not a bin of more than 16 bytes. `distro` (`{ hash, handle(data) }`) takes the Distro's pushes. `answerPush(data, { distro })` is the answer alone. |
@@ -94,10 +94,8 @@ From the repository root:
 | `node lxmf-tests/e2e/run.js --browser` | the same, with the scenario in a browser page whose address it prints |
 
 The end-to-end run uses the RNS and LXMF of `RETICULUM_VENV`, and says which
-those are. Every check passes with RNS 1.5.2 and LXMF 1.1.1. With RNS 1.6.2
-and LXMF 1.3.2 one does not, and the run stops there: LXMF 1.3.2 sends at
-most 287 bytes of content opportunistically, where 1.1.1 sends 295, so the
-largest opportunistic message asked of the stock peer comes over a link.
+those are. Every check passes with RNS 1.5.2 and LXMF 1.1.1, and with RNS
+1.6.2 and LXMF 1.3.2.
 
 An end-to-end case that fails outside the web client's code is reported as a
 finding, with the gateway's refusals and drops of packets too long for the

@@ -266,18 +266,17 @@ test('message_opportunistic (§5, §6.1)', async () => {
   assert.equal(hex(bytes.concat(await deliveryOf('bob'), opened.plaintext)), v.packed);
 });
 
-test('message_opportunistic_largest (§5.3, §6.1)', async () => {
+test("message_opportunistic_largest, LXMF 1.1's (§5.3, §6.1)", async () => {
   const v = V.message_opportunistic_largest;
   const { made, raw } = await opportunisticPacket(v);
   assert.equal(made.contentSize, 295);
-  assert.equal(made.representation, 'opportunistic');
   assert.equal(made.withoutDestination.length, 391);
   assert.equal(raw.length, 499);
   assert.equal(hex(raw), v.packet);
-  // One byte more of content goes directly.
-  const more = await packMessage({ source: await id('alice'), destinationHash: await deliveryOf('bob'), sourceHash: await deliveryOf('alice'), timestamp: v.timestamp, content: new Uint8Array(296).fill(0x7a) });
-  assert.equal(more.representation, 'packet');
-  assert.equal(v.one_byte_more_goes, 'direct');
+  const opened = await (await id('bob')).decrypt(decodePacket(raw).data);
+  assert.equal(hex(bytes.concat(await deliveryOf('bob'), opened.plaintext)), v.packed);
+  // The web client reads it, but sends this much content directly.
+  assert.equal(made.representation, 'packet');
 });
 
 test('message_direct_packet and message_direct_resource (§5.3, §6.2)', async () => {

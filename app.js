@@ -6947,7 +6947,7 @@ const RnsClient = {
         // delivered (_onDeliveryNotification).
         this._pendingTickets.set(ticket, { contactHash, messageId, onProof });
 
-        // How it goes (LXMF_BEHAVIOUR.md §6.4): up to 295 bytes of content
+        // How it goes (LXMF_BEHAVIOUR.md §6.4): up to 287 bytes of content
         // as one packet; over a link to the peer above that, as a link packet
         // up to 319 bytes of content, a Resource beyond.
         const method = message.representation === "opportunistic" ? "opportunistic" : "direct";

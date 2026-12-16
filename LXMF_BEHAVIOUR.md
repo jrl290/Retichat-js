@@ -404,20 +404,25 @@ has one.
 |---|---|
 | LXMF's overhead: the two addresses and the signature (96), the time (8), and an allowance of 8 for the rest of the payload's structure | 112 |
 | a message's content size, as LXMF counts it: the payload less that time and that allowance | the packed payload's length less 16 |
-| the most content that goes opportunistically (§6.1) | 295 |
+| the most content that goes opportunistically (§6.1) | 287 |
 | the most content that goes in one link packet (§6.2): the link MDU, 431 (R§5.3), less 112 | 319 |
 
 **The largest opportunistic message.** An opportunistic packet carries the
 packed message without its destination hash: the content size plus 96 bytes,
-so at most 391. That is 8 more than the 383 of R§5.3, which leaves room for a
-transport id and an access code. Encrypted (R§3.2), 391 bytes pad to 400, and
-the packet with its one address is 499 bytes, within the MTU of 500. Stock
-LXMF sends such packets, so the web client takes them, and sends them itself
-(R§7.1). One byte more of content, and stock LXMF sends the message directly.
+so at most 383, R§5.3's limit. Encrypted (R§3.2), 383 bytes pad to 384, and
+the packet with its one address is 483 bytes, 499 once a transport node has
+put its own address in. Stock LXMF has this limit since 1.3, and sends a
+message with one byte more of content directly.
 
-*Vectors: `message_opportunistic_largest` (295 bytes of content, a packet of
-499 bytes), `message_direct_packet` (300 bytes of content, a link packet),
-`message_direct_resource` (320 bytes, a Resource).*
+LXMF 1.1 sends up to 295 bytes of content so: 391 bytes, a packet of 499, and
+515 on the way through a transport node. An RNode interface carries 508, and
+a node of 1.6.2 drops a packet larger than its interface carries. So the web
+client sends no message over 287 bytes this way, and still takes one that
+comes (R§7.1).
+
+*Vectors: `message_opportunistic_largest` (LXMF 1.1's: 295 bytes of content,
+a packet of 499 bytes), `message_direct_packet` (300 bytes of content, a link
+packet), `message_direct_resource` (320 bytes, a Resource).*
 
 ### 5.4 Reading a message
 
@@ -479,7 +484,7 @@ The state decides only whether a name the message carries is taken
 The message goes as one packet to the recipient's `lxmf.delivery` (R§7.1),
 encrypted to its newest ratchet or its identity key. The packet's plaintext is
 the packed message without the destination hash, which the packet's address
-already gives, so it starts with the source hash. The content must be 295
+already gives, so it starts with the source hash. The content must be 287
 bytes or less (§5.3).
 
 The message is delivered when the recipient proves the packet (R§7.3,
@@ -564,14 +569,14 @@ the stamp and the upload).
 
 | Content | How it goes |
 |---|---|
-| 295 bytes or less | opportunistically |
+| 287 bytes or less | opportunistically |
 | up to 319 bytes | directly, as a link packet |
 | larger | directly, as a Resource |
 
 The content size counts the message's stamp, if it has one (§8.4). A
 propagated copy follows as §6.3 says. Stock LXMF sends directly unless the
 application asks for opportunistic delivery, and when the content is over
-295 bytes it sends directly even then.
+287 bytes it sends directly even then.
 
 **Our rule** (a route first). What is sent to a recipient that no node on the
 way has a route to is dropped, and nothing says so. The browser's node has no

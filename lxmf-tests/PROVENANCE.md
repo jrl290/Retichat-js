@@ -95,6 +95,13 @@ requests (`php/src/index.php` and two of its traits); nothing here was taken
 from them. For a check against a running PHP node, the tables of its SQLite
 database were listed.
 
+For sending at most 287 bytes of content opportunistically (the same branch
+and day): the change to `LXMF_BEHAVIOUR.md` §5.3, §6.1 and §6.4, read as a
+diff, and the lines of this repository that name the old limit or its packet
+sizes, found with grep. Some of those are in `vectors/make_lxmf_vectors.py`;
+nothing more of that script was read. The name of LXMF's limit that `peer.py`
+reports came with the task.
+
 From Reticulum-post, what its `js/PROVENANCE.md` lists for path requests with
 a stamp, done just before by the same session. The private key and the stamp
 in `announce_record.test.js` are those of `announce_stamp` in its

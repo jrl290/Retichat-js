@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { Identity, msgpack, bytes } from '../lib/reticulum/index.js';
-import { Context, decodePacket } from '../lib/reticulum/packet.js';
+import { Context, decodePacket, encodePacket, PacketType } from '../lib/reticulum/packet.js';
 import { Emitter } from '../lib/reticulum/emitter.js';
 import { packMessage, readMessage } from '../lib/lxmf/message.js';
 import { readDeliveryAppData, distroAppData } from '../lib/lxmf/announce_data.js';
@@ -85,10 +85,10 @@ test('it looks whether an announce is due each time the exchange registers, then
   assert.equal(announces(), 3);
 });
 
-test('a message goes opportunistically up to 295 bytes, as a link packet up to 319, then as a Resource; each is proved (§6)', async () => {
+test('a message goes opportunistically up to 287 bytes, as a link packet up to 319, then as a Resource; each is proved (§6)', async () => {
   const { medium, a, b } = await pair();
   const got = messagesOf(b.client);
-  const sizes = [295, 300, 319, 320, 5000];
+  const sizes = [287, 288, 319, 320, 5000];
   const sent = [];
   for (const size of sizes) {
     const message = await a.client.compose({ to: b.client.address, content: text(size), notify: false });
@@ -103,6 +103,27 @@ test('a message goes opportunistically up to 295 bytes, as a link packet up to 3
   assert.deepEqual(got.map((m) => m.message.content.length), sizes);
   assert.ok(got.every((m) => m.validity === 'validated'));
   assert.deepEqual(got.map((m) => m.method), ['opportunistic', 'direct', 'direct', 'direct', 'direct']);
+});
+
+test('the largest opportunistic packet is 483 bytes, and 499 once a transport node has put its own address in (§5.3)', async () => {
+  const { medium, a, b } = await pair();
+  a.client.send(await a.client.compose({ to: b.client.address, content: text(287), notify: false }));
+  await medium.advance(1);
+  const packets = a.sent.map((raw) => decodePacket(raw)).filter((p) => p.packetType === PacketType.DATA && bytes.toHex(p.destination) === b.client.addressHex);
+  assert.equal(packets.length, 1);
+  const onTheWay = encodePacket({ ...packets[0], headerType: 1, transportType: 1, transportId: new Uint8Array(16) });
+  assert.deepEqual([packets[0].raw.length, onTheWay.length], [483, 499]);
+});
+
+test("LXMF 1.1's largest opportunistic message, 295 bytes of content, is taken and proved (§5.3)", async () => {
+  const { medium, a, b } = await pair();
+  const got = messagesOf(b.client);
+  const message = await a.client.compose({ to: b.client.address, content: text(295), notify: false });
+  assert.equal(message.withoutDestination.length, 391);
+  const packet = await a.endpoint.send(b.client.address, message.withoutDestination);
+  await medium.advance(1);
+  assert.equal(packet.state, 'proved');
+  assert.deepEqual(got.map((m) => [m.message.hashHex, m.method, m.validity]), [[message.hashHex, 'opportunistic', 'validated']]);
 });
 
 test('the privacy filter comes first: a dropped message is not read, proved, remembered or kept (Our rule §7.4)', async () => {

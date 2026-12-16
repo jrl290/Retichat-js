@@ -11,7 +11,7 @@
 import { Endpoint, Identity, bytes, takeStampOff } from '../../lib/reticulum/index.js';
 import { sha256 } from '../../lib/reticulum/crypto.js';
 import { PostInterface } from '../../lib/post/post_interface.js';
-import { LxmfClient, deliveryAppData, memoryStore, withStamp } from '../../lib/lxmf/index.js';
+import { LxmfClient, MAX_OPPORTUNISTIC_CONTENT, deliveryAppData, memoryStore, withStamp } from '../../lib/lxmf/index.js';
 import { MESSAGE_STAMP_ROUNDS, stampValue, ticketStamp, workblock } from '../../lib/lxmf/stamps.js';
 import { Field } from '../../lib/lxmf/fields.js';
 
@@ -164,15 +164,16 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
     ).finally(() => waiting.delete(w));
   };
 
-  // 1. Opportunistic, each way, including the largest: 295 bytes of content, 391 of plaintext.
-  for (const [label, content, notify] of [['a short message', 'Hello from the browser', true], ['the largest opportunistic message', 'z'.repeat(295), false]]) {
+  // 1. Opportunistic, each way, including the largest. The peer's LXMF has
+  // its own limit, which it reports: 295 bytes of content in 1.1.1, 287 in 1.3.2.
+  for (const [label, content, notify] of [['a short message', 'Hello from the browser', true], ['the largest opportunistic message', 'z'.repeat(MAX_OPPORTUNISTIC_CONTENT), false]]) {
     const message = await lxmf.compose({ to, content, notify });
     const outgoing = lxmf.send(message, { method: 'opportunistic' });
     await within(outgoing.delivered, `the proof of ${label} to the peer`);
     const got = await peer.next('message', { where: (e) => e.hash === message.hashHex });
-    expect(got.length === content.length && got.signature_validated, `browser to stock, opportunistically: ${label}`, `${message.withoutDestination.length} bytes of plaintext, proved`);
+    expect(outgoing.deliveredBy === 'opportunistic' && got.length === content.length && got.signature_validated, `browser to stock, opportunistically: ${label}`, `${message.withoutDestination.length} bytes of plaintext, proved`);
   }
-  for (const [tag, content] of [['opp-short', 'Hello from the stock peer'], ['opp-271', 'v'.repeat(271)], ['opp-largest', 'y'.repeat(295)]]) {
+  for (const [tag, content] of [['opp-short', 'Hello from the stock peer'], ['opp-271', 'v'.repeat(271)], ['opp-largest', 'y'.repeat(ready.max_opportunistic)]]) {
     await peer.command({ cmd: 'send', to: lxmf.addressHex, text: content, method: 'opportunistic', tag });
     const outcome = await Promise.race([
       browserGets((x) => text(x.message.content) === content, `the stock peer's ${tag}`).then((m) => ({ m })),

@@ -22,10 +22,8 @@
 // is written to it), PHP_BINARY (default `php`). No RNS instance ever uses
 // ~/.reticulum.
 //
-// Every check passes with rns 1.5.2 and lxmf 1.1.1. With rns 1.6.2 and lxmf
-// 1.3.2 the run stops at opp-largest, 295 bytes of content that the stock
-// peer is told to send opportunistically: lxmf 1.3.2 does that up to 287
-// bytes, and sends this one over a link.
+// Every check passes with rns 1.5.2 and lxmf 1.1.1, and with rns 1.6.2 and
+// lxmf 1.3.2.
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
