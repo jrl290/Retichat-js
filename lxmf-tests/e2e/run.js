@@ -266,7 +266,7 @@ async function main() {
     const page = servePage(pagePort, peer, nodeUrl);
     const pageUrl = `http://127.0.0.1:${pagePort}/lxmf-tests/e2e/page.html`;
     console.log(`open this page in a browser: ${pageUrl}`);
-    outcome = await Promise.race([page.result, new Promise((r) => setTimeout(() => r({ error: 'the page sent no result within 40 minutes' }), 40 * 60 * 1000))]);
+    outcome = await Promise.race([page.result, new Promise((r) => setTimeout(() => r({ error: 'the page sent no result within 80 minutes' }), 80 * 60 * 1000))]);
     page.server.close();
   } else {
     const { runScenarioOnce } = await import('./scenario.js');
