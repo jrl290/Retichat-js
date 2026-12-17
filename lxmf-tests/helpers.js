@@ -101,7 +101,7 @@ export class Medium {
 export async function addClient(medium, name, options = {}) {
   const side = medium.add(name);
   const identity = options.identity || (await Identity.create());
-  const client = new LxmfClient({ endpoint: side.endpoint, identity, store: options.store || memoryStore(), ...options });
+  const client = new LxmfClient({ endpoint: side.endpoint, identity, store: options.store || memoryStore(), uploadCost: 5, ...options });
   await client.start();
   medium.clients.push(client);
   return { ...side, identity, client };

@@ -11,7 +11,7 @@
 import { Endpoint, Identity, bytes, takeStampOff } from '../../lib/reticulum/index.js';
 import { sha256 } from '../../lib/reticulum/crypto.js';
 import { PostInterface } from '../../lib/post/post_interface.js';
-import { LxmfClient, MAX_OPPORTUNISTIC_CONTENT, deliveryAppData, memoryStore, withStamp } from '../../lib/lxmf/index.js';
+import { LxmfClient, MAX_OPPORTUNISTIC_CONTENT, deliveryAppData, memoryStore, stampCostFor, withStamp } from '../../lib/lxmf/index.js';
 import { MESSAGE_STAMP_ROUNDS, stampValue, ticketStamp, workblock } from '../../lib/lxmf/stamps.js';
 import { Field } from '../../lib/lxmf/fields.js';
 
@@ -299,10 +299,10 @@ export async function runScenario({ url, peer, say = (line) => console.log(line)
     uploaded.once('sent', resolve);
     uploaded.once('failed', reject);
   }), 'the upload to the node');
-  const nodeCost = Math.max(0, costs.stampCost - costs.flexibility);
+  const nodeCost = stampCostFor(costs);
   const nodeWhere = lxmf.nodeStamps._worker ? 'in a Web Worker' : 'on the page';
-  const toldNodeStamp = nodeCost === 0 ? nodeStamp.length === 0 : nodeStamp.join() === `stamping node ${nodeCost},stamped node ${nodeCost}`;
-  expect(toldNodeStamp, 'an upload to the stock lxmd, stamped at its cost less its flexibility, the send telling the stamp while it is made', `${nodeStamp.join(', ') || 'none'} ${nodeWhere}; transient id ${hex(uploaded.transientId).slice(0, 12)}…`);
+  const toldNodeStamp = nodeStamp.join() === `stamping node ${nodeCost},stamped node ${nodeCost}`;
+  expect(toldNodeStamp, 'an upload to the stock lxmd, stamped at its cost less its flexibility and at 20 or more, the send telling the stamp while it is made', `${nodeStamp.join(', ') || 'none'} ${nodeWhere}; transient id ${hex(uploaded.transientId).slice(0, 12)}…`);
   await peer.command({ cmd: 'set_node', destination: nodeAddress });
   await peer.next('node_set');
   await peer.command({ cmd: 'sync' });

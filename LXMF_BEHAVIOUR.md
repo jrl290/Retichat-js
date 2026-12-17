@@ -789,12 +789,19 @@ and stock nodes do.
   takes it off before it hands the message on (§7.5).
 - A stock node takes a stamp worth at least its cost less its flexibility.
 
+- A node hands a message on to another node only when its stamp is worth what
+  the other one takes. Nodes on the defaults of LXMF 1.3.2 announce a cost of
+  22.5 and a flexibility of 3, so they take 19.5. Nodes on the defaults before
+  that take 13.
+
 **Our rule** (RFed's standard, `RFed.md` §8): the web client stamps at the
-node's announced cost less its flexibility, the least the node takes. A
-flexibility it does not know counts as none. Until it has the node's announce
-it stamps at 16. At 0 any 32 bytes will do, and it sends 32 zero bytes.
-Stock LXMF clients stamp at the full announced cost. Pinned by
-`propagation_stamp_cost.test.mjs`.
+node's announced cost less its flexibility, the least the node takes, a
+fraction rounded up, and never below 20. A flexibility it does not know counts
+as none. An RFed node takes 8, but a message stamped at 8 stays at the RFed
+nodes: a recipient who fetches at any other node would never get it, though
+the message shows as sent. A Distro Sync message goes to RFed nodes only and is
+stamped at what the node takes (`RFed.md` §5.5). Stock LXMF clients stamp at
+the full announced cost. Pinned by `lxmf-tests/client.test.js`.
 
 **Our rule** (James, 2026-11-30): while the node's stamp is made, the
 message shows the stamping mark, with Cancel and the time, as §8.5 says. The

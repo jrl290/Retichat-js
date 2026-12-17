@@ -383,11 +383,13 @@ test('uploads: the stamp cost, one packet whenever it fits the link MDU, a Resou
   const node = await addNode(medium, { stampCost: 8, flexibility: 3 });
   await introduce(a, b);
   await a.client.setPropagationNode(node.dest.hash);
-  assert.equal(stampCostFor(a.client.node), 16, 'until the announce: 16');
+  assert.equal(stampCostFor(a.client.node), 20, 'until the announce: 20');
   await node.announce();
   await medium.settle();
-  assert.equal(stampCostFor(a.client.node), 5, 'its cost less its flexibility');
-  assert.equal(stampCostFor({ stampCost: 2, flexibility: 3 }), 0);
+  assert.equal(stampCostFor(a.client.node), 20, 'a node that takes 5 hands it on to nodes that take 19.5');
+  assert.equal(stampCostFor({ stampCost: 22.5, flexibility: 3 }), 20);
+  assert.equal(stampCostFor({ stampCost: 25.5, flexibility: 3 }), 23, 'a node that takes 22.5 is given that, rounded up');
+  assert.equal(stampCostFor(a.client.node, a.client.uploadCost), 5, 'these tests stamp at what their node takes');
   // 150 bytes of content make an upload of 398 bytes: over stock's 319, within the link MDU.
   const sizes = [150, 1500];
   const outgoings = [];
